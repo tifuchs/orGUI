@@ -8,12 +8,18 @@ rather than a stand-in, because the gap was in the wiring between the widgets
 and :class:`~orgui.app.config_data.ConfigData`, not in either alone.
 """
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 from silx.gui import qt
 
 from orgui.app.config_data import ROIState, roi_from_nxdict, roi_to_nxdict
 from orgui.app.QScanSelector import QScanSelector
+from orgui.app.orGUI import orGUI
+from orgui.backend import backends
+from orgui.backend.scans import SimulationScan
 
 
 @pytest.fixture(scope="module")
@@ -60,6 +66,83 @@ def selector(qapp):
     qapp.sendPostedEvents(widget, qt.QEvent.DeferredDelete)
     parent.deleteLater()
     qapp.sendPostedEvents(parent, qt.QEvent.DeferredDelete)
+
+
+def test_scan_switch_resets_image_controls_before_plotting(selector, monkeypatch):
+    """Opening a shorter scan from a later frame plots its first frame once."""
+    selector.setAxis(np.array([1., 2., 3., 4.]))
+    selector.slider.setValue(3)
+    new_scan = SimulationScan((2, 2), 12, 13, 2)
+    monkeypatch.setattr(backends, "openScan", lambda *_: new_scan)
+    changes = []
+    selector.sigImageNoChanged.connect(changes.append)
+    main = SimpleNamespace(
+        scanSelector=selector, autoLoadAct=qt.QAction(None), imageno=3,
+    )
+    plotted = []
+    main.plotImage = lambda: plotted.append((
+        main.fscan, main.imageno, selector.slider.value(), selector.noSelector.value(),
+        selector.axisSelector.value(),
+    ))
+
+    node = SimpleNamespace(attrs={"NX_class": "NXentry"}, local_filename="new.nxs")
+    monkeypatch.setattr(selector.hdfTreeView, "selectedH5Nodes", lambda: [node])
+    selector.bt_autodetect_enable.setChecked(False)
+    backend = Mock()
+    backend.parse_h5_node.return_value = {"scanno": 2, "name": "2.1"}
+    monkeypatch.setitem(backends.fscans, selector.btid.currentText(), backend)
+    selector.sigScanChanged.connect(
+        lambda selection: orGUI._onScanChanged(main, selection)
+    )
+    selector._onNEXUSDoubleClicked(qt.QModelIndex())
+
+    assert plotted == [(new_scan, 0, 0, 0, 12.)]
+    assert changes == []
+    selector.noSelector.setValue(1)
+    assert changes == [1]
+    assert selector.axisSelector.value() == 13.
+
+
+def test_empty_scan_axis_clears_selector_without_emitting(selector):
+    """A range update with no frames cannot select a frame, even transiently."""
+    selector.setAxis(np.array([2., 3.]))
+    selector.slider.setValue(1)
+    changes = []
+    selector.sigImageNoChanged.connect(changes.append)
+    selector.setAxis(np.array([]))
+    assert selector.slider.maximum() == 0
+    assert selector.noSelector.value() == 0
+    assert changes == []
+    selector.setAxis(np.array([5.]))
+    assert selector.axisSelector.value() == 5.
+
+
+@pytest.mark.parametrize("axis, count", [([], 0), ([], 2), ([2., 3.], 0)])
+def test_invalid_backend_scan_keeps_previous_scan(
+    selector, monkeypatch, caplog, axis, count,
+):
+    """An unusable scan cannot replace the current image or start autoload."""
+    previous = SimulationScan((2, 2), 1, 2, 2)
+    selector.setAxis(previous.axis)
+    selector.slider.setValue(1)
+    main = SimpleNamespace(
+        fscan=previous, activescanname="previous", hdffile="previous.nxs",
+        scanSelector=selector, plotImage=Mock(), loadAll=Mock(), images_loaded=True,
+        autoLoadAct=Mock(isChecked=lambda: True),
+    )
+    candidate = SimulationScan((2, 2), 1, 2, count)
+    candidate.axis = np.array(axis)
+    monkeypatch.setattr(backends, "openScan", lambda *_: candidate)
+
+    orGUI._onScanChanged(main, {"file": "new.nxs", "beamtime": "test", "name": "2.1"})
+
+    assert main.fscan is previous
+    assert (main.activescanname, main.hdffile) == ("previous", "previous.nxs")
+    assert main.images_loaded
+    assert selector.slider.maximum() == selector.slider.value() == 1
+    main.plotImage.assert_not_called()
+    main.loadAll.assert_not_called()
+    assert "2.1" in caplog.text
 
 
 #: Every switch off its default, so a dropped one is visible.

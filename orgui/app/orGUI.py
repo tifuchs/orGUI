@@ -3682,10 +3682,9 @@ ub : gui for UB matrix and angle calculations
 
     def _onScanChanged(self, sel_list):
         """CLI-capable: load or activate the selected scan object/list."""
-        self.resetZoom = True
-        # print(sel_list)
-        self.activescanname = "scan"
         if isinstance(sel_list, list):
+            self.resetZoom = True
+            self.activescanname = "scan"
             self.sel_list = sel_list
             if len(sel_list):
                 self.specfile = sel_list[0]["SourceName"]
@@ -3710,6 +3709,7 @@ ub : gui for UB matrix and angle calculations
                 # print(self.centralPlot._callback)
 
         elif isinstance(sel_list, universalScanLoader.ImportImagesScan):
+            self.resetZoom = True
             self.scanno = 1
             self.fscan = sel_list
             self.imageno = 0
@@ -3724,6 +3724,7 @@ ub : gui for UB matrix and angle calculations
                 self.scanSelector.showMaxAct.setChecked(True)
 
         elif isinstance(sel_list, SimulationScan):
+            self.resetZoom = True
             self.scanno = 1
             self.fscan = sel_list
             self.imageno = 0
@@ -3731,12 +3732,6 @@ ub : gui for UB matrix and angle calculations
             self.scanSelector.setAxis(self.fscan.axis, self.fscan.axisname)
             self.activescanname = f"{self.fscan.axisname}-sim {np.amin(self.fscan.axis)}-{np.amax(self.fscan.axis)}"  # noqa: E501
         else:
-            if "name" in sel_list:
-                self.activescanname = sel_list["name"]
-            else:
-                self.activescanname = "scan"
-            self.hdffile = sel_list["file"]
-            # self.scanname = sel_list['name'].strip("/")
             try:
                 logger.info("Loading scan...")
                 if logger_utils.get_logging_context() == "gui":
@@ -3747,19 +3742,33 @@ ub : gui for UB matrix and angle calculations
                     msg.setModal(True)
                     msg.show()
 
-                if "beamtime" in sel_list:
-                    self.fscan = backends.openScan(sel_list["beamtime"], sel_list)
-                else:
-                    self.fscan = backends.openScan(
-                        self.scanSelector.btid.currentText(), sel_list
+                btid = sel_list.get("beamtime") or self.scanSelector.btid.currentText()
+                scan = backends.openScan(btid, sel_list)
+                name = sel_list.get("name", sel_list.get("scanno", "scan"))
+                frame_count = len(scan)
+                if frame_count == 0:
+                    raise ValueError(
+                        f"Backend {btid} reports no frames for scan {name}."
+                    )
+                axis_shape = np.shape(scan.axis)
+                if axis_shape != (frame_count,):
+                    raise ValueError(
+                        f"Backend {btid} reports {frame_count} frames for scan {name}, "
+                        f"but its {scan.axisname} axis has shape {axis_shape}. "
+                        "Expected one scan-axis value per frame."
                     )
 
+                self.scanSelector.setAxis(scan.axis, scan.axisname)
+                self.fscan = scan
+                self.hdffile = sel_list["file"]
+                self.activescanname = sel_list.get("name", "scan")
+                self.imageno = 0
+                self.resetZoom = True
+                self.images_loaded = False
                 self.plotImage()
-                self.scanSelector.setAxis(self.fscan.axis, self.fscan.axisname)
                 if logger_utils.get_logging_context() == "gui":
                     msg.hide()
-                self.images_loaded = False
-                if self.fscan is not None and self.autoLoadAct.isChecked():
+                if self.autoLoadAct.isChecked():
                     self.loadAll()
                     self.scanSelector.showMaxAct.setChecked(False)
                     self.scanSelector.showMaxAct.setChecked(True)
@@ -3776,8 +3785,7 @@ ub : gui for UB matrix and angle calculations
                         "parent": self,
                     },
                 )
-                # qutils.warning_detailed_message(self, "Cannot open scan", "Cannot open scan" , traceback.format_exc())  # noqa: E501
-                # qt.QMessageBox.critical(self,"Cannot open scan", "Cannot open scan:\n%s" % traceback.format_exc())  # noqa: E501
+                return
         if hasattr(self.fscan, "name"):
             self.activescanname = self.fscan.name
 

@@ -1708,10 +1708,11 @@ class QScanSelector(qt.QMainWindow):
     def showToolBar(self):
         self.addToolBar(qt.Qt.BottomToolBarArea, self.toolbar)
 
-    def _onSliderChanged(self, scanno):
-        # self.noSelector.setValue(self.slider.value())
-        self.axisSelector.setValue(self.axis[self.slider.value()])
-        self.sigImageNoChanged.emit(self.slider.value())
+    def _onSliderChanged(self, imageno):
+        if self.axis is None or not 0 <= imageno < len(self.axis):
+            return
+        self.axisSelector.setValue(self.axis[imageno])
+        self.sigImageNoChanged.emit(imageno)
 
     def _onNoSelectorChanged(self):
         self.slider.setValue(self.noSelector.value())
@@ -1728,9 +1729,19 @@ class QScanSelector(qt.QMainWindow):
         self.noSelector.setRange(minimum, maximum)
 
     def setAxis(self, axis, label="th"):
+        """Reset the image controls to the first frame of the supplied scan axis."""
         self.axislabel.setText(label)
-        self.axis = axis
-        self.setRange(0, axis.size - 1)
+        self.axis = np.asarray(axis)
+        # The caller plots frame zero. Qt can emit valueChanged synchronously
+        # when a shorter range clamps the previous scan's selected frame.
+        with qt.QSignalBlocker(self.slider), qt.QSignalBlocker(self.noSelector):
+            self.setRange(0, max(0, self.axis.size - 1))
+            self.slider.setValue(0)
+            self.noSelector.setValue(0)
+        if self.axis.size:
+            self.axisSelector.setValue(self.axis[0])
+        else:
+            self.axisSelector.clear()
 
     """
     def _onSourceSelected(self,ddict):
