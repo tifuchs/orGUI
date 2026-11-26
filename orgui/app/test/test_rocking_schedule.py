@@ -174,6 +174,38 @@ def test_worker_lifetime_and_curve_tile_accounting():
         )
 
 
+@pytest.mark.parametrize(
+    ("write_bytes", "allowance", "ram_workers", "bounded_workers"),
+    [(19_000, 19_000, 1, 0), (10_000, 20_000, 2, 1)],
+)
+def test_capped_auto_can_retain_ram_to_preserve_concurrency(
+    write_bytes, allowance, ram_workers, bounded_workers
+):
+    """Capped dispatch can release workers before collecting a retained result."""
+    schedule = prepare_rocking_schedule(np.zeros(4), np.zeros(10), 1)
+    packed_bytes = 4 * 10 * 8 * 8
+    options = dict(
+        budget_bytes=schedule.nbytes + packed_bytes + allowance,
+        frames=2,
+        workers=4,
+        field_count=8,
+        costs=RockingMemoryCosts(worker_bytes=10_000, write_bytes=write_bytes),
+    )
+    ram = plan_rocking_memory(schedule, storage="ram", **options)
+    if bounded_workers:
+        bounded = plan_rocking_memory(schedule, storage="bounded", **options)
+        assert bounded.workers == bounded_workers
+    else:
+        with pytest.raises(MemoryError, match="write"):
+            plan_rocking_memory(schedule, storage="bounded", **options)
+    auto = plan_rocking_memory(schedule, **options)
+    assert auto.storage == "ram" and auto.workers == ram_workers
+    assert auto.allocate_buffers().nbytes == packed_bytes
+    assert list(auto.batch_starts) == [0, 2]
+    assert auto.extract_bytes == ram.extract_bytes
+    assert auto.write_bytes == ram.write_bytes
+
+
 @pytest.mark.parametrize(("budget", "buffers"), [(150_000, 1), (350_000, 2)])
 def test_modes_respect_actual_phase_capacities(budget, buffers):
     schedule = prepare_rocking_schedule(np.zeros(224), np.zeros(300), 5)
