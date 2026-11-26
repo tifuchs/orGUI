@@ -58,7 +58,8 @@ import traceback
 from . import qutils
 from .scan_integration import BatchOptions, IntegrationCancelled
 from .rocking_tiles import (
-    _FrameRuns, _RowDataset, _RowGroup, _read_roi_tile, _store_reduced_tile,
+    _FrameRuns, _RowDataset, _RowGroup, _covered_curve_tiles, _read_roi_tile,
+    _store_reduced_tile,
 )
 from .config_data import (
     CURVE_CORRECTIONS_GROUP,
@@ -595,42 +596,97 @@ def _select_curve_record(record, rows, frames, *, defer_row=False):
     )
 
 
+def _beam_divisor(beam, alpha, *, allow_empty):
+    length, profile, horizontal = beam
+    if horizontal is None:
+        return profile.corrections(np.asarray(alpha), length)[1]
+    return framewise_illumination_divisor(
+        np.asarray(alpha), length, profile, horizontal_fraction=horizontal,
+        allow_empty_selection=allow_empty,
+    )[0]
+
+
+def _bulk_replacement(reader, record, tile):
+    if not len(tile.frames):
+        return np.empty(0)
+    shape = getattr(reader, "_replacement_shape", None)
+    if shape:
+        from .sample_interception_config import replacement_shape_divisor
+
+        # The shape model can infer a reference incidence from the first valid
+        # frame of each ROI. Keep that computation row-local after the bulk I/O.
+        alpha = tile.read(record.alpha)
+        profile = record.profile_provenance
+        angles = {k: tile.read(profile[k]) for k in (
+            "sample_incidence_rad", "sample_azimuth_rad",
+        ) if k in profile}
+        result = np.empty(len(tile.frames))
+        stops = np.append(np.flatnonzero(np.diff(tile.local_rows)) + 1, len(result))
+        begin = 0
+        for end in stops:
+            part = slice(begin, end)
+            row_angles = {
+                key: value if np.ndim(value) == 0 else value[part]
+                for key, value in angles.items()
+            }
+            row = dataclasses.replace(
+                record, alpha=alpha if np.ndim(alpha) == 0 else alpha[part],
+                profile_provenance={**profile, **row_angles},
+            )
+            result[part] = replacement_shape_divisor(
+                *shape, row, allow_empty_selection=True,
+            )
+            begin = end
+        return result
+    beam = getattr(reader, "_replacement_beam", None)
+    if beam:
+        return _beam_divisor(beam, tile.read(record.alpha), allow_empty=True)
+    return tile.read(getattr(reader, "replacement_illumination", None))
+
+
 def _dense_sparse_record(reader, group, record, axis, rows, idx):
-    """Keep the script's dense result shape while correcting only covered runs."""
-    count = record.base_croibg.shape[0]
-    if idx is None:
-        selected = range(count)[slice(None) if rows is None else rows]
-    else:
-        selected = (range(count)[idx],)
+    """Read sparse fields in batches and scatter corrected values onto the full axis."""
+    indices = range(record.base_croibg.shape[0])
+    selected = indices if rows is None else indices[rows]
+    if idx is not None:
+        row = indices[idx]
+        selected = range(row, row + 1)
     data = np.full((len(selected), len(axis)), np.nan)
     errors = np.full_like(data, np.nan)
-    for dest, row in enumerate(selected):
-        runs = _FrameRuns.from_row(group["coverage"], row, len(axis))
-        source = RockingPeakIntegrator.get_all_ro_curves(
-            reader, row if idx is not None else None,
-            rows=slice(row, row + 1) if idx is None else None,
-            frame_runs=runs, correction_record=record,
+    action = (FOOTPRINT_KEEP if idx is not None
+              else getattr(reader, "footprint_action", FOOTPRINT_KEEP))
+    for start, tile in _covered_curve_tiles(group["coverage"], selected, len(axis)):
+        fields = dict(base_croibg=tile.read(record.base_croibg),
+                      base_croibg_variance=tile.read(record.base_croibg_variance))
+        if record.normalization_status == "applied":
+            fields["normalization_divisor"] = tile.read(record.normalization_divisor)
+        if action == FOOTPRINT_KEEP and record.illumination_status == "applied":
+            fields["illumination_divisor"] = tile.read(record.illumination_divisor)
+        replacement = None
+        if action == FOOTPRINT_APPLY:
+            replacement = _bulk_replacement(reader, record, tile)
+        curve, sigma, status, convention = corrected_curve_from_record(
+            dataclasses.replace(record, **fields), footprint_action=action,
+            replacement_illumination=replacement,
+            replacement_convention=getattr(
+                reader, "replacement_illumination_convention", None
+            ),
+            allow_convention_change=getattr(
+                reader, "allow_illumination_convention_change", False
+            ),
+            allow_empty_illumination=True,
         )
-        offset = 0
-        for a, b in zip(runs.starts, runs.stops, strict=True):
-            part = slice(offset, offset + b - a)
-            data[dest, a:b] = source["croibg"].reshape(-1)[part]
-            errors[dest, a:b] = source["croibg_errors"].reshape(-1)[part]
-            offset = part.stop
-    if not len(selected):
-        # Empty row selections still return the applied correction contract.
-        source = RockingPeakIntegrator.get_all_ro_curves(
-            reader, rows=slice(0, 0), correction_record=record,
-            frame_runs=_FrameRuns([], [], len(axis)),
-        )
-    source.update(
-        axis=axis, croibg=data[0] if idx is not None else data,
-        croibg_errors=errors[0] if idx is not None else errors,
-        correction_record=_select_curve_record(
+        target = (start + tile.local_rows, tile.frames)
+        data[target], errors[target] = curve, sigma
+    return {
+        "axisname": reader._currentRoInfo["axisname"], "axis": axis,
+        "croibg": data[0] if idx is not None else data,
+        "croibg_errors": errors[0] if idx is not None else errors,
+        "illumination_action": status, "illumination_convention": convention,
+        "correction_record": _select_curve_record(
             record, idx if idx is not None else rows, None, defer_row=True,
         ),
-    )
-    return source
+    }
 
 
 def _raise_if_cancelled(progress):
@@ -2839,17 +2895,10 @@ class RockingPeakIntegrator(qt.QMainWindow):
                         allow_empty_selection=frame_runs is not None,
                     )
                 elif rows is not None and getattr(self, "_replacement_beam", None):
-                    length, profile, horizontal = self._replacement_beam
-                    if horizontal is None:
-                        replacement = profile.corrections(
-                            np.asarray(record.alpha), length
-                        )[1]
-                    else:
-                        replacement = framewise_illumination_divisor(
-                            np.asarray(record.alpha), length, profile,
-                            horizontal_fraction=horizontal,
-                            allow_empty_selection=frame_runs is not None,
-                        )[0]
+                    replacement = _beam_divisor(
+                        self._replacement_beam, record.alpha,
+                        allow_empty=frame_runs is not None,
+                    )
                 else:
                     replacement = getattr(self, "replacement_illumination", None)
                     if rows is not None and np.ndim(replacement) == 2:

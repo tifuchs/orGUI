@@ -399,7 +399,7 @@ def _retained(schedule, buffers, entries, plan):
             else np.empty(0, dtype=np.int64)
         )
         start = end
-    return retained
+    return retained, covered, valid
 
 
 def integrate_windowed_rocking(
@@ -531,7 +531,8 @@ def integrate_windowed_rocking(
                 schedule,
                 entries,
                 half_width_deg=width,
-                chunk_frames=chunk_frames,
+                chunk_frames=256 if plan.storage == "ram" else chunk_frames,
+                chunk_rows=32 if plan.storage == "ram" else 1,
                 background=plan.field_count >= 12,
                 moments=plan.field_count == 16,
                 retained_rows=keep,
@@ -545,8 +546,7 @@ def integrate_windowed_rocking(
             )
 
         selected = len(schedule.frame_ids)
-        # In RAM mode the collector has a separate writeback pass after reading.
-        finalize_offset = 2 * selected if plan.storage == "ram" else selected
+        finalize_offset = selected
         progress = logger_utils.create_progress_logger(
             ctx.owner, finalize_offset + nr, "Extracting rocking scan"
         )
@@ -554,6 +554,7 @@ def integrate_windowed_rocking(
         if plan.storage == "bounded":
             open_writer()
         required = np.zeros(nf, dtype=bool)
+        completed = np.zeros(nf, dtype=bool)
         buffers = plan.allocate_buffers()
         batches = _batches(ctx, schedule, kernel, plan, buffers, required, progress)
         try:
@@ -564,26 +565,15 @@ def integrate_windowed_rocking(
                         raise si.IntegrationCancelled()
                     if writer is not None:
                         writer.write_packed(ids, values)
+                    else:
+                        completed[ids] = True
         finally:
             batches.close()
         del values, kernel
         if writer is None:
-            open_writer(_retained(schedule, buffers, entries, plan))
-            for start in plan.batch_starts:
-                end = min(nf, start + plan.batch_width)
-                a, b = np.searchsorted(schedule.frame_ids, [start, end])
-                if a < b:
-                    progress.update(selected + int(a))
-                    si._validate_context(ctx)
-                    if progress.wasCanceled():
-                        raise si.IntegrationCancelled()
-                    writer.write_packed(
-                        schedule.frame_ids[a:b],
-                        buffers[
-                            0,
-                            schedule.frame_offsets[start] : schedule.frame_offsets[end],
-                        ],
-                    )
+            keep, covered, valid = _retained(schedule, buffers, entries, plan)
+            open_writer(keep)
+            writer.use_packed_buffer(buffers[0], completed, covered, valid)
         del buffers
         writer.finish_extraction()
         ctx = replace(ctx, _interception_required_frames=required)
@@ -610,6 +600,9 @@ def integrate_windowed_rocking(
                     scan_metadata=metadata,
                     progress=progress,
                     progress_offset=finalize_offset + offset,
+                    write_buffer_bytes=(
+                        budget - plan.finalize_bytes if plan.storage == "ram" else 0
+                    ),
                 )
             else:
                 identifier = e.get("id", e["name"])
@@ -619,6 +612,10 @@ def integrate_windowed_rocking(
             offset += n
             progress.update(finalize_offset + offset)
         state = "complete"
+        stats["planned_peak_bytes"] = max(
+            stats["planned_peak_bytes"],
+            plan.finalize_bytes + writer.line_write_peak_bytes,
+        )
         result = dict(
             status="success" if writer.published else "error",
             paths=list(writer.published),

@@ -218,7 +218,7 @@ def _sampled_group(
         pbackground,
         frame_ids=frames,
     )
-    # Raw counters and schema aliases already reside at their final locations.
+    # The writer preserves raw counters and their hard-linked schema aliases.
     sampled = {
         f"rois/{key}": fields[key]
         for key in (
@@ -265,6 +265,77 @@ def _sampled_group(
     return sampled
 
 
+class _LineOutput:
+    """Combine computed tiles into a line write within the remaining RAM budget."""
+
+    def __init__(self, writer, name, allowance):
+        self.writer = writer
+        self.name = name
+        self.allowance = allowance
+        self.tiles = []
+        self.reserved = 0
+        self.sample_keys = None
+
+    def append(self, rows, row_fields, sample_rows, frames, fields):
+        """Reserve gather and HDF5 selection workspace before retaining a tile."""
+        tile = (rows, row_fields, sample_rows, frames, fields)
+        if not self.allowance:
+            self._write(*tile)
+            return
+        # The tile currently being computed is already in the planner's science
+        # allowance. Charge retained arrays, their concatenation and the sorted
+        # coordinates/low-level HDF5 selection used during the combined write.
+        payload = rows.nbytes + sample_rows.nbytes + frames.nbytes
+        payload += sum(a.nbytes for a in row_fields.values())
+        payload += sum(a.nbytes for a in fields.values())
+        charge = 2 * payload + 192 * len(frames) + 1024 * (
+            len(fields) + len(row_fields) + 1
+        )
+        if (self.reserved + charge > self.allowance
+                or (self.tiles and row_fields.keys() != self.tiles[0][1].keys())
+                or (fields and self.sample_keys is not None
+                    and fields.keys() != self.sample_keys)):
+            self.flush()
+        if charge > self.allowance:
+            self._write(*tile)
+        else:
+            self.tiles.append(tile)
+            self.reserved += charge
+            if fields:
+                self.sample_keys = fields.keys()
+            self.writer.line_write_peak_bytes = max(
+                self.writer.line_write_peak_bytes, self.reserved
+            )
+
+    def _write(self, rows, row_fields, sample_rows, frames, fields):
+        self.writer.write_row_fields(self.name, rows, row_fields)
+        if len(frames):
+            self.writer.write_derived(
+                self.name, sample_rows, frames, fields, complete_rows=True,
+            )
+
+    def flush(self):
+        """Write each field for the buffered rows to its final dataset."""
+        if not self.tiles:
+            return
+        if len(self.tiles) == 1:
+            self._write(*self.tiles[0])
+        else:
+            rows, metadata, sample_rows, frames, fields = zip(*self.tiles, strict=True)
+            # Scientific fields are common to measured tiles; wholly uncovered
+            # tiles contribute row metadata and never allocate sampled chunks.
+            measured = [f for f in fields if f]
+            row_fields = {k: np.concatenate([m[k] for m in metadata])
+                          for k in metadata[0]}
+            sampled = {k: np.concatenate([f[k] for f in measured])
+                       for k in measured[0]} if measured else {}
+            self._write(np.concatenate(rows), row_fields, np.concatenate(sample_rows),
+                        np.concatenate(frames), sampled)
+        self.tiles.clear()
+        self.reserved = 0
+        self.sample_keys = None
+
+
 def _finalize_sparse_rocking_line(
     context,
     writer,
@@ -277,6 +348,7 @@ def _finalize_sparse_rocking_line(
     scan_metadata,
     progress=None,
     progress_offset=0,
+    write_buffer_bytes=0,
 ):
     """Assemble one line from its original frame and ROI coordinates, then publish."""
     name = entry["result_name"]
@@ -306,6 +378,7 @@ def _finalize_sparse_rocking_line(
         if "rectangles" in entry
         else science._rocking_center_array(entry["rois"])
     )
+    pending = _LineOutput(writer, name, write_buffer_bytes)
     for start in range(0, len(kept), curve_tile):
         if progress is not None:
             progress.update(progress_offset + int(kept[start]))
@@ -336,8 +409,8 @@ def _finalize_sparse_rocking_line(
                     name,
                     points[original[ambiguous]],
                 )
-        writer.write_row_fields(name, rows, row_fields)
         if not len(columns):
+            pending.append(rows, row_fields, local, columns, {})
             continue
         output = {path: values[columns] for path, values in policy_samples.items()}
         # ROIs with identical visits share a rectangular invocation of the
@@ -382,8 +455,14 @@ def _finalize_sparse_rocking_line(
                         sampled["rois/croibg"][j],
                         sampled["rois/croibg_errors"][j],
                     )
-        writer.write_derived(name, rows[local], columns, output)
+        if writer._packed_buffer is not None:
+            output.update({f"rois/{key}": values for key, values in
+                           zip(writer._raw_fields, raw, strict=True)})
+        pending.append(rows, row_fields, rows[local], columns, output)
     science._validate_context(context)
+    if progress is not None and progress.wasCanceled():
+        raise science.IntegrationCancelled()
+    pending.flush()
     if progress is not None and progress.wasCanceled():
         raise science.IntegrationCancelled()
     return writer.publish(

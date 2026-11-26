@@ -78,6 +78,64 @@ def _point_write(datasets, coordinates, columns):
             dataset.id.write(source, target, np.ascontiguousarray(column))
 
 
+def _write_rectangles(datasets, rows, frames, order, values):
+    """Write complete ROI rows as rectangles covering only occupied chunks."""
+    chunk_rows, chunk_frames = datasets[0].chunks
+    sorted_rows = rows[order]
+    first_row, last_row = sorted_rows[0], sorted_rows[-1] + 1
+    row_origin = first_row // chunk_rows
+    frame_origin = frames.min() // chunk_frames
+    height = (last_row - 1) // chunk_rows - row_origin + 1
+    width = frames.max() // chunk_frames - frame_origin + 1
+    # A scattered selection can have a much larger bounding box than payload.
+    # Bound both the routing grid and the largest fill-padded field buffer by
+    # the existing per-sample collector allowance.
+    occupied = None
+    if int(height) * int(width) <= len(rows):
+        grid = np.zeros((height, width), dtype=bool)
+        grid[rows // chunk_rows - row_origin,
+             frames // chunk_frames - frame_origin] = True
+        if np.count_nonzero(grid) * chunk_rows * chunk_frames <= 8 * len(rows):
+            occupied = grid
+    if occupied is None:
+        coords = np.column_stack((sorted_rows, frames[order])).astype(np.uint64)
+        _point_write(datasets, coords, (field[order] for field in values))
+        return
+
+    changes = np.flatnonzero(np.any(occupied[1:] != occupied[:-1], axis=1)) + 1
+    boundaries = np.r_[0, changes, height]
+    for top, bottom in zip(boundaries[:-1], boundaries[1:], strict=True):
+        starts, stops = _runs(occupied[top])
+        if not len(starts):
+            continue
+        # Adjacent RAM flushes may share a physical chunk. Limit the
+        # assignment to rows owned by this flush, including at its edges.
+        lo = max(first_row, (row_origin + top) * chunk_rows)
+        hi = min(last_row, (row_origin + bottom) * chunk_rows)
+        begin, end = np.searchsorted(sorted_rows, [lo, hi])
+        slots = order[begin:end]
+        starts = (starts + frame_origin) * chunk_frames
+        stops = np.minimum((stops + frame_origin) * chunk_frames,
+                           datasets[0].shape[1])
+        if len(starts) > 1:
+            band = np.searchsorted(stops, frames[slots], side="right")
+            slots = slots[np.argsort(band, kind="stable")]
+            offsets = np.cumsum(np.bincount(band))
+        else:
+            offsets = [len(slots)]
+        pos = 0
+        for left, right, stop in zip(starts, stops, offsets, strict=True):
+            part = slots[pos:stop]
+            at = (rows[part] - lo) * (right - left) + frames[part] - left
+            for dataset, field in zip(datasets, values, strict=True):
+                block = np.full((hi - lo, right - left), dataset.fillvalue,
+                                dtype=dataset.dtype)
+                block.ravel()[at] = field[part]
+                dataset[lo:hi, left:right] = block
+                del block
+            pos = stop
+
+
 class _RowCompactor:
     """Move bounded groups of occupied samples without materializing dense rows."""
 
@@ -158,6 +216,7 @@ class _SparseRockingWriter(_RockingFrameWriter):
         *,
         half_width_deg,
         chunk_frames=256,
+        chunk_rows=1,
         max_points_per_write=None,
         background=False,
         moments=False,
@@ -165,12 +224,13 @@ class _SparseRockingWriter(_RockingFrameWriter):
     ):
         self._schedule = schedule
         self._chunk_frames = index(chunk_frames)
+        self._chunk_rows = index(chunk_rows)
         self._point_limit = (
             None if max_points_per_write is None else index(max_points_per_write)
         )
         self._half_width = float(half_width_deg)
         if (
-            self._chunk_frames < 1
+            min(self._chunk_frames, self._chunk_rows) < 1
             or (self._point_limit is not None and self._point_limit < 1)
             or not np.isfinite(self._half_width)
             or self._half_width < 0
@@ -196,6 +256,8 @@ class _SparseRockingWriter(_RockingFrameWriter):
         self._rank[schedule.roi_order] = np.arange(len(schedule.roi_order))
         self._covered = np.zeros(total, dtype=bool)
         self._valid = np.zeros(total, dtype=bool)
+        self._packed_buffer = None
+        self.line_write_peak_bytes = 0
         self._expected = np.diff(schedule.frame_offsets) > 0
         self._complete = np.zeros_like(self._expected)
         self._finished = False
@@ -267,7 +329,7 @@ class _SparseRockingWriter(_RockingFrameWriter):
         if np.dtype(dtype).kind == "f":
             kwargs["fillvalue"] = np.nan
         chunks = (
-            (1, min(self.frames, self._chunk_frames))
+            (min(rows or 1, self._chunk_rows), min(self.frames, self._chunk_frames))
             if shape[1:] == (self.frames,)
             else True
         )
@@ -382,6 +444,19 @@ class _SparseRockingWriter(_RockingFrameWriter):
         except Exception:
             self._failed = True
             raise
+
+    def use_packed_buffer(self, values, completed, covered, valid):
+        """Use the complete frame-major RAM buffer as the source for publication."""
+        self._check_open()
+        shape = (int(self._schedule.frame_offsets[-1]), len(self._raw_fields))
+        if (self._finished or self._selection is None or self._complete.any()
+                or values.shape != shape or values.dtype != np.float64
+                or not values.flags.c_contiguous):
+            raise ValueError("Expected a complete retained rocking buffer")
+        self._packed_buffer = values
+        self._complete[:] = completed
+        self._covered[:] = covered
+        self._valid[:] = valid
 
     def _line_slice(self, name):
         start = self._starts[name]
@@ -553,7 +628,8 @@ class _SparseRockingWriter(_RockingFrameWriter):
         """Read all raw fields at covered coordinates of a bounded final-row tile.
 
         Return the tile's boolean coverage and a (fields, covered pairs) array
-        in row-major order. All fields reuse the same low-level HDF5 selection.
+        in row-major order. RAM mode gathers directly from the packed buffer.
+        Bounded mode reuses one HDF5 selection across the raw counter datasets.
         """
         self._check_open()
         rows = _indices(rows, "rows")
@@ -563,6 +639,11 @@ class _SparseRockingWriter(_RockingFrameWriter):
         ranks = self._rank[self._starts[name] + original[rows]]
         active = self._active(ranks[:, None], slice(None))
         local, frames = np.nonzero(active)
+        if self._packed_buffer is not None:
+            schedule = self._schedule
+            position = (ranks[local] - schedule.first[frames]) % len(schedule.roi_order)
+            slots = schedule.frame_offsets[frames] + position
+            return active, self._packed_buffer[slots].T
         raw = np.empty((len(self._raw_fields), len(frames)), dtype=np.float64)
         if not len(frames):
             return active, raw
@@ -577,11 +658,12 @@ class _SparseRockingWriter(_RockingFrameWriter):
                 dataset.id.read(target, source, dest)
         return active, raw
 
-    def write_derived(self, name, rows, frame_ids, fields):
+    def write_derived(self, name, rows, frame_ids, fields, *, complete_rows=False):
         """Write sampled fields for aligned final-row/source-frame coordinates.
 
         Keys are canonical line-relative paths such as `rois/croibg`.
-        Alias paths and raw counters belong to the existing schema writer.
+        RAM publication also supplies raw counters at the same coordinates.
+        Set `complete_rows` only when this call owns all samples in its ROI rows.
         """
         self._check_open()
         original = self._finalized[name]
@@ -608,7 +690,9 @@ class _SparseRockingWriter(_RockingFrameWriter):
                 _field_path(path)
                 if path in self._row_paths:
                     raise ValueError(f"Expected a sampled field: {path}")
-                if path in {f"rois/{k}" for k in self._raw_fields} or (
+                if (self._packed_buffer is None and path in {
+                    f"rois/{k}" for k in self._raw_fields
+                }) or (
                     path.startswith("ctr_curve_v3/")
                     and path.removeprefix("ctr_curve_v3/") in self._aliases
                 ):
@@ -634,6 +718,10 @@ class _SparseRockingWriter(_RockingFrameWriter):
                 values.append(value)
                 self._sample_paths.add(path)
             if not datasets:
+                return
+            if (len(order) and complete_rows and self._packed_buffer is not None
+                    and self._point_limit is None):
+                _write_rectangles(datasets, rows, frames, order, values)
                 return
             limit = self._point_limit or max(1, len(order))
             for start in range(0, len(order), limit):
