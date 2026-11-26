@@ -2264,6 +2264,7 @@ void calcMaxSum_bg(
 }
 
 #include "roi_packed.h"
+#include "roi_rocking_sampling.h"
 
 PYBIND11_MODULE(_roi_sum_cpp, module) {
     module.doc() = "CPU C++ acceleration kernels for ROI image summing.";
@@ -2433,4 +2434,5 @@ PYBIND11_MODULE(_roi_sum_cpp, module) {
     module.def("calcBgSub", &calcBgSub);
     module.def("calcMaxSum_bg", &calcMaxSum_bg);
     bind_packed_roi(module);
+    module.def("_brent_rocking_widths", &brent_rocking_widths);
 }
