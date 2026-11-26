@@ -1,7 +1,11 @@
 import numpy as np
 import pytest
 
-from orgui.app.rocking_geometry import prepare_rocking_rectangles, rocking_repair_region
+from orgui.app.rocking_geometry import (
+    prepare_rocking_rectangles,
+    rocking_geometry_prepare_bytes,
+    rocking_repair_region,
+)
 
 
 @pytest.mark.parametrize("auto", [(True, False), (False, True), (True, True)])
@@ -74,3 +78,13 @@ def test_repair_union_matches_overlapping_clipped_slices():
     expected[1:3, :4] = expected[:2, 2:6] = True
     np.testing.assert_array_equal(rocking_repair_region(bounds, (3, 6)), expected)
     assert not rocking_repair_region(bounds[:0], (3, 6)).any()
+
+
+def test_geometry_preflight_includes_detector_and_sorted_copy_when_repairing():
+    rows, shape = 21, (93, 117)
+    rectangles_bytes = rows * 5 * 4 * 8
+    plain = rocking_geometry_prepare_bytes(rows, shape)
+    repair = rocking_geometry_prepare_bytes(rows, shape, repair=True)
+    assert plain >= 2 * rectangles_bytes
+    assert repair >= 2 * rectangles_bytes + (94 * 118 * 4) + 93 * 117
+    assert repair > plain

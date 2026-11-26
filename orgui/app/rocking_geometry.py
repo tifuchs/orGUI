@@ -1,6 +1,39 @@
 """Pixel rectangles for shared multi-line rocking extraction."""
 
+from operator import index
+
 import numpy as np
+
+
+def rocking_geometry_prepare_bytes(roi_count, detector_shape, *, repair=False):
+    """Bound numeric storage for rectangle preparation, sorting and repair coverage.
+
+    Includes the five int64 rectangle arrays and their angle-sorted copy.
+    Input detector fields, upstream projection and native plans are additional.
+    The three operations run consecutively, so their scratch does not overlap.
+    """
+    rows = index(roi_count)
+    height, width = map(index, detector_shape)
+    if rows < 0 or min(height, width) <= 0:
+        raise ValueError("Expected a nonnegative ROI count and positive detector shape")
+    rectangles = 5 * rows * 4 * np.dtype(np.int64).itemsize
+    # Allow input conversions, both-axis grouped median sorts and their
+    # workspace, and the floating-point arrays used for clipping and rounding.
+    prepare = rectangles + 384 * rows
+    # np.take with its default bounds checking can buffer its output. Selecting
+    # validated ranks with mode='clip' only needs the two rectangle arrays.
+    reorder = 3 * rectangles
+    coverage = 0
+    if repair:
+        itemsize = 4 if rows <= np.iinfo(np.int32).max else 8
+        coverage = (
+            2 * rectangles + itemsize * (height + 1) * (width + 1) + height * width
+        )
+    # NumPy iterators may buffer strided inputs/outputs (notably the two
+    # in-place cumulative sums over the cropped detector array). This
+    # allowance also covers the corners' indexed updates.
+    iterator_bytes = 4 * np.getbufsize() * np.dtype(np.float64).itemsize
+    return max(prepare, reorder, coverage) + iterator_bytes
 
 
 def _center_bounds(xy, size_xy, limits_xy):
