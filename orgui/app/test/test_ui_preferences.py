@@ -6,14 +6,45 @@ from orgui.app.ui_preferences import (
     APPLICATION_NAME,
     OPENGL_KEY,
     ORGANIZATION_NAME,
+    ROI_MEMORY_KEY,
     STYLE_KEY,
     apply_saved_ui_preferences,
     configure_application_identity,
+    install_roi_memory_action,
 )
 
 
 def _settings(tmp_path):
     return qt.QSettings(str(tmp_path / "preferences.ini"), qt.QSettings.IniFormat)
+
+
+def test_global_roi_limit_preserves_other_options(tmp_path, monkeypatch):
+    """Keyboard menu action applies one budget across extraction and reduction."""
+    from types import SimpleNamespace
+    from orgui.app.scan_integration import BatchOptions
+
+    app = qt.QApplication.instance() or qt.QApplication([])
+    window = qt.QMainWindow()
+    window.roPkIntegrTab = SimpleNamespace()
+    window.rocking_batch_options = BatchOptions(curves=3)
+    settings = _settings(tmp_path)
+    settings.setValue(ROI_MEMORY_KEY, 1024)
+    menu = window.menuBar().addMenu("&Config")
+    action = install_roi_memory_action(menu, window, settings)
+    assert action in menu.actions() and "&" in action.text()
+    assert window.rocking_batch_options == BatchOptions(curves=3, memory_mib=1024)
+    assert window.roPkIntegrTab.rocking_batch_options.memory_mib == 1024
+
+    answers = iter([(512, False), (4096, True)])
+    monkeypatch.setattr(qt.QInputDialog, "getInt", lambda *a: next(answers))
+    action.trigger()
+    assert window.rocking_batch_options.memory_mib == 1024
+    action.trigger()
+    assert window.rocking_batch_options == BatchOptions(curves=3, memory_mib=4096)
+    assert window.roPkIntegrTab.rocking_batch_options.memory_mib == 4096
+    assert settings.value(ROI_MEMORY_KEY, type=int) == 4096
+    window.deleteLater()
+    app.sendPostedEvents(window, qt.QEvent.DeferredDelete)
 
 
 def test_configure_application_identity_uses_portable_names():

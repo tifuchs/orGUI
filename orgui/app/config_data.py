@@ -1022,6 +1022,8 @@ def roi_to_nxdict(state):
         values = getattr(state, name)
         if values:
             nxdict[name] = _nx_group(dict(values), _ROI_UNITS[name])
+    if state.rocking_scan.get("peak_window_half_width_deg") is not None:
+        nxdict["rocking_scan"]["@peak_window_half_width_unit"] = "deg"
     if state.lines:
         from .scan_integration import normalize_lines
         modes = {"@NX_class": "NXcollection"}
@@ -1458,6 +1460,11 @@ class ConfigData:
                 values = getattr(self.roi, name)
                 if values:
                     options[name] = dict(values)
+            # A saved configuration without an angular window used every
+            # frame. Loading it after a windowed job must restore that choice.
+            options.setdefault("rocking_scan", {}).setdefault(
+                "peak_window_half_width_deg", None
+            )
             gui.scanSelector.set_integration_options(options)
             # Only if this configuration actually recorded them: a file
             # written before these existed must leave the dialog at whatever

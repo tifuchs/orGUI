@@ -646,6 +646,27 @@ class QScanSelector(qt.QMainWindow):
         ro_panel_layout.addWidget(self.autoROIHsize, 5, 2)
         ro_panel_layout.addWidget(self.autoROIVsize, 5, 3)
 
+        self.use_peak_window = qt.QCheckBox("Limit to &predicted peak")
+        self.peak_half_width = qt.QLineEdit("5")
+        self.peak_half_width.setAccessibleName("Peak window half-width in degrees")
+        self.peak_half_width.setToolTip(
+            "Include frames within this angular distance of each ROI's predicted "
+            "peak. Both boundaries are included. Zero selects exact matches."
+        )
+        validator = qt.QDoubleValidator(self.peak_half_width)
+        validator.setBottom(0.0)
+        locale = qt.QLocale.c()
+        locale.setNumberOptions(qt.QLocale.RejectGroupSeparator)
+        validator.setLocale(locale)
+        self.peak_half_width.setValidator(validator)
+        self.peak_half_width.setEnabled(False)
+        self.use_peak_window.toggled.connect(self.peak_half_width.setEnabled)
+        width_label = qt.QLabel("Half-&width (°)")
+        width_label.setBuddy(self.peak_half_width)
+        ro_panel_layout.addWidget(self.use_peak_window, 6, 0, 1, 2)
+        ro_panel_layout.addWidget(width_label, 6, 2)
+        ro_panel_layout.addWidget(self.peak_half_width, 6, 3)
+
         rocking_integration_group.setLayout(ro_panel_layout)
 
         self.ro_H_0_dialog = HKLDialog(
@@ -1062,6 +1083,19 @@ class QScanSelector(qt.QMainWindow):
     def _rocking_controls(self):
         return {"delta_s": self.roscanDeltaS, "max_s": self.roscanMaxS}
 
+    def peak_window_half_width_deg(self):
+        """Return the inclusive half-width in motor degrees, or None for all frames."""
+        if self.use_peak_window.isChecked():
+            return self._validated_peak_width(self.peak_half_width.text())
+        return None
+
+    @staticmethod
+    def _validated_peak_width(value):
+        width = float(value)
+        if not np.isfinite(width) or width < 0.0:
+            raise ValueError("Peak window half-width must be finite and nonnegative")
+        return width
+
     def set_integration_options(self, ddict):
         """Restore integration options from a mapping.
 
@@ -1118,6 +1152,11 @@ class QScanSelector(qt.QMainWindow):
         """
         controls = self._rocking_controls
         ddict = canonical_options(ddict)
+        if "peak_window_half_width_deg" in ddict:
+            width = ddict["peak_window_half_width_deg"]
+            if width is not None:
+                self.peak_half_width.setText(str(self._validated_peak_width(width)))
+            self.use_peak_window.setChecked(width is not None)
         for key, value in ddict.items():
             control = controls.get(key)
             if control is not None:
@@ -1129,7 +1168,8 @@ class QScanSelector(qt.QMainWindow):
 
         :returns: The switches as flat booleans, plus ``advanced`` (the
             region-of-interest options dialog), ``region`` (sizes and
-            automatic sizing) and ``rocking_scan`` (the ``s`` sampling).
+            automatic sizing) and ``rocking_scan`` (the ``s`` sampling and optional
+            ``peak_window_half_width_deg`` in measured motor degrees).
             ``lines`` holds ordered stationary and rocking line collections
             with vectors in r.l.u.; an empty collection uses the existing controls.
             ``polarization_mode`` is ``"pixel"`` (default) or ``"center"``
@@ -1152,6 +1192,9 @@ class QScanSelector(qt.QMainWindow):
             (name, control.value())
             for name, control in self._rocking_controls.items()
         )
+        width = self.peak_window_half_width_deg()
+        if width is not None:
+            ddict["rocking_scan"]["peak_window_half_width_deg"] = width
         ddict["lines"] = {
             mode: self.get_integration_lines(mode)
             for mode in ("stationary", "rocking")

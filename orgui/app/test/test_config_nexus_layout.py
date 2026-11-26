@@ -542,3 +542,4 @@ def test_an_old_configuration_does_not_touch_the_unrecorded_switches():
     assert "footprint" not in captured
     assert "normalization" not in captured
     assert "region" not in captured
+    assert captured["rocking_scan"] == {"peak_window_half_width_deg": None}

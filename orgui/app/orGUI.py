@@ -78,6 +78,7 @@ from .ArrayTableDialog import ArrayTableDialog
 from .MaskConfigDialog import MaskConfigDialog
 from .HDF5SettingsDialog import HDF5SettingsDialog
 from .StyleDialog import StyleDialog
+from .ui_preferences import install_roi_memory_action
 from .silx_compat import _install_png_buffer_compat
 from .ReconstructionDialog import ReconstructionDialog
 from .bgroi import RectangleBgROI
@@ -487,6 +488,7 @@ class orGUI(qt.QMainWindow):
         config_menu.addAction(xtalParamsAct)
         config_menu.addSeparator()
         config_menu.addAction(cpucountAct)
+        install_roi_memory_action(config_menu, self)
         config_menu.addAction(self.dbCompressionAct)
         config_menu.addAction(self.maskConfigAct)
         config_menu.addAction(self.autoLoadAct)

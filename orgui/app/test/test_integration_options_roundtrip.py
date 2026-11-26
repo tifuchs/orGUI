@@ -182,6 +182,42 @@ ADVANCED = {
 ROCKING = {"delta_s": 0.0019, "max_s": 5.0}
 
 
+@pytest.mark.parametrize("half_width", [0.0, 5.0, 1.234567891234e-11])
+def test_peak_window_round_trip(selector, tmp_path, half_width):
+    """Distinguish zero width from full coverage and keep degree precision."""
+    from silx.io.dictdump import dicttonx, nxtodict
+
+    key = "peak_window_half_width_deg"
+    assert key not in selector.get_integration_options()["rocking_scan"]
+    selector.set_integration_options({"rocking_scan": {key: half_width}})
+    selector.set_integration_options({"rocking_scan": {"delta_s": 0.002}})
+    assert selector.peak_window_half_width_deg() == half_width
+    assert selector.peak_half_width.isEnabled()
+    assert selector.peak_half_width.hasAcceptableInput()
+    path = tmp_path / "window.h5"
+    state = ROIState(rocking_scan=selector.get_integration_options()["rocking_scan"])
+    dicttonx({"roi": roi_to_nxdict(state)}, path)
+    stored = nxtodict(path)["roi"]
+    assert stored["rocking_scan"]["@peak_window_half_width_unit"] == "deg"
+    assert stored["rocking_scan"]["@unit"] == "rlu"
+    selector.set_integration_options({"rocking_scan": {key: None}})
+    assert selector.peak_window_half_width_deg() is None
+    assert not selector.peak_half_width.isEnabled()
+    selector.set_integration_options({
+        "rocking_scan": roi_from_nxdict(stored).rocking_scan,
+    })
+    assert selector.peak_window_half_width_deg() == half_width
+
+
+@pytest.mark.parametrize("value", [-1.0, np.nan, np.inf])
+def test_invalid_peak_window_is_rejected_before_enabling(selector, value):
+    with pytest.raises(ValueError, match="half-width"):
+        selector.set_integration_options({
+            "rocking_scan": {"peak_window_half_width_deg": value},
+        })
+    assert selector.peak_window_half_width_deg() is None
+
+
 def test_every_setting_round_trips_through_the_widgets(selector):
     """Set everything, read it back, get the same thing."""
     selector.set_integration_options({
