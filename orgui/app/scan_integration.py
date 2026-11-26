@@ -1236,7 +1236,8 @@ def _bkgkeys(self, coords):
     return leftkey, rightkey, topkey, bottomkey
 
 
-def _polarization_arm_factor(self, dc, row, column, row_size, column_size, alpha):
+def _polarization_arm_factor(self, dc, row, column, row_size, column_size, alpha,
+                             *, arm_angles=None):
     """Per-frame factor moving the polarization onto the real arm position.
 
     The per-pixel polarization array is built once, from the calibrated
@@ -1283,7 +1284,7 @@ def _polarization_arm_factor(self, dc, row, column, row_size, column_size, alpha
     :returns: The factor per frame.
     :rtype: numpy.ndarray
     """
-    gamma_arm, delta_arm = self.getArmAngles()
+    gamma_arm, delta_arm = self.getArmAngles() if arm_angles is None else arm_angles
     if _polarization_mode(self) == "center":
         return detector_corrections.roi_center_inverse_polarization(
             dc, row, column, alpha, gamma_arm, delta_arm
@@ -3203,6 +3204,38 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
     return sumImage, P_croi, P_bgroi
 
 
+def _rocking_center_array(rois):
+    center = rois["center"]
+    if isinstance(center, np.ndarray):
+        return center
+    return np.asarray([
+        ((x.start, x.stop), (y.start, y.stop)) for x, y in center
+    ], dtype=np.int64).reshape(-1, 2, 2)
+
+
+def _rocking_roi_edges(center):
+    return dict(x_start=center[:, 0, 0], x_stop=center[:, 0, 1],
+                y_start=center[:, 1, 0], y_stop=center[:, 1, 1])
+
+
+def _rocking_peak_fields(refldict, roi_count):
+    fields = {}
+    if "angles" in refldict:
+        for column, key in enumerate(("alpha", "delta", "gamma", "omega",
+                                      "chi", "phi")):
+            fields[key + "_pk"] = np.rad2deg(refldict["angles"][:, column])
+        fields["theta_pk"] = -fields["omega_pk"]
+        if "s_masked" in refldict:
+            fields["s"] = np.asarray(refldict["s_masked"])
+            if "H_1" in refldict:
+                fields["H_0"] = np.broadcast_to(refldict["H_0"], (roi_count, 3))
+                fields["H_1"] = np.broadcast_to(refldict["H_1"], (roi_count, 3))
+                fields["HKL_pk"] = fields["H_0"] + fields["s"][:, None] * fields["H_1"]
+            else:
+                fields["HKL_pk"] = np.asarray(refldict["hkl_masked"])
+    return fields
+
+
 def _assemble_rocking_tile(
     self,
     xylist,
@@ -3215,23 +3248,15 @@ def _assemble_rocking_tile(
     P_bgroi,
     *,
     row_offset=0,
+    frame_ids=None,
 ):
     """Construct existing output quantities for a bounded group of curves."""
     dc = self.ubcalc.detectorCal
     options = self.scanSelector.get_integration_options()
     use_polarization = options["polarization"]
     corr = options["solid_angle"] or use_polarization
-    rocking_roi_edges = {
-        edge: np.asarray(
-            [getattr(region[axis], bound) for region in rois["center"]], dtype=np.int64
-        )
-        for edge, axis, bound in (
-            ("x_start", 0, "start"),
-            ("x_stop", 0, "stop"),
-            ("y_start", 1, "start"),
-            ("y_stop", 1, "stop"),
-        )
-    }
+    center = _rocking_center_array(rois)
+    rocking_roi_edges = _rocking_roi_edges(center)
     croi1_all = counters[0]
     cpixel1_all = counters[1]
     bgroi1_all = counters[2]
@@ -3245,13 +3270,7 @@ def _assemble_rocking_tile(
     bgimg_bgroi1_all = counters[10]
     bgimg_bgpixel1_all = counters[11]
     roi_moments = counters[12:16] if len(counters) >= 16 else None
-    nominal_rocking_pixels = np.asarray(
-        [
-            (region[0].stop - region[0].start) * (region[1].stop - region[1].start)
-            for region in rois["center"]
-        ],
-        dtype=np.float64,
-    )
+    nominal_rocking_pixels = np.prod(center[:, :, 1] - center[:, :, 0], axis=1)
     _warn_masked_peak_scaling(
         cpixel1_all,
         np.broadcast_to(nominal_rocking_pixels, cpixel1_all.shape),
@@ -3260,10 +3279,13 @@ def _assemble_rocking_tile(
 
     frame_count, roi_count = croi1_all.shape
     mu, om = self.getMuOm()
-    mu = np.broadcast_to(np.asarray(mu), (frame_count,))
-    om = np.broadcast_to(np.asarray(om), (frame_count,))
     gamma_arm, delta_arm = self.getArmAngles()
-    config_snapshot = self.config_snapshot
+    full_count = len(self.fscan) if frame_ids is not None else frame_count
+    selection = slice(None) if frame_ids is None else frame_ids
+    mu = np.broadcast_to(np.asarray(mu), (full_count,))[selection]
+    om = np.broadcast_to(np.asarray(om), (full_count,))[selection]
+    gamma_arm = np.broadcast_to(gamma_arm, (full_count,))[selection]
+    delta_arm = np.broadcast_to(delta_arm, (full_count,))[selection]
     fields = {
         "@NX_class": "NXcollection", "@default": "croibg",
         "@orgui_meta": "roi rocking",
@@ -3296,24 +3318,12 @@ def _assemble_rocking_tile(
              "raw_croibg_variance"), roi_moments
         ):
             fields[key] = values.T
-    if "angles" in refldict:
-        for column, key in enumerate(("alpha", "delta", "gamma", "omega",
-                                      "chi", "phi")):
-            fields[key + "_pk"] = np.rad2deg(refldict["angles"][:, column])
-        fields["theta_pk"] = -fields["omega_pk"]
-        if "s_masked" in refldict:
-            fields["s"] = np.asarray(refldict["s_masked"])
-            if "H_1" in refldict:
-                fields["H_0"] = np.broadcast_to(refldict["H_0"], (roi_count, 3))
-                fields["H_1"] = np.broadcast_to(refldict["H_1"], (roi_count, 3))
-                fields["HKL_pk"] = fields["H_0"] + fields["s"][:, None] * fields["H_1"]
-            else:
-                fields["HKL_pk"] = np.asarray(refldict["hkl_masked"])
-    croibg1_bgimg_a = None
-    croibg1_bgimg_err_a = None
+    fields.update(_rocking_peak_fields(refldict, roi_count))
+    croibg1_bgimg_a = croibg1_bgimg_err_a = None
     for d in range(croi1_all.shape[1]):
-        roi_d = rois["center"][d]
-        roi_size = (roi_d[0].stop - roi_d[0].start) * (roi_d[1].stop - roi_d[1].start)
+        if frame_ids is not None:
+            croibg1_bgimg_a = croibg1_bgimg_err_a = None
+        roi_size = nominal_rocking_pixels[d]
 
         hkl_del_gam_1 = hkl_del_gam[d]
 
@@ -3415,12 +3425,17 @@ def _assemble_rocking_tile(
             # Corr1 carries the polarization of the calibrated geometry;
             # move it onto the arm position of each frame (finding F5).
             # Exactly 1 for a detector whose arm does not move.
-            pol_arm1 = self._polarizationArmFactor(
+            arm_factor = self._polarizationArmFactor if frame_ids is None else (
+                lambda *args: _polarization_arm_factor(
+                    self, *args, arm_angles=(gamma_arm, delta_arm)
+                )
+            )
+            pol_arm1 = arm_factor(
                 dc,
                 xylist[d][1],
                 xylist[d][0],
-                roi_d[1].stop - roi_d[1].start,
-                roi_d[0].stop - roi_d[0].start,
+                fields["vsize"][d],
+                fields["hsize"][d],
                 mu,
             )
 
@@ -3464,7 +3479,7 @@ def _assemble_rocking_tile(
                 if key not in fields:
                     fields[key] = np.zeros((roi_count, frame_count))
                 fields[key][d] = values
-        if len(self.integrdataPlot.getAllCurves()) < 30:
+        if frame_ids is None and len(self.integrdataPlot.getAllCurves()) < 30:
             valid = np.isfinite(croibg1_a)
             if np.any(valid) and np.ptp(croibg1_a[valid]) > 0:
                 self.integrdataPlot.addCurve(
@@ -3473,7 +3488,10 @@ def _assemble_rocking_tile(
                     xlabel=f"trajectory/{self.fscan.axisname}",
                     ylabel="counters/croibg", yerror=croibg1_err_a[valid],
                 )
+    if frame_ids is not None:
+        return fields
     rois = fields
+    config_snapshot = self.config_snapshot
     result = {
         "@NX_class": "NXentry", "@default": "rois", "@orgui_meta": "rocking",
         "configuration": config_snapshot.to_nxdict(
@@ -3481,6 +3499,16 @@ def _assemble_rocking_tile(
         ),
         "rois": rois,
     }
+    frame_policy = _rocking_curve_policy(self, np.deg2rad(rois["alpha"]))
+    result[CURVE_CORRECTIONS_GROUP] = _rocking_curve_record(
+        self, rois, rocking_roi_edges, frame_policy, roi_moments is not None, corr
+    )
+    return result
+
+
+def _rocking_curve_policy(self, alpha):
+    """Resolve normalization and footprint using original scan measurements."""
+    config_snapshot = self.config_snapshot
     options = self.scanSelector.get_integration_options()
     beam_profile = sample_length = None
     if options["footprint"]:
@@ -3491,13 +3519,19 @@ def _assemble_rocking_tile(
         self,
         self.fscan,
         config_snapshot.corrections,
-        rois["axis"].shape[1],
+        alpha.shape[-1],
         use_normalization=options["normalization"],
         use_illumination=options["footprint"],
-        alpha=np.deg2rad(rois["alpha"]),
+        alpha=alpha,
         beam_profile=beam_profile,
         sample_length=sample_length,
     )
+    return frame_policy
+
+
+def _rocking_curve_record(self, rois, rocking_roi_edges, frame_policy, moments, corr):
+    """Construct the shared versioned contract for dense and sparse curves."""
+    config_snapshot = self.config_snapshot
     versioned_policy = frame_policy.new_contract or bool(
         frame_policy.interception_provenance
     )
@@ -3573,38 +3607,35 @@ def _assemble_rocking_tile(
         intercepted_fraction=(
             frame_policy.intercepted_fraction if versioned_policy else None
         ),
-        alpha=np.deg2rad(rois["alpha"]),
-        base_croi=rois["croi"],
-        base_croi_variance=rois.get("croi_variance", rois["croi"]),
-        base_bgroi=rois["bgroi"],
-        base_bgroi_variance=rois.get("bgroi_variance", rois["bgroi"]),
+        alpha=np.deg2rad(rois["alpha"]) if "alpha" in rois else None,
+        base_croi=rois.get("croi"),
+        base_croi_variance=rois.get("croi_variance", rois.get("croi")),
+        base_bgroi=rois.get("bgroi"),
+        base_bgroi_variance=rois.get("bgroi_variance", rois.get("bgroi")),
         base_croi_bgroi_covariance=rois.get("croi_bgroi_covariance"),
         roi_uncertainty_model=(
-            self._roi_uncertainty_model if roi_moments is not None else None
+            self._roi_uncertainty_model if moments else None
         ),
-        base_croibg=rois["ctr_croibg"],
-        base_croibg_variance=np.square(rois["ctr_croibg_errors"]),
-        combined_croi_factor=rois["Cfactor_croi"],
-        combined_bgroi_factor=rois["Cfactor_bgroi"],
-        polarization_croi_factor=rois["Pfactor_croi"],
-        polarization_bgroi_factor=rois["Pfactor_bgroi"],
-        gamma_arm=rois["gamma_arm"],
-        delta_arm=rois["delta_arm"],
-        roi_x=rois["x"],
-        roi_y=rois["y"],
-        roi_width=rois["hsize"],
-        roi_height=rois["vsize"],
-        roi_x_start=rocking_roi_edges["x_start"],
-        roi_x_stop=rocking_roi_edges["x_stop"],
-        roi_y_start=rocking_roi_edges["y_start"],
-        roi_y_stop=rocking_roi_edges["y_stop"],
+        base_croibg=rois.get("ctr_croibg"),
+        base_croibg_variance=(np.square(rois["ctr_croibg_errors"])
+                              if "ctr_croibg_errors" in rois else None),
+        combined_croi_factor=rois.get("Cfactor_croi"),
+        combined_bgroi_factor=rois.get("Cfactor_bgroi"),
+        polarization_croi_factor=rois.get("Pfactor_croi"),
+        polarization_bgroi_factor=rois.get("Pfactor_bgroi"),
+        gamma_arm=rois.get("gamma_arm"),
+        delta_arm=rois.get("delta_arm"),
+        roi_x=rois.get("x"),
+        roi_y=rois.get("y"),
+        roi_width=rois.get("hsize"),
+        roi_height=rois.get("vsize"),
+        roi_x_start=rocking_roi_edges.get("x_start"),
+        roi_x_stop=rocking_roi_edges.get("x_stop"),
+        roi_y_start=rocking_roi_edges.get("y_start"),
+        roi_y_stop=rocking_roi_edges.get("y_stop"),
         profile_provenance=profile_provenance,
     )
-    result[
-        CURVE_CORRECTIONS_GROUP
-    ] = curve_correction_record_to_nxdict(curve_record)
-
-    return result
+    return curve_correction_record_to_nxdict(curve_record)
 
 
 def fixed_roi_geometry(self, xy, **kwargs):
@@ -3612,6 +3643,10 @@ def fixed_roi_geometry(self, xy, **kwargs):
 
     :param xy:
         ROI center coordinates in detector pixels.
+    :keyword frame_ids:
+        Optional vector of source frame indices, in the desired output order.
+        Acquisition angles, detector arms and scan coordinates all use this
+        same selection.
     :returns:
         Array of shape (ROI, frame, 6): h, k, l in r.l.u., delta and
         gamma in radians, and the source scan axis.
@@ -3629,14 +3664,37 @@ def fixed_roi_geometry(self, xy, **kwargs):
         mask = kwargs["mask"]
         xy = xy[mask]
 
-    if len(np.asarray(om).shape) == 0:
-        om = np.full(len(self.fscan), om)
-
-    count = len(self.fscan)
-    mu_frames = np.broadcast_to(np.asarray(mu, dtype=np.float64), (count,))
-    # A fixed pixel looks in a different direction on every frame once the
-    # detector arm moves, so the conversion follows the arm frame by frame.
-    arm_groups = self.armFrameGroups(count)
+    source_count = len(self.fscan)
+    frame_ids = kwargs.get("frame_ids")
+    selection = slice(None)
+    if frame_ids is not None:
+        selection = np.asarray(frame_ids)
+        if (selection.ndim != 1 or (selection.size and selection.dtype.kind not in "iu")
+                or np.any(selection < 0) or np.any(selection >= source_count)):
+            raise ValueError("Expected valid source frame indices")
+        selection = selection.astype(np.intp, copy=False)
+        if not selection.size:
+            return np.empty((len(xy), 0, 6), dtype=np.float64)
+    mu_frames = np.broadcast_to(np.asarray(mu, dtype=np.float64), (source_count,))
+    mu_frames = mu_frames[selection]
+    om = np.broadcast_to(np.asarray(om), (source_count,))[selection]
+    axis = np.broadcast_to(self.fscan.axis, (source_count,))[selection]
+    count = len(om)
+    if frame_ids is None:
+        arm_groups = self.armFrameGroups(source_count)
+    else:
+        gamma_arm, delta_arm = self.getArmAngles()
+        arms = np.stack(
+            (np.broadcast_to(gamma_arm, (source_count,))[selection],
+             np.broadcast_to(delta_arm, (source_count,))[selection]), axis=1,
+        )
+        positions, inverse = np.unique(arms, axis=0, return_inverse=True)
+        if len(positions) == 1:
+            arm_groups = [(slice(None), *positions[0])]
+        else:
+            order = np.argsort(inverse, kind="stable")
+            groups = np.split(order, np.cumsum(np.bincount(inverse))[:-1])
+            arm_groups = [(indices, *pair) for indices, pair in zip(groups, positions)]
 
     hkl_del_gam = np.empty((xy.shape[0], count, 6), dtype=np.float64)
     for i, xy_i in enumerate(xy):
@@ -3661,13 +3719,15 @@ def fixed_roi_geometry(self, xy, **kwargs):
             delta[selection] = delta_s
             alpha[selection] = alpha_s
 
+        # anglesToHkl uses a scalar rotation matrix for one orientation.
+        omega = om[0] if count == 1 else om
         hkl = self.ubcalc.angles.anglesToHkl(
-            alpha, delta, gamma, om, self.ubcalc.chi, self.ubcalc.phi
+            alpha, delta, gamma, omega, self.ubcalc.chi, self.ubcalc.phi
         )
         # for i in range(len(self.fscan)):
 
         hkl_del_gam[i, :, :3] = np.array(hkl).T
         hkl_del_gam[i, :, 3] = delta
         hkl_del_gam[i, :, 4] = gamma
-        hkl_del_gam[i, :, 5] = self.fscan.axis
+        hkl_del_gam[i, :, 5] = axis
     return hkl_del_gam

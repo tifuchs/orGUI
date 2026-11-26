@@ -549,6 +549,34 @@ class _SparseRockingWriter(_RockingFrameWriter):
             offset = dest.stop
         return frames, values
 
+    def read_covered_tile(self, name, rows):
+        """Read all raw fields at covered coordinates of a bounded final-row tile.
+
+        Return the tile's boolean coverage and a (fields, covered pairs) array
+        in row-major order. All fields reuse the same low-level HDF5 selection.
+        """
+        self._check_open()
+        rows = _indices(rows, "rows")
+        original = self._finalized[name]
+        if np.any((rows < 0) | (rows >= len(original))) or np.any(np.diff(rows) <= 0):
+            raise ValueError("Expected distinct increasing final rows")
+        ranks = self._rank[self._starts[name] + original[rows]]
+        active = self._active(ranks[:, None], slice(None))
+        local, frames = np.nonzero(active)
+        raw = np.empty((len(self._raw_fields), len(frames)), dtype=np.float64)
+        if not len(frames):
+            return active, raw
+        datasets = [self._datasets[name][f"rois/{field}"] for field in self._raw_fields]
+        with (
+            closing(datasets[0].id.get_space()) as source,
+            closing(h5py.h5s.create_simple((len(frames),))) as target,
+        ):
+            coords = np.column_stack((rows[local], frames)).astype(np.uint64)
+            source.select_elements(coords)
+            for dataset, dest in zip(datasets, raw, strict=True):
+                dataset.id.read(target, source, dest)
+        return active, raw
+
     def write_derived(self, name, rows, frame_ids, fields):
         """Write sampled fields for aligned final-row/source-frame coordinates.
 
@@ -586,8 +614,14 @@ class _SparseRockingWriter(_RockingFrameWriter):
                 ):
                     raise ValueError(f"Raw or aliased field: {path}")
                 value = np.asarray(value)
-                if value.shape != rows.shape or value.dtype.kind != "f":
-                    raise ValueError(f"Expected floating-point samples for {path}")
+                flag = path in {
+                    "ctr_curve_v3/profile/interception_valid",
+                    "ctr_curve_v3/profile/interception_required",
+                }
+                if value.shape != rows.shape or value.dtype.kind not in (
+                    "fb" if flag else "f"
+                ):
+                    raise ValueError(f"Unexpected sampled dtype or shape for {path}")
                 dataset = self._datasets[name].get(path)
                 if dataset is None:
                     dataset = self._create_row_dataset(
@@ -617,6 +651,9 @@ class _SparseRockingWriter(_RockingFrameWriter):
         rows = _indices(rows, "rows")
         if np.any(np.diff(rows) <= 0) or np.any((rows < 0) | (rows >= final_count)):
             raise ValueError("Expected distinct increasing final rows")
+        selection = rows
+        if len(rows) and rows[-1] - rows[0] + 1 == len(rows):
+            selection = slice(rows[0], rows[-1] + 1)
         try:
             for path, values in fields.items():
                 _field_path(path)
@@ -635,7 +672,7 @@ class _SparseRockingWriter(_RockingFrameWriter):
                         name, path, values.shape[1:], values.dtype
                     )
                     dataset.resize(final_count, axis=0)
-                dataset[rows] = values
+                dataset[selection] = values
                 self._row_paths.add(path)
         except Exception:
             self._failed = True

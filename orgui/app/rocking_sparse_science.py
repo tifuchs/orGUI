@@ -1,0 +1,387 @@
+"""Scientific finalization of sparse rocking curves on the collector thread."""
+
+import logging
+
+import numpy as np
+
+from . import scan_integration as science
+from .config_data import CURVE_CORRECTIONS_GROUP
+
+logger = logging.getLogger(__name__)
+
+
+def _peak_arms(context, alpha_pk, theta_pk):
+    """Resolve primary-beam arms [rad] using available predicted motor angles [deg]."""
+    size = len(context.fscan)
+    mu, om = context.getMuOm()
+    gamma, delta = (np.broadcast_to(a, (size,)) for a in context.getArmAngles())
+    axes = []
+    if alpha_pk is not None:
+        axes.append((np.broadcast_to(np.rad2deg(mu), (size,)), alpha_pk))
+    if theta_pk is not None:
+        axes.append((np.broadcast_to(-np.rad2deg(om), (size,)), theta_pk))
+    # A fixed-pixel request can supply only its scan motor. In this case
+    # there is no prediction for the other coordinate to contribute a term.
+    finite = np.ones(len(axes[0][1]), dtype=bool)
+    trace = np.ones(size, dtype=bool)
+    for axis, peak in axes:
+        finite &= np.isfinite(peak)
+        trace &= np.isfinite(axis)
+    if np.any(trace) and np.all(gamma == gamma[0]) and np.all(delta == delta[0]):
+        return np.where(finite, gamma[0], np.nan), np.where(finite, delta[0], np.nan)
+    distance = np.zeros((len(finite), size))
+    for axis, peak in axes:
+        distance += ((axis - peak[:, None] + 180) % 360 - 180) ** 2
+    distance[:, ~trace] = np.inf
+    nearest = np.argmin(distance, axis=1)
+    ok = finite & np.any(trace)
+    return np.where(ok, gamma[nearest], np.nan), np.where(ok, delta[nearest], np.nan)
+
+
+def _curve_metadata(context, moments, entry):
+    options = context.scanSelector.get_integration_options()
+    cache = context._frame_policy_cache
+    cache_key = "sparse_rocking_frame_policy"
+    if cache is not None and cache_key in cache:
+        policy = cache[cache_key]
+    else:
+        alpha = np.broadcast_to(context.getMuOm()[0], (1, len(context.fscan)))
+        policy = science._rocking_curve_policy(context, np.deg2rad(np.rad2deg(alpha)))
+        if cache is not None:
+            cache[cache_key] = policy
+    record = science._rocking_curve_record(
+        context,
+        {},
+        {},
+        policy,
+        moments,
+        options["solid_angle"] or options["polarization"],
+    )
+    # Row-shaped policies use sparse samples. One-dimensional scan metadata
+    # (e.g. monitor/exposure) must retain every original source index.
+    sampled = {}
+    for group in ("normalization", "illumination", "profile"):
+        for key, value in tuple(record[group].items()):
+            if np.ndim(value) == 2 and key != "components":
+                if np.shape(value) != (1, len(context.fscan)):
+                    raise ValueError(
+                        f"Unexpected rocking frame policy shape for {group}/{key}"
+                    )
+                sampled[f"{CURVE_CORRECTIONS_GROUP}/{group}/{key}"] = value[0]
+                del record[group][key]
+    metadata = {
+        "@NX_class": "NXentry",
+        "@default": "rois",
+        "@orgui_meta": "rocking",
+        "configuration": context.config_snapshot.to_nxdict(
+            role="integration", source="integration_save"
+        ),
+        CURVE_CORRECTIONS_GROUP: record,
+        "rois": {
+            "@NX_class": "NXcollection",
+            "@default": "croibg",
+            "@orgui_meta": "roi rocking",
+            "@detector_arm_unit": "rad",
+            "@detector_arm_angle_frame": "prim",
+        },
+    }
+    for k in ("effective_delta_s", "intersection"):
+        if k in entry:
+            metadata[f"@orgui_{k}"] = entry[k]
+    return metadata, sampled
+
+
+def _row_fields(context, entry, xy, center, original):
+    edges = science._rocking_roi_edges(center)
+    result = {
+        "rois/x": xy[:, 0],
+        "rois/y": xy[:, 1],
+        "rois/hsize": edges["x_stop"] - edges["x_start"],
+        "rois/vsize": edges["y_stop"] - edges["y_start"],
+    }
+    for k, values in edges.items():
+        result[f"{CURVE_CORRECTIONS_GROUP}/geometry/roi_{k}"] = values
+    for k in ("chi", "phi"):
+        value = np.atleast_1d(np.rad2deg(getattr(context.ubcalc, k)))
+        result[f"rois/{k}"] = np.broadcast_to(value, (len(xy), value.size))
+    reflections = dict(entry.get("reflections") or {})
+    for k in ("angles", "hkl_masked", "s_masked"):
+        if k in reflections:
+            reflections[k] = np.asarray(reflections[k])[original]
+    peak = science._rocking_peak_fields(reflections, len(xy))
+    if entry.get("peak_centers_deg") is not None:
+        motor_pk = np.asarray(entry["peak_centers_deg"])[original]
+        if context.fscan.axisname == "th":
+            peak["theta_pk"] = motor_pk
+            peak["omega_pk"] = -motor_pk
+        elif context.fscan.axisname == "mu":
+            peak["alpha_pk"] = motor_pk
+    if "alpha_pk" in peak or "theta_pk" in peak:
+        peak["gamma_arm_pk"], peak["delta_arm_pk"] = _peak_arms(
+            context, peak.get("alpha_pk"), peak.get("theta_pk")
+        )
+    result.update({f"rois/{k}": v for k, v in peak.items()})
+    return result
+
+
+def _preview(context, result_name, row, frames, axis, signal, error):
+    if len(context.integrdataPlot.getAllCurves()) >= 30:
+        return
+    valid = np.isfinite(signal)
+    if not valid.any() or not np.ptp(signal[valid]) > 0:
+        return
+    # Silx breaks lines on NaNs. Preserve a break between separate visits.
+    gaps = np.flatnonzero(np.diff(frames) != 1) + 1
+    context.integrdataPlot.addCurve(
+        np.insert(axis, gaps, np.nan),
+        np.insert(signal, gaps, np.nan),
+        legend=f"{context.activescanname}_{result_name}_{row}",
+        xlabel=f"trajectory/{context.fscan.axisname}",
+        ylabel="counters/croibg",
+        yerror=np.insert(error, gaps, np.nan),
+    )
+
+
+def _possible_fits(entry, rows, mask):
+    """Test whether any future frame could supply an unmasked background pixel."""
+    # The native fit drops polynomial order down to zero. One finite,
+    # unmasked background pixel suffices. Repair applies only to the center.
+    if "rectangles" in entry:
+        strips = entry["rectangles"][1:, rows]
+    else:
+        strips = np.array(
+            [
+                [
+                    ((x.start, x.stop), (y.start, y.stop))
+                    for x, y in (entry["rois"][key][row] for row in rows)
+                ]
+                for key in ("left", "right", "top", "bottom")
+            ]
+        )
+    possible = (strips[..., 1] > strips[..., 0]).all(axis=2).any(axis=0)
+    if mask is not None:
+        for i in np.flatnonzero(possible):
+            possible[i] = any(
+                not mask[y0:y1, x0:x1].all() for (x0, x1), (y0, y1) in strips[:, i]
+            )
+    return possible
+
+
+def _sampled_group(
+    context,
+    entry,
+    selected,
+    xy,
+    center,
+    frames,
+    raw,
+    pcenter,
+    pbackground,
+    geometry_provider,
+):
+    supplied = entry.get("geometry")
+    if isinstance(supplied, np.ndarray):
+        geometry = supplied[np.ix_(selected, frames)]
+    elif supplied is not None:
+        # h5py allows one fancy axis per selection. Select the ROI by scalar
+        # and only its covered frames, without converting a full dataset.
+        if hasattr(supplied, "shape"):
+            geometry = np.stack([supplied[int(row), frames, :] for row in selected])
+        else:
+            geometry = np.stack([np.asarray(supplied[row])[frames] for row in selected])
+    elif geometry_provider is None:
+        geometry = science.fixed_roi_geometry(context, xy, frame_ids=frames)
+    else:
+        # Legacy callbacks have no source-frame argument. Only a bounded
+        # group of rows is requested and subsequent work uses covered frames.
+        geometry = np.asarray(geometry_provider(xy))[:, frames]
+    counters = [field.T for field in raw]
+    if len(counters) == 8:
+        counters += [np.zeros_like(counters[0])] * 4
+    fields = science._assemble_rocking_tile(
+        context,
+        xy,
+        {"center": center},
+        geometry,
+        {},
+        entry["result_name"],
+        counters,
+        pcenter,
+        pbackground,
+        frame_ids=frames,
+    )
+    # Raw counters and schema aliases already reside at their final locations.
+    sampled = {
+        f"rois/{key}": fields[key]
+        for key in (
+            "alpha",
+            "theta",
+            "omega",
+            "delta",
+            "gamma",
+            "h",
+            "k",
+            "l",
+            "axis",
+            "gamma_arm",
+            "delta_arm",
+            "croibg",
+            "croibg_errors",
+            "ctr_croibg",
+            "ctr_croibg_errors",
+            "Cfactor_croi",
+            "Cfactor_bgroi",
+            "Pfactor_croi",
+            "Pfactor_bgroi",
+            "croibg_bgimg",
+            "croibg_bgimg_errors",
+        )
+        if key in fields
+    }
+    if len(raw) == 8:
+        for key in ("bgimg_croi", "bgimg_bgroi"):
+            sampled[f"rois/{key}"] = fields[key]
+    else:
+        # The dense 12/16-counter schema creates both alternate background
+        # image curves even when there is no applicable detector background.
+        # Their default value on measured frames is zero.
+        for key in ("croibg_bgimg", "croibg_bgimg_errors"):
+            if key not in fields:
+                sampled[f"rois/{key}"] = np.zeros_like(fields["croi"])
+    sampled[f"{CURVE_CORRECTIONS_GROUP}/base/croibg_variance"] = np.square(
+        fields["ctr_croibg_errors"]
+    )
+    sampled[f"{CURVE_CORRECTIONS_GROUP}/illumination/alpha"] = np.deg2rad(
+        fields["alpha"]
+    )
+    return sampled
+
+
+def _finalize_sparse_rocking_line(
+    context,
+    writer,
+    entry,
+    polarization,
+    background_polarization,
+    *,
+    geometry_provider,
+    curve_tile,
+    scan_metadata,
+    progress=None,
+    progress_offset=0,
+):
+    """Assemble one line from its original frame and ROI coordinates, then publish."""
+    name = entry["result_name"]
+    kept = writer.finalize_rows(name)
+    if not len(kept):
+        return None
+    size = len(context.fscan)
+    parameters = context.scanSelector.roioptions.get_parameters()
+    fitted = (
+        bool(parameters.get("fitted_background"))
+        and len(writer._raw_fields) == 16
+        and (
+            context.background_image is None
+            or context.background_image.shape
+            != context.ubcalc.detectorCal.detector.shape
+        )
+    )
+    mask = None
+    if fitted and context.scanSelector.get_integration_options()["mask"]:
+        mask = context.get_detector_mask(context.ubcalc.detectorCal.detector.shape)
+    metadata, policy_samples = _curve_metadata(
+        context, len(writer._raw_fields) == 16, entry
+    )
+    all_xy = np.asarray(entry["xy"])
+    centers = (
+        entry["rectangles"][0]
+        if "rectangles" in entry
+        else science._rocking_center_array(entry["rois"])
+    )
+    for start in range(0, len(kept), curve_tile):
+        if progress is not None:
+            progress.update(progress_offset + int(kept[start]))
+        science._validate_context(context)
+        if progress is not None and progress.wasCanceled():
+            raise science.IntegrationCancelled()
+        rows = np.arange(start, min(start + curve_tile, len(kept)))
+        original = kept[rows]
+        xy, center = all_xy[original], centers[original]
+        row_fields = _row_fields(context, entry, xy, center, original)
+        active, raw = writer.read_covered_tile(name, rows)
+        local, columns = np.nonzero(active)
+        counts = active.sum(axis=1)
+        offsets = np.cumsum(counts) - counts
+        ambiguous = np.zeros(len(rows), dtype=bool)
+        if fitted:
+            has_background = np.zeros(len(rows), dtype=bool)
+            has_background[local[raw[3] > 0]] = True
+            ambiguous = (counts > 0) & (counts < size) & ~has_background
+            if ambiguous.any():
+                ambiguous[ambiguous] = _possible_fits(entry, original[ambiguous], mask)
+            row_fields["rois/fitted_background_ambiguous"] = ambiguous
+            if ambiguous.any():
+                points = np.asarray(entry.get("point_indices", np.arange(len(all_xy))))
+                logger.warning(
+                    "Indeterminate fitted background in %s at original points %s; "
+                    "full-range extraction can resolve these intensities.",
+                    name,
+                    points[original[ambiguous]],
+                )
+        writer.write_row_fields(name, rows, row_fields)
+        if not len(columns):
+            continue
+        output = {path: values[columns] for path, values in policy_samples.items()}
+        # ROIs with identical visits share a rectangular invocation of the
+        # legacy counter equations. Grouping never fills holes or joins visits.
+        patterns, groups = np.unique(
+            np.packbits(active, axis=1), axis=0, return_inverse=True
+        )
+        for group in range(len(patterns)):
+            members = np.flatnonzero(groups == group)
+            frames = np.flatnonzero(active[members[0]])
+            if not len(frames):
+                continue
+            slots = offsets[members, None] + np.arange(len(frames))
+            selected = original[members]
+            sampled = _sampled_group(
+                context,
+                entry,
+                selected,
+                xy[members],
+                center[members],
+                frames,
+                raw[:, slots],
+                polarization[selected],
+                background_polarization[selected],
+                geometry_provider,
+            )
+            if ambiguous[members].any():
+                for key in ("rois/croibg", "rois/ctr_croibg"):
+                    sampled[key][ambiguous[members]] = np.nan
+            for path, values in sampled.items():
+                if path not in output:
+                    output[path] = np.full(len(columns), np.nan, dtype=float)
+                output[path][slots] = values
+            if len(context.integrdataPlot.getAllCurves()) < 30:
+                for j, row in enumerate(selected):
+                    _preview(
+                        context,
+                        name,
+                        row,
+                        frames,
+                        sampled["rois/axis"][j],
+                        sampled["rois/croibg"][j],
+                        sampled["rois/croibg_errors"][j],
+                    )
+        writer.write_derived(name, rows[local], columns, output)
+    science._validate_context(context)
+    if progress is not None and progress.wasCanceled():
+        raise science.IntegrationCancelled()
+    return writer.publish(
+        context.activescanname,
+        name,
+        line_id=entry.get("id"),
+        scan_metadata=scan_metadata,
+        metadata=metadata,
+    )
