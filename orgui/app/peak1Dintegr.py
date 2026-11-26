@@ -2095,7 +2095,14 @@ class RockingPeakIntegrator(qt.QMainWindow):
         vsize = np.asarray(vsize, dtype=float)
         if vsize.ndim > 1:
             vsize = vsize[:, 0]
-        alpha_pk = np.deg2rad(np.asarray(cnters["alpha_pk"][()], dtype=float))
+        if "alpha_pk" in cnters:
+            alpha_pk = np.deg2rad(cnters["alpha_pk"][()])
+        elif "alpha_at_peak_deg" in cnters:
+            # A pixel-defined theta peak has no predicted incidence angle.
+            # Use the incidence measured at its nearest source motor position.
+            alpha_pk = np.deg2rad(cnters["alpha_at_peak_deg"][()])
+        else:
+            alpha_pk = np.full(np.shape(x), np.nan)
         gamma_arm, delta_arm = RockingPeakIntegrator._rocking_peak_arm_angles(
             cnters
         )

@@ -409,6 +409,12 @@ Set ``peak_window_half_width_deg`` to ``None`` to restore full scan coverage.
 In windowed mode, an explicit ``frames`` value limits the maximum batch width.
 Omitting it lets the planner use the available budget up to the full scan.
 
+For fixed detector pixels, pass one predicted motor position per ROI in
+``peak_centers_deg`` to ``rocking_static_extraction``. For a theta scan,
+detector acceptance uses the incidence measured at the nearest source motor
+position. The dataset ``rois/alpha_at_peak_deg`` stores that incidence in
+degrees. When two positions are equally close, the first acquired frame wins.
+
 Either ``"stationary"`` or ``"rocking"`` updates both lists by default. Scripts
 can pass ``shared=False`` to update only the named mode. Line collections
 survive configuration save/reload. When only one saved mode has lines, that

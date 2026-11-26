@@ -11,7 +11,7 @@ from orgui.app.config_data import CorrectionState
 from orgui.app.rocking_schedule import prepare_rocking_schedule
 from orgui.app.rocking_sparse_science import (
     _finalize_sparse_rocking_line,
-    _peak_arms,
+    _peak_frame_geometry,
     _possible_fits,
     _row_fields,
 )
@@ -156,7 +156,7 @@ def test_peak_arm_selection_preserves_return_visits_and_invalid_rows(context):
     )
     peaks = np.zeros((3, 6))
     peaks[:, 3] = -np.deg2rad([0.0, 8.0, np.nan])
-    g, d = _peak_arms(ctx, np.rad2deg(peaks[:, 0]), -np.rad2deg(peaks[:, 3]))
+    g, d = _peak_frame_geometry(ctx, np.rad2deg(peaks[:, 0]), -np.rad2deg(peaks[:, 3]))
     np.testing.assert_equal(g, [0, 2, np.nan])
     np.testing.assert_equal(d, [0, -2, np.nan])
 
@@ -285,3 +285,23 @@ def test_explicit_motor_predictions_and_full_trace_arm(context, axis, override):
     if not override:
         other = "alpha" if axis == "th" else "theta"
         assert f"rois/{other}_pk" not in fields
+    if axis == "th" and not override:
+        np.testing.assert_equal(fields["rois/alpha_at_peak_deg"], [0.0, np.nan])
+    else:
+        assert "rois/alpha_at_peak_deg" not in fields
+
+
+def test_explicit_theta_measured_incidence_uses_first_matching_frame(context):
+    ctx, scan, _ = context
+    theta = [360.0, 0.0, 6.0, 14.0, np.nan, 9.0, -1.0]
+    incidence = np.array([0.5, 0.7, 1.0, 2.5, 0.0, np.nan, 3.0])
+    ctx = replace(
+        ctx,
+        getMuOm=lambda: (np.deg2rad(incidence), -np.deg2rad(theta)),
+        getArmAngles=lambda: (0.1, 0.0),
+    )
+    gamma, _, measured = _peak_frame_geometry(
+        ctx, None, np.array([0.0, 14.0, 9.0, np.nan]), include_incidence=True
+    )
+    np.testing.assert_allclose(gamma, [0.1, 0.1, 0.1, np.nan])
+    np.testing.assert_allclose(measured, [0.5, 2.5, np.nan, np.nan])

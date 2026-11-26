@@ -18,6 +18,7 @@ from orgui.app.config_data import (
 from orgui.app.peak1Dintegr import RockingPeakIntegrator
 from orgui.app import scan_integration
 from orgui.app.test import test_scan_integration as extraction_tests
+from orgui.app.test.test_peak1Dintegr import _solid_angle_detector
 from orgui.app.rocking_tiles import _FrameRuns
 from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
 from orgui import logger_utils
@@ -52,7 +53,10 @@ def test_fixed_pixel_extraction_then_select_and_reduce(
 
     ctx, scan, file = context
     scan.axisname = axisname
-    ctx = replace(ctx, fscan=scan)
+    incidence = np.linspace(1.0, 2.2, len(scan)) if axisname == "th" else scan.axis
+    theta = scan.axis if axisname == "th" else np.ones(len(scan))
+    ctx = replace(ctx, fscan=scan,
+                  getMuOm=lambda: (np.deg2rad(incidence), -np.deg2rad(theta)))
     window = SimpleNamespace(
         fscan=scan,
         scanSelector=ctx.scanSelector,
@@ -99,7 +103,10 @@ def test_fixed_pixel_extraction_then_select_and_reduce(
     reader._rocking_normalization = MethodType(
         RockingPeakIntegrator._rocking_normalization, reader
     )
-    reader.lorentzButton = SimpleNamespace(isChecked=lambda: False)
+    from orgui.datautils.xrayutils.corrections.acceptance import out_of_plane_acceptance
+    detector = _solid_angle_detector()
+    reader._stored_detector = lambda obj: detector
+    reader.lorentzButton = SimpleNamespace(isChecked=lambda: True)
     reader.footprintAction = SimpleNamespace(currentData=lambda: "keep")
     reader.database.add_nxdict = lambda ddict, **kw: dicttonx(ddict, file, **kw)
     monkeypatch.setattr(ConfigData, "from_gui", lambda target: ctx.config_snapshot)
@@ -111,6 +118,11 @@ def test_fixed_pixel_extraction_then_select_and_reduce(
     np.testing.assert_equal(reduced["sixc_angles/" + peak_motor][:], [3.0])
     assert np.isnan(reduced["hkl/h"][:]).all()
     assert np.isfinite(reduced["counters/croibg"][:]).all()
+    expected = out_of_plane_acceptance(
+        detector, [3], [3], [2], np.deg2rad(incidence[3]),
+        gamma_arm=0.0, delta_arm=0.0,
+    )
+    np.testing.assert_allclose(reduced["reduction/detector_acceptance"][:], expected)
 
 
 @pytest.mark.parametrize("shape", (False, True))

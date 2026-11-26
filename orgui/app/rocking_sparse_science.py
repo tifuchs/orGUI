@@ -10,14 +10,16 @@ from .config_data import CURVE_CORRECTIONS_GROUP
 logger = logging.getLogger(__name__)
 
 
-def _peak_arms(context, alpha_pk, theta_pk):
-    """Resolve primary-beam arms [rad] using available predicted motor angles [deg]."""
+def _peak_frame_geometry(context, alpha_pk, theta_pk, *, include_incidence=False):
+    """Resolve arms [rad] and optional measured incidence [deg] at the nearest frame."""
     size = len(context.fscan)
     mu, om = context.getMuOm()
     gamma, delta = (np.broadcast_to(a, (size,)) for a in context.getArmAngles())
+    incidence = np.broadcast_to(np.rad2deg(mu), (size,))
+    outputs = (gamma, delta, incidence) if include_incidence else (gamma, delta)
     axes = []
     if alpha_pk is not None:
-        axes.append((np.broadcast_to(np.rad2deg(mu), (size,)), alpha_pk))
+        axes.append((incidence, alpha_pk))
     if theta_pk is not None:
         axes.append((np.broadcast_to(-np.rad2deg(om), (size,)), theta_pk))
     # A fixed-pixel request can supply only its scan motor. In this case
@@ -27,15 +29,15 @@ def _peak_arms(context, alpha_pk, theta_pk):
     for axis, peak in axes:
         finite &= np.isfinite(peak)
         trace &= np.isfinite(axis)
-    if np.any(trace) and np.all(gamma == gamma[0]) and np.all(delta == delta[0]):
-        return np.where(finite, gamma[0], np.nan), np.where(finite, delta[0], np.nan)
+    if np.any(trace) and all(np.all(value == value[0]) for value in outputs):
+        return tuple(np.where(finite, value[0], np.nan) for value in outputs)
     distance = np.zeros((len(finite), size))
     for axis, peak in axes:
         distance += ((axis - peak[:, None] + 180) % 360 - 180) ** 2
     distance[:, ~trace] = np.inf
     nearest = np.argmin(distance, axis=1)
     ok = finite & np.any(trace)
-    return np.where(ok, gamma[nearest], np.nan), np.where(ok, delta[nearest], np.nan)
+    return tuple(np.where(ok, value[nearest], np.nan) for value in outputs)
 
 
 def _curve_metadata(context, moments, entry):
@@ -117,9 +119,15 @@ def _row_fields(context, entry, xy, center, original):
         elif context.fscan.axisname == "mu":
             peak["alpha_pk"] = motor_pk
     if "alpha_pk" in peak or "theta_pk" in peak:
-        peak["gamma_arm_pk"], peak["delta_arm_pk"] = _peak_arms(
-            context, peak.get("alpha_pk"), peak.get("theta_pk")
+        names = ["gamma_arm_pk", "delta_arm_pk"]
+        include_incidence = "alpha_pk" not in peak and context.fscan.axisname == "th"
+        if include_incidence:
+            names.append("alpha_at_peak_deg")
+        values = _peak_frame_geometry(
+            context, peak.get("alpha_pk"), peak.get("theta_pk"),
+            include_incidence=include_incidence,
         )
+        peak.update(zip(names, values, strict=True))
     result.update({f"rois/{k}": v for k, v in peak.items()})
     return result
 
