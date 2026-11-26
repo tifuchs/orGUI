@@ -9,6 +9,8 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- Rocking ROI extraction can use a peak half-width in motor degrees for each predicted peak. It reads the images needed across the selected lines and stores covered samples in dense-shaped HDF5 arrays. The Config menu now includes a shared ROI integration RAM limit in MiB.
+
 - ROI integration now collects polarization factors during image extraction, reusing mask-repair acceptance instead of repeating repair for every frame after the progress bar closes. An optional ROI-center polarization method provides a faster approximation; per-pixel averaging remains the default.
 
 - Added an executable RuO2/TiO2 dissolution notebook with five material-inventory stages, native density and paired CTR plots, and checks for complete RuO2 removal while preserving the original TiO2 interface.

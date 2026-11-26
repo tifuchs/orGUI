@@ -1,6 +1,7 @@
 """Packed native writes match the dense raw-counter and variance contracts."""
 
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -98,6 +99,12 @@ def test_packed_active_ranges_match_dense_across_workers(
     out = np.full((2, 4, count + 2, plan.field_count), -1234.0)
     scratches = [plan.make_scratch() for _ in range(2)]
     assert plan.storage_bytes >= mask.nbytes
+    prepare_bytes = roi.packed_roi_prepare_bytes(
+        mask, count, fitted=fit is not None, background=use_background,
+        repair_radius=2 if use_repair else None, row_gaps=gaps, col_gaps=gaps,
+    )
+    repair_bytes = repair.configuration()["storage_bytes"] if use_repair else 0
+    assert prepare_bytes >= plan.storage_bytes + repair_bytes
     if repair is not None:
         assert plan.scratch_bytes >= mask.nbytes
 
@@ -158,3 +165,63 @@ def test_packed_validates_output_views_and_ownership():
     out.flags.writeable = False
     with pytest.raises(ValueError):
         plan.sum_into(image, 0, 4, out, scratch)
+
+
+def test_prepare_budget_rejects_repair_before_native_construction(monkeypatch):
+    """A repair topology over budget fails before corrections or native allocation."""
+    from orgui.app import rocking_extraction
+
+    # The budget covers detector preparation and the unmasked packed kernel.
+    # Isolated bad pixels have intersecting donor disks and need native tables.
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[2::4, 2::4] = True
+    gaps = np.empty((0, 2), dtype=np.int32)
+    opts = SimpleNamespace(
+        max_component_pixels=4, max_span=3, radius=2, min_valid_neighbors=6
+    )
+    settings = dict(advanced={}, polarization=False, mask=True, solid_angle=False)
+    ctx = SimpleNamespace(
+        ubcalc=SimpleNamespace(
+            detectorCal=SimpleNamespace(detector=SimpleNamespace(shape=mask.shape))
+        ),
+        scanSelector=SimpleNamespace(get_integration_options=lambda: settings),
+        _repair_config_for_image=lambda shape: (True, opts, gaps, gaps),
+        get_detector_mask=lambda shape: mask,
+        background_image=None,
+    )
+    rect = np.zeros((5, 1, 2, 2), dtype=np.int64)
+    schedule = SimpleNamespace(roi_order=np.arange(1), nbytes=8)
+    budget = 1024**2
+    dense_prepare = mask.size * 48 + 2 * rect.nbytes + schedule.nbytes
+    assert dense_prepare + roi.packed_roi_prepare_bytes(mask, 1) < budget
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("native allocation or detector corrections preceded preflight")
+
+    monkeypatch.setattr(roi, "PixelRepairPlan", unexpected)
+    monkeypatch.setattr(roi, "make_packed_roi_plan", unexpected)
+    monkeypatch.setattr(
+        rocking_extraction.si.detector_corrections, "pixel_factors", unexpected
+    )
+    with pytest.raises(MemoryError):
+        rocking_extraction._prepare_kernel(
+            ctx, rect, schedule, budget, SimpleNamespace(shared_bytes=0)
+        )
+
+
+def test_prepare_estimate_excludes_module_gap_neighbors():
+    """Mask components inside or touching a module gap need only search memory."""
+    mask = np.zeros((28, 24), dtype=bool)
+    mask[[7, 8, 9, 10], :] = True
+    mask[:, [1, 2, 3]] = True
+    plain = roi.packed_roi_prepare_bytes(mask, 2, repair_radius=2)
+    clipped = roi.packed_roi_prepare_bytes(
+        mask, 2, repair_radius=2, row_gaps=np.array([[8, 10]]),
+        col_gaps=np.array([[2, 3]]),
+    )
+    assert clipped < plain
+    mask[20, 15] = True
+    assert clipped < roi.packed_roi_prepare_bytes(
+        mask, 2, repair_radius=2, row_gaps=np.array([[8, 10]]),
+        col_gaps=np.array([[2, 3]]),
+    )

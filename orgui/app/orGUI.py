@@ -1228,13 +1228,21 @@ ub : gui for UB matrix and angle calculations
         roi_dict["bottom"] = bottomrois
         return roi_dict
 
-    def _integration_context(self):
+    def _integration_context(self, *, probe_image=True):
         """Capture app state before image workers or Qt event processing."""
         scan = self.fscan
         if scan is None or not len(scan):
             raise ValueError("No scan images loaded")
         output_file = self.database._requireOpenFile()
-        image = scan.get_raw_img(0)
+        # A calibrated shape suffices for sparse preparation. Workers read
+        # selected images directly, including the first one, after scheduling.
+        if probe_image:
+            image = scan.get_raw_img(0)
+            shape = image.img.shape
+            captured_scan = scan_integration._CapturedScan(scan, image)
+        else:
+            shape = self.ubcalc.detectorCal.detector.shape
+            captured_scan = scan
         options = self.scanSelector.get_integration_options()
         mode = self.scanSelector.scanstab.currentIndex()
         h0 = [control.value() for control in self.scanSelector.H_0]
@@ -1259,8 +1267,8 @@ ub : gui for UB matrix and angle calculations
         angles = tuple(np.array(value, copy=True) for value in self.getMuOm())
         arms = tuple(np.array(value, copy=True) for value in self.getArmAngles())
         arm_groups = self.armFrameGroups(len(scan))
-        mask = self.get_detector_mask(image.img.shape) if options["mask"] else None
-        repair = self._repair_config_for_image(image.img.shape)
+        mask = self.get_detector_mask(shape) if options["mask"] else None
+        repair = self._repair_config_for_image(shape)
 
         def validate():
             """Reject replacement or closure of the captured scan/database."""
@@ -1276,7 +1284,7 @@ ub : gui for UB matrix and angle calculations
             return self._saveIntegrationResult(data, description)
 
         return scan_integration.IntegrationContext(
-            fscan=scan_integration._CapturedScan(scan, image),
+            fscan=captured_scan,
             scanSelector=selector,
             ubcalc=SimpleNamespace(
                 detectorCal=self.ubcalc.detectorCal,
@@ -1302,7 +1310,7 @@ ub : gui for UB matrix and angle calculations
             validate=validate,
         )
 
-    def _run_scan_integration(self, operation):
+    def _run_scan_integration(self, operation, *, probe_image=True):
         """Keep one captured integration job active while Qt processes events."""
         if getattr(self, "_scan_integration_active", False):
             return {"status": "error", "message": "An integration is already active"}
@@ -1310,7 +1318,10 @@ ub : gui for UB matrix and angle calculations
         controls = [self.centralWidget(), self.menuBar()]
         enabled = [widget.isEnabled() for widget in controls]
         try:
-            context = self._integration_context()
+            if probe_image:
+                context = self._integration_context()
+            else:
+                context = self._integration_context(probe_image=False)
             for widget in controls:
                 widget.setEnabled(False)
             result = operation(context)
@@ -1349,6 +1360,83 @@ ub : gui for UB matrix and angle calculations
                     H_0=np.asarray(line["H_0"]), H_1=np.asarray(line["H_1"])
                 ),
             )
+        )
+
+    def _rocking_window(self, width):
+        value = (
+            self.scanSelector.peak_window_half_width_deg() if width is None else width
+        )
+        if value is not None and (not np.isfinite(value) or value < 0):
+            raise ValueError(
+                "Rocking half-width must be finite and nonnegative in degrees"
+            )
+        return value
+
+    def _integrate_windowed_entries(
+        self, entries, width, *, exact=None, automatic=True, centers=None
+    ):
+        from .rocking_geometry import (
+            prepare_rocking_rectangles,
+            rocking_geometry_prepare_bytes,
+        )
+
+        options = self.scanSelector.get_integration_options()
+        region, adv = options["region"], options["advanced"]
+        sizes = np.array([region["hsize"], region["vsize"]], dtype=np.int64)
+        detector = self.ubcalc.detectorCal
+        shape = detector.detector.shape
+        batch = (
+            getattr(self, "rocking_batch_options", None)
+            or scan_integration.BatchOptions()
+        )
+        lengths = np.array([len(entry["xy"]) for entry in entries], dtype=np.intp)
+        if (
+            rocking_geometry_prepare_bytes(int(lengths.sum()), shape)
+            > batch.memory_mib * 2**20
+        ):
+            raise MemoryError("Rocking rectangle preparation exceeds the ROI RAM limit")
+        xy = np.concatenate([e["xy"] for e in entries])
+        if (
+            exact is None
+            and len(xy)
+            and (adv["project_sample_size"] or adv["detector_inclination"])
+        ):
+            exact = ROIutils.calc_corrections(
+                xy,
+                detector,
+                sizes,
+                adv if adv["project_sample_size"] else None,
+                adv["detector_inclination"],
+                adv["factor"],
+            )
+        rect = prepare_rocking_rectangles(
+            xy,
+            np.repeat(np.arange(len(entries)), lengths),
+            shape,
+            sizes,
+            np.array(
+                [region["left"], region["right"], region["top"], region["bottom"]],
+                dtype=np.int64,
+            ),
+            auto_size_xy=(
+                automatic and region["auto_hsize"],
+                automatic and region["auto_vsize"],
+            ),
+            size_exact=exact,
+        )
+        offset = 0
+        for entry, n in zip(entries, lengths, strict=True):
+            entry["rectangles"] = rect[:, offset : offset + n]
+            offset += n
+        return self._run_scan_integration(
+            lambda context: scan_integration.integrate_rocking_scan(
+                context,
+                lines=entries,
+                batch_options=batch,
+                peak_window_half_width_deg=width,
+                peak_centers_deg=centers,
+            ),
+            probe_image=False,
         )
 
     def _integrate_prepared_rocking(self, xy, rois, reflections, name):
@@ -1414,7 +1502,7 @@ ub : gui for UB matrix and angle calculations
         )
         return reflections
 
-    def rocking_extraction(self):
+    def rocking_extraction(self, *, peak_window_half_width_deg=None):
         """Start CTR-style rocking extraction along a reciprocal-space line.
 
         :math:`\\vec{H}_0` and :math:`\\vec{H}_1` are reciprocal-space vectors
@@ -1424,6 +1512,9 @@ ub : gui for UB matrix and angle calculations
         the UI elements, including the line vectors, intersection selection,
         ROI sizes, background sizes, masks, and correction options.
 
+        :param peak_window_half_width_deg:
+            Inclusive half-width around each predicted motor position in degrees.
+            Omit to use the current rocking-scan setting.
         :returns:
             Status dictionary describing success, cancellation, or error.
         :rtype: dict
@@ -1447,6 +1538,38 @@ ub : gui for UB matrix and angle calculations
                 },
             )
             return {"status": "error", "message": "no scan loaded"}
+
+        width = self._rocking_window(peak_window_half_width_deg)
+        if width is not None:
+            from .rocking_sampling import prepare_line_samples
+
+            selector = self.scanSelector
+            lines = selector.get_integration_lines("rocking")
+            adaptive = bool(lines)
+            if not lines:
+                lines = [
+                    dict(
+                        H_0=selector.ro_H_0_dialog.get_hkl(),
+                        H_1=selector.ro_H_1_dialog.get_hkl(),
+                    )
+                ]
+            batch = (
+                getattr(self, "rocking_batch_options", None)
+                or scan_integration.BatchOptions()
+            )
+            entries = prepare_line_samples(
+                self.ubcalc.calcReflection,
+                lines,
+                selector.roscanDeltaS.value(),
+                selector.roscanMaxS.value(),
+                2 if selector.intersS2Act.isChecked() else 1,
+                self.ubcalc.detectorCal.detector.shape,
+                selector.roioptions.get_offsets(),
+                int(batch.memory_mib * 2**20),
+                adaptive=adaptive,
+                omega_readbacks_rad=self.getMuOm()[1],
+            )
+            return self._integrate_windowed_entries(entries, width)
 
         try:
             refldict = self.get_rocking_coordinates()
@@ -1535,7 +1658,7 @@ ub : gui for UB matrix and angle calculations
             )
         )
 
-    def rocking_Bragg_extraction(self):
+    def rocking_Bragg_extraction(self, *, peak_window_half_width_deg=None):
         """Integrate rocking-scan ROIs centered on Bragg peak coordinates.
 
         Bragg peak detector coordinates are calculated from the current
@@ -1543,6 +1666,9 @@ ub : gui for UB matrix and angle calculations
         Bragg coordinates are converted to center and
         background ROIs, then integrated across the rocking scan.
 
+        :param peak_window_half_width_deg:
+            Inclusive half-width around each predicted motor position in degrees.
+            Omit to use the current rocking-scan setting.
         :returns:
             Status dictionary describing success, cancellation, or error.
         :rtype: dict
@@ -1593,6 +1719,16 @@ ub : gui for UB matrix and angle calculations
         refldict["s_masked"] = refldict["s"][mask]
         refldict["hkl_masked"] = refldict["hkl"][mask]
 
+        width = self._rocking_window(peak_window_half_width_deg)
+        if width is not None:
+            entry = dict(
+                name="rocking_Bragg",
+                xy=xy,
+                reflections=refldict,
+                point_indices=np.flatnonzero(mask),
+            )
+            return self._integrate_windowed_entries([entry], width, automatic=False)
+
         roi_keys = self.intbkgkeys_rocking(
             refldict, autovsize=False, autohsize=False, intersect=1
         )
@@ -1600,7 +1736,10 @@ ub : gui for UB matrix and angle calculations
         ro_name = "rocking_Bragg"
         return self._integrate_prepared_rocking(xy, roi_keys, refldict, ro_name)
 
-    def rocking_static_extraction(self, xy, hsize, vsize):
+    def rocking_static_extraction(
+        self, xy, hsize, vsize, *, peak_centers_deg=None,
+        peak_window_half_width_deg=None,
+    ):
         """Integrate fixed detector-pixel ROIs through a rocking scan.
 
         This path is for ROIs defined directly in detector pixel coordinates
@@ -1616,6 +1755,10 @@ ub : gui for UB matrix and angle calculations
             Horizontal ROI sizes in pixels, one value per ROI.
         :param numpy.ndarray vsize:
             Vertical ROI sizes in pixels, one value per ROI.
+        :param peak_centers_deg:
+            One measured-axis peak position in degrees per ROI, required for a window.
+        :param peak_window_half_width_deg:
+            Inclusive motor half-width in degrees. Omit to use the current setting.
         :returns:
             Status dictionary from the rocking integration.
         :rtype: dict
@@ -1639,6 +1782,21 @@ ub : gui for UB matrix and angle calculations
 
         refldict = {"xy_1": xy}
         size_exact = np.vstack([hsize, vsize]).T
+
+        width = self._rocking_window(peak_window_half_width_deg)
+        if width is not None:
+            if peak_centers_deg is None:
+                raise ValueError(
+                    "Windowed fixed-pixel integration requires peak_centers_deg"
+                )
+            entry = dict(name="rocking_static", xy=np.asarray(xy), reflections=refldict)
+            return self._integrate_windowed_entries(
+                [entry],
+                width,
+                exact=size_exact,
+                automatic=False,
+                centers=peak_centers_deg,
+            )
 
         roi_keys = self.intbkgkeys_rocking(
             refldict,
@@ -1716,7 +1874,10 @@ ub : gui for UB matrix and angle calculations
             }
         return None
 
-    def rocking_integrate(self, xylist, rois, hkl_del_gam, refldict, name):
+    def rocking_integrate(
+        self, xylist, rois, hkl_del_gam, refldict, name, *,
+        peak_window_half_width_deg=None, peak_centers_deg=None,
+    ):
         """Integrate rocking-scan images over prepared ROIs.
 
         For CTR-style rocking scans, ``refldict`` may contain
@@ -1735,6 +1896,10 @@ ub : gui for UB matrix and angle calculations
             Reflection metadata used to describe the saved trajectory.
         :param str name:
             Dataset name stem for saved integrated data.
+        :param peak_window_half_width_deg:
+            Inclusive motor half-width in degrees. Omit to use the current setting.
+        :param peak_centers_deg:
+            Optional motor positions in degrees in prepared ROI order.
         :returns:
             Status dictionary describing success, cancellation, or error.
         :rtype: dict
@@ -1742,6 +1907,7 @@ ub : gui for UB matrix and angle calculations
         .. note::
            CLI-capable. Progress reporting is routed through ``logger_utils``.
         """
+        width = self._rocking_window(peak_window_half_width_deg)
         return self._run_scan_integration(
             lambda context: scan_integration.integrate_rocking_scan(
                 context,
@@ -1750,8 +1916,11 @@ ub : gui for UB matrix and angle calculations
                 refldict,
                 name,
                 geometry=hkl_del_gam,
+                peak_window_half_width_deg=width,
+                peak_centers_deg=peak_centers_deg,
                 batch_options=getattr(self, "rocking_batch_options", None),
-            )
+            ),
+            probe_image=width is None,
         )
 
     def updatePlotItems(self, recalculate=True):

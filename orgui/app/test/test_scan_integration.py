@@ -1725,3 +1725,151 @@ def test_direct_frame_write_count_does_not_scale_with_roi_chunks(context, monkey
             )
     finally:
         writer.close("cancelled")
+
+
+@pytest.mark.parametrize(
+    "mode,concurrent", [("ram", True), ("bounded", True), ("bounded", False)]
+)
+def test_windowed_rocking_reads_union_once_and_keeps_dense_coordinates(
+    context, mode, concurrent
+):
+    from threading import Barrier
+
+    ctx, scan, file = context
+    ctx = replace(ctx, fscan=scan)
+    scan.reads.clear()  # The legacy fixture constructs a separate dense setup probe.
+    scan.supports_concurrent_read = concurrent
+    read = scan.get_raw_img
+    barrier = Barrier(2, timeout=5)
+
+    def get_image(frame):
+        if concurrent and frame in (2, 3):
+            barrier.wait()
+        return read(frame)
+
+    scan.get_raw_img = get_image
+    lines = [_prepared_line(ctx, 3, "left"), _prepared_line(ctx, 8, "right")]
+    original_cache_limit = file.id.get_mdc_config().max_size
+    result = integration.integrate_rocking_scan(
+        ctx,
+        lines=lines,
+        peak_centers_deg=[2.5, 3.5],
+        peak_window_half_width_deg=0.5,
+        batch_options=integration.BatchOptions(frames=4, memory_mib=32, storage=mode),
+    )
+    assert result["status"] == "success", result
+    assert file.id.get_mdc_config().max_size == original_cache_limit
+    assert result["selected_frames"] == 3 and result["active_pairs"] == 4
+    assert result["workers"] == (2 if concurrent else 1)
+    assert scan.reads == Counter({2: 1, 3: 1, 4: 1})
+    for path, ids, signal in zip(
+        result["paths"], ([2, 3], [3, 4]), (100, 200), strict=True
+    ):
+        group = file[path]
+        actual = group["rois/croi"][0]
+        mask = np.zeros(len(scan), dtype=bool)
+        mask[ids] = True
+        np.testing.assert_equal(actual[mask], (signal + np.array(ids)) * 4)
+        assert np.isnan(actual[~mask]).all()
+        assert group["coverage/frame_start"][:].tolist() == [ids[0]]
+        assert group["coverage/frame_stop"][:].tolist() == [ids[-1] + 1]
+
+
+def test_windowed_empty_and_failed_read_never_publish(context):
+    ctx, scan, file = context
+    ctx = replace(ctx, fscan=scan)
+    scan.reads.clear()
+    line = _prepared_line(ctx)
+    original_cache_limit = file.id.get_mdc_config().max_size
+
+    def run(peak):
+        return integration.integrate_rocking_scan(
+            ctx,
+            lines=[line],
+            peak_centers_deg=[peak],
+            peak_window_half_width_deg=0,
+            batch_options=integration.BatchOptions(memory_mib=32),
+        )
+
+    assert run(100)["status"] == "no_coverage"
+    assert not scan.reads
+
+    def fail(frame):
+        raise OSError("bad detector image")
+
+    scan.get_raw_img = fail
+    result = run(3)
+    assert result["status"] == "error" and "bad detector image" in result["message"]
+    assert result["paths"] == [] and not list(file)
+    assert file.id.get_mdc_config().max_size == original_cache_limit
+
+
+def test_bounded_write_overlaps_reads_and_workers_wait_to_reuse_buffer(
+    context, monkeypatch
+):
+    from threading import Event
+    from orgui.app.rocking_sparse_writer import _SparseRockingWriter
+
+    ctx, scan, _ = context
+    ctx = replace(ctx, fscan=scan)
+    scan.reads.clear()
+    next_batch = Event()
+    read = scan.get_raw_img
+
+    def get_image(i):
+        if i == 2:
+            next_batch.set()
+        return read(i)
+
+    scan.get_raw_img = get_image
+    write = _SparseRockingWriter.write_packed
+
+    def write_batch(self, ids, values):
+        if ids[0] == 0:
+            before = values.copy()
+            assert next_batch.wait(5)
+            assert 4 not in scan.reads
+            np.testing.assert_equal(values, before)
+        return write(self, ids, values)
+
+    monkeypatch.setattr(_SparseRockingWriter, "write_packed", write_batch)
+    result = integration.integrate_rocking_scan(
+        ctx,
+        lines=[_prepared_line(ctx)],
+        peak_window_half_width_deg=180,
+        batch_options=integration.BatchOptions(
+            frames=2, memory_mib=32, storage="bounded"
+        ),
+    )
+    assert result["status"] == "success", result
+    assert scan.reads == Counter(range(len(scan)))
+
+
+def test_cancel_while_first_ram_batch_is_reading(context, monkeypatch):
+    from threading import Event
+
+    ctx, scan, file = context
+    ctx = replace(ctx, fscan=scan)
+    scan.reads.clear()
+    release = Event()
+    started = Event()
+    read = scan.get_raw_img
+
+    def get_image(i):
+        started.set()
+        assert release.wait(5)
+        return read(i)
+
+    scan.get_raw_img = get_image
+    progress = SimpleNamespace(
+        update=lambda value: release.set() if started.is_set() else None,
+        wasCanceled=lambda: release.is_set(),
+        finish=lambda: None,
+    )
+    monkeypatch.setattr(logger_utils, "create_progress_logger", lambda *args: progress)
+    result = integration.integrate_rocking_scan(
+        ctx, lines=[_prepared_line(ctx)], peak_window_half_width_deg=180
+    )
+    assert result["status"] == "cancelled", result
+    assert result["paths"] == [] and not list(file)
+    assert 1 <= len(scan.reads) < len(scan)

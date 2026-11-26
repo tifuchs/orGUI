@@ -131,21 +131,25 @@ class BatchOptions:
     :param int frames: Maximum source frames buffered at once.
     :param int curves: Maximum complete rocking curves assembled at once.
     :param float memory_mib: Working-array budget in MiB, excluding detector
-        images, shared maps, application state and HDF5 caches.
+        images and shared maps in the legacy dense path. Windowed extraction
+        budgets the shared plans, frame workers, packed counters and writer.
+    :param storage: Windowed output buffer strategy: auto, ram or bounded.
     """
 
-    frames: int = 64
+    frames: int | None = None
     curves: int = 32
     memory_mib: float = 256.0
+    storage: str = "auto"
 
     def sizes(self, frame_count, roi_count):
         """Return batch sizes within the working-array budget."""
+        limit = 64 if self.frames is None else self.frames
         if (
-            not isinstance(self.frames, Integral)
+            not isinstance(limit, Integral)
             or not isinstance(self.curves, Integral)
             or frame_count < 1
             or roi_count < 1
-            or self.frames < 1
+            or limit < 1
             or self.curves < 1
             or not np.isfinite(self.memory_mib)
             or self.memory_mib <= 0
@@ -154,7 +158,7 @@ class BatchOptions:
         budget = self.memory_mib * 2**20
         # Include in-flight worker results alongside the collector's buffer,
         # and the legacy per-ROI dictionaries alongside their stacked tile.
-        frames = min(self.frames, frame_count, int(budget // (roi_count * 192)))
+        frames = min(limit, frame_count, int(budget // (roi_count * 192)))
         curves = min(self.curves, roi_count, int(budget // (frame_count * 1280)))
         if frames < 1 or curves < 1:
             raise ValueError("Memory budget cannot hold one frame and curve")
@@ -173,7 +177,7 @@ class BatchOptions:
         result_bytes = roi_count * groups * 4 * 8
         buffer_bytes = 2 * result_bytes + roi_count * 8
         for active in range(min(max(1, int(workers)), frame_count), 0, -1):
-            frames = min(self.frames, frame_count,
+            frames = min(64 if self.frames is None else self.frames, frame_count,
                          (budget - active * result_bytes) // buffer_bytes)
             if frames >= 1 and 2 * frames >= active:
                 return frames, active
@@ -651,6 +655,53 @@ def _rocking_frame_batches(
                     future.cancel()
 
 
+def _rocking_result_names(context, lines):
+    reserved = set()
+    lines = [dict(entry) for entry in lines]
+    for entry in lines:
+        stem = _available_name(context.database, context.activescanname,
+                               entry["name"])
+        result_name = stem
+        suffix = 1
+        while (result_name in reserved or
+               f"/{context.activescanname}/measurement/{result_name}"
+               in context.database.nxfile):
+            result_name = f"{stem}_{suffix}"
+            suffix += 1
+        entry["result_name"] = result_name
+        reserved.add(result_name)
+    return lines
+
+
+def _rocking_scan_metadata(context):
+    return {
+        context.activescanname: {
+            "@NX_class": "NXentry",
+            "@orgui_meta": "scan",
+            "title": str(getattr(context.fscan, "title", "Rocking scan")),
+            "instrument": {
+                "@NX_class": "NXinstrument",
+                "positioners": {
+                    "@NX_class": "NXcollection",
+                    context.fscan.axisname: context.fscan.axis,
+                },
+            },
+            "auxillary": {
+                "@NX_class": "NXcollection",
+                **{
+                    key: getattr(context.fscan, key)
+                    for key in context.fscan.auxillary_counters
+                    if getattr(context.fscan, key, None) is not None
+                },
+            },
+            "configuration": context.config_snapshot.to_nxdict(
+                role="scan", source="scan_import"
+            ),
+            "measurement": {"@NX_class": "NXentry"},
+        }
+    }
+
+
 def integrate_rocking_scan(
     context,
     xylist=None,
@@ -662,6 +713,8 @@ def integrate_rocking_scan(
     geometry_provider=None,
     lines=None,
     batch_options=None,
+    peak_window_half_width_deg=None,
+    peak_centers_deg=None,
 ):
     """Extract all prepared rocking ROIs once and save bounded curve tiles.
 
@@ -674,6 +727,8 @@ def integrate_rocking_scan(
     :param lines: Prepared per-line dictionaries; vectors are optional for
         Bragg/fixed-pixel workflows. Each contains xy, rois, reflections, name.
     :param batch_options: Optional :class:`BatchOptions` execution limits.
+    :param peak_window_half_width_deg: Optional inclusive angular half-width in degrees.
+    :param peak_centers_deg: Explicit predicted motor angles for fixed-pixel ROIs.
     :returns: Existing status dictionary plus published result paths.
     """
     from .database import _RockingFrameWriter
@@ -692,8 +747,14 @@ def integrate_rocking_scan(
             }
         ]
         for key in ("point_indices", "effective_delta_s"):
-            if key in refldict:
+            if refldict is not None and key in refldict:
                 lines[0][key] = refldict[key]
+    if peak_window_half_width_deg is not None:
+        from .rocking_extraction import integrate_windowed_rocking
+        return integrate_windowed_rocking(
+            context, lines, peak_window_half_width_deg, peak_centers_deg,
+            batch_options or BatchOptions(), geometry_provider,
+        )
     skipped = [
         entry.get("id", entry["name"]) for entry in lines if not len(entry["xy"])
     ]
@@ -736,20 +797,7 @@ def integrate_rocking_scan(
         batch_frames, workers = options.extraction_sizes(
             count, len(xy), groups, workers
         )
-        reserved = set()
-        lines = [dict(entry) for entry in lines]
-        for entry in lines:
-            stem = _available_name(context.database, context.activescanname,
-                                   entry["name"])
-            result_name = stem
-            suffix = 1
-            while (result_name in reserved or
-                   f"/{context.activescanname}/measurement/{result_name}"
-                   in context.database.nxfile):
-                result_name = f"{stem}_{suffix}"
-                suffix += 1
-            entry["result_name"] = result_name
-            reserved.add(result_name)
+        lines = _rocking_result_names(context, lines)
         writer = _RockingFrameWriter(
             context.database,
             count,
@@ -787,32 +835,7 @@ def integrate_rocking_scan(
         context = replace(context, _interception_required_frames=required_frames)
         writer.group.attrs["state"] = "assembling"
         # Preserve the reader's two-parent scan lookup and scan metadata.
-        scan_metadata = {
-            context.activescanname: {
-                "@NX_class": "NXentry",
-                "@orgui_meta": "scan",
-                "title": str(getattr(context.fscan, "title", "Rocking scan")),
-                "instrument": {
-                    "@NX_class": "NXinstrument",
-                    "positioners": {
-                        "@NX_class": "NXcollection",
-                        context.fscan.axisname: context.fscan.axis,
-                    },
-                },
-                "auxillary": {
-                    "@NX_class": "NXcollection",
-                    **{
-                        key: getattr(context.fscan, key)
-                        for key in context.fscan.auxillary_counters
-                        if getattr(context.fscan, key, None) is not None
-                    },
-                },
-                "configuration": context.config_snapshot.to_nxdict(
-                    role="scan", source="scan_import"
-                ),
-                "measurement": {"@NX_class": "NXentry"},
-            }
-        }
+        scan_metadata = _rocking_scan_metadata(context)
         offset = 0
         for entry in lines:
             size = len(entry["xy"])

@@ -7,6 +7,11 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Rocking ROI extraction can use a peak half-width in motor degrees for each
+  predicted peak. It reads the images needed across the selected lines and
+  stores covered samples in dense-shaped HDF5 arrays. The Config menu now
+  includes a shared ROI integration RAM limit in MiB.
+
 - ROI integration now collects polarization factors during image extraction,
   reusing mask-repair acceptance instead of repeating repair for every frame
   after the progress bar closes. An optional ROI-center polarization method

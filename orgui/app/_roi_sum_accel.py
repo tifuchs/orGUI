@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import os
+from operator import index
 from pathlib import Path
 
 _CPP_BACKEND = None
@@ -186,6 +187,94 @@ _bind_backend(ROI_ACCEL_BACKEND, _counter_backend)
 if _cpp_backend is not None:
     interpolate_polybg_croi = _cpp_backend.interpolate_polybg_croi
     processImage_polybg_Carr = _cpp_backend.processImage_polybg_Carr
+
+
+def _repair_axis_eligible(length, gaps):
+    import numpy as np
+
+    edges = np.zeros(length + 1, dtype=np.int64)
+    if gaps is not None:
+        intervals = np.asarray(gaps)
+        if intervals.ndim != 2 or intervals.shape[1] != 2:
+            raise ValueError("gap intervals must have shape (N, 2)")
+        if not np.issubdtype(intervals.dtype, np.integer):
+            raise TypeError("gap intervals must use integer pixel indices")
+        # PixelRepairPlan rejects components touching a half-open module gap,
+        # including its two adjacent pixels. Match its inclusive bounds.
+        starts = np.clip(intervals[:, 0].astype(np.int64) - 1, 0, length)
+        stops = np.clip(intervals[:, 1].astype(np.int64) + 1, 0, length)
+        valid = starts < stops
+        np.add.at(edges, starts[valid], 1)
+        np.add.at(edges, stops[valid], -1)
+    return np.cumsum(edges[:-1], out=edges[:-1]) == 0
+
+
+def packed_roi_prepare_bytes(mask, roi_count, *, fitted=False, background=False,
+                             repair_radius=None, row_gaps=None, col_gaps=None):
+    """Bound native memory for constructing both packed ROI and repair plans.
+
+    :param mask: Two-dimensional boolean detector mask, including module gaps.
+    :param roi_count: Total number of ROI rows, before angular selection.
+    :param repair_radius: Optional native donor search radius in detector pixels.
+    :param row_gaps: Optional half-open detector row gap intervals in pixels.
+    :param col_gaps: Optional half-open detector column gap intervals in pixels.
+    :returns: Estimated peak bytes for native plans and construction workspace.
+        The caller budgets its inputs, worker scratch and decoded images separately.
+        After construction use the plans' reported storage for execution planning.
+    """
+    import numpy as np
+
+    mask = np.asarray(mask)
+    if mask.ndim != 2 or mask.dtype != np.bool_:
+        raise ValueError("expected a two-dimensional boolean detector mask")
+    roi_count = index(roi_count)
+    if roi_count < 0:
+        raise ValueError("roi_count must be nonnegative")
+    pixels = mask.size
+    # PackedRoiPlan copies a boolean mask, float64 correction, and five
+    # four-index rectangles per ROI. The fitted row is <= 512 bytes on the
+    # supported 64-bit builds. Allow for a converted external background.
+    base = (16 * 1024 + (9 + 8 * bool(background)) * pixels
+            + (160 + 512 * bool(fitted) + 32 * bool(background)) * roi_count)
+    if repair_radius is None:
+        return base
+    radius = index(repair_radius)
+    if radius < 1:
+        raise ValueError("repair_radius must be a positive number of pixels")
+    height, width = mask.shape
+    masked = int(np.count_nonzero(mask))
+    valid_rows = _repair_axis_eligible(height, row_gaps)
+    valid_cols = _repair_axis_eligible(width, col_gaps)
+    # A scalar reduction with one-dimensional selectors avoids allocating
+    # another detector mask. Large connected module gaps still cost BFS space.
+    targets = int(np.einsum("ij,i,j->", mask, valid_rows, valid_cols,
+                            dtype=np.int64, optimize=False))
+    # Bound the union of donor disks by summing their cardinalities, including
+    # multi-target components. Common radii use exact integer disk sizes.
+    box = min(height, 2 * radius + 1) * min(width, 2 * radius + 1)
+    neighbors = min(max(box - 1, 0), {1: 4, 2: 12, 3: 28}.get(radius, box),
+                    pixels - masked)
+    donors = targets * neighbors
+    # Only single-target medians own pair tables. Two medians sharing a donor
+    # must have centers within twice the donor radius in both directions.
+    overlap_box = min(height, 4 * radius + 1) * min(width, 4 * radius + 1)
+    pairs = targets * max(0, min(targets, overlap_box) - 1) // 2
+    # roi_repair_records.h keys tables by donor counts and overlap size.
+    # For 1 <= n <= m <= d there are n possible positive overlap counts.
+    d = min(32, neighbors)  # median_poisson_max_donors
+    single_types = min(targets, d)
+    pair_types = min(pairs, d * (d + 1) * (d + 2) // 6)
+    # roi_median_poisson.h uses fewer than 8192 rates. Each single holds
+    # three doubles per rate, each pair one. Allow for table-bank map nodes,
+    # shared grid, and the temporary Poisson distributions for table creation.
+    table_bytes = (8192 * 8 + single_types * (8192 * 24 + 256)
+                   + pair_types * (8192 * 8 + 256)
+                   + (2**20 if single_types else 0))
+    # Allow overlapping lifetimes across PixelRepairPlan, PackedRepairGeometry,
+    # and their temporary covariance graphs, including vector capacity growth
+    # and 64-bit node-based maps. Each overlap occurs once in the pair map.
+    return (base + 8 * pixels + 64 * masked + 1024 * targets
+            + 320 * donors + 160 * pairs + table_bytes)
 
 
 def make_packed_roi_plan(mask, correction, center, left, right, top, bottom, *,

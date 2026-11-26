@@ -341,7 +341,19 @@ Saved line IDs, sampled-point indices and effective step sizes identify the
 original points even when a line has no detector coverage or masked points
 are omitted.
 
-Rocking extraction preallocates each line's final raw-counter, geometry and
+To restrict each ROI to its predicted peak, select **Limit to predicted peak**
+and enter the **Half-width** in motor degrees. A value of 5 includes both
+endpoints of the interval from −5° to +5° around each prediction. A value of
+zero selects exact angle matches. Theta windows repeat every 360° and mu
+windows follow the linear mu axis. Leaving the box clear uses the full scan.
+
+Windowed extraction reads an image once whenever at least one ROI needs it.
+Several lines together can cover the entire scan even when each ROI needs
+only a few frames. Saved curves keep their original frame indices and shapes.
+Unmeasured positions read as NaN. The line's ``coverage`` group records the
+measured intervals, including repeated visits.
+
+With full scan coverage, extraction preallocates each line's raw-counter, geometry and
 core corrected-curve datasets. One persistent worker pool fills two bounded
 frame buffers while the collecting thread writes whole line/frame blocks
 directly with HDF5. There is no separate intermediate counter store. Storage
@@ -363,12 +375,20 @@ and removes unpublished results. A failed source read aborts extraction
 before any line is published. Deleting incomplete HDF5 datasets does not
 necessarily shrink the database file.
 
-The extraction array budget includes both frame buffers, simultaneous worker
+The full-scan extraction array budget includes both frame buffers, simultaneous worker
 counter arrays and one contiguous write transpose. Detector images,
 backend-owned allocations, shared detector maps and application state remain
 outside this budget. The worker count and frame batch are reduced together
 when needed. Curve finalization has its own conservative allocation estimate
 and runs after the frame buffers have been released.
+
+Under **Config → ROI integration RAM limit**, set the per-job budget in MiB.
+The limit is shared across all lines, frame workers and counters and is saved
+as a local application preference. For windowed extraction, the planner
+accounts for geometry, detector and worker buffers, packed counters, and
+workspace for HDF5 writing and curve finalization. With automatic storage it
+can retain the packed results in RAM or write bounded batches directly to
+the destination HDF5 file.
 
 Scripts can set line collections and execution limits explicitly::
 
@@ -378,10 +398,16 @@ Scripts can set line collections and execution limits explicitly::
         {"id": "rod_10", "H_0": [1, 0, 0], "H_1": [0, 0, 1]},
         {"id": "rod_01", "H_0": [0, 1, 0], "H_1": [0, 0, 1]},
     ])
-    window.rocking_batch_options = BatchOptions(
-        frames=64, curves=32, memory_mib=256,
-    )
+    window.scanSelector.set_integration_options({
+        "rocking_scan": {"peak_window_half_width_deg": 5.0},
+    })
+    window.rocking_batch_options = BatchOptions(memory_mib=4096, storage="auto")
     window.roPkIntegrTab.rocking_batch_options = window.rocking_batch_options
+    window.rocking_extraction()
+
+Set ``peak_window_half_width_deg`` to ``None`` to restore full scan coverage.
+In windowed mode, an explicit ``frames`` value limits the maximum batch width.
+Omitting it lets the planner use the available budget up to the full scan.
 
 Either ``"stationary"`` or ``"rocking"`` updates both lists by default. Scripts
 can pass ``shared=False`` to update only the named mode. Line collections
@@ -390,8 +416,7 @@ list is restored for both modes; two distinct nonempty saved lists are
 preserved until edited. Configurations without any lines select the existing
 single-line workflow. Batch limits do not change scientific corrections and
 are reduced automatically when the estimated working arrays exceed the
-budget. Detector images, correction maps, application state and HDF5 caches
-need additional RAM. Existing ``rocking_integrate`` calls still accept and
+budget. Application state needs additional RAM. Existing ``rocking_integrate`` calls still accept and
 use their supplied geometry. Explicit ``get_all_ro_curves()`` calls continue
 to return all curves; the normal reduction workflow uses bounded reads.
 

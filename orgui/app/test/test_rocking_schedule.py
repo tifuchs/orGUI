@@ -235,3 +235,68 @@ def test_modes_respect_actual_phase_capacities(budget, buffers):
         schedule.nbytes + plan.allocate_buffers().nbytes + 4 * costs.worker_bytes
     )
     assert plan.write_bytes == plan.extract_bytes + plan.buffer_capacity * 30
+
+
+@pytest.mark.parametrize(
+    "frames, peaks, width, axis",
+    [
+        pytest.param(np.arange(50), [10, 17, 28, 39], 3, "mu", id="linear-monotone"),
+        pytest.param(
+            np.tile(np.r_[0:25, 24:-1:-1], 3),
+            [4, 15, 22],
+            5,
+            "th",
+            id="zigzag-with-return-visits",
+        ),
+        pytest.param(
+            np.tile(np.r_[166:190, 190:166:-1], 2),
+            [-179, 179, 176, -176, 172, -172],
+            6,
+            "th",
+            id="wrapped-ranks",
+        ),
+        pytest.param(
+            np.tile(np.r_[162:184, 184:162:-1], 2),
+            [-179, -176],
+            8,
+            "th",
+            id="wrap-with-empty-rank-tail",
+        ),
+        pytest.param(
+            np.r_[np.arange(17), np.nan, np.arange(17)],
+            [np.nan, 8, np.inf, 9, -np.inf],
+            4,
+            "th",
+            id="unavailable-peaks-and-frame",
+        ),
+        pytest.param(np.arange(85), [-179, 0, 179], 180, "th", id="full-capped-at-64"),
+        pytest.param([0, 1, 2], [1], 4, "mu", id="shorter-than-minimum-chunk"),
+        pytest.param(np.arange(10), np.array([112, 123]), 1, "mu", id="no-coverage"),
+        pytest.param(np.arange(10), np.array([]), 1, "th", id="no-rois"),
+        pytest.param(np.array([]), [1, 3, 5], 1, "th", id="no-source-frames"),
+    ],
+)
+def test_frame_chunks_follow_brute_force_mean_run_length(frames, peaks, width, axis):
+    """A visit is consecutive in source order, including across the theta seam."""
+    from orgui.app.rocking_extraction import _rocking_chunk_frames
+
+    frames = np.asarray(frames, dtype=float)
+    peaks = np.asarray(peaks, dtype=float)
+    valid = np.isfinite(frames[:, None]) & np.isfinite(peaks)
+    with np.errstate(invalid="ignore"):
+        delta = frames[:, None] - peaks
+        if axis == "th":
+            delta = (delta + 180) % 360 - 180
+        covered = valid & (np.abs(delta) <= width)
+    pairs = np.count_nonzero(covered)
+    if pairs:
+        starts = covered.copy()
+        starts[1:] &= ~covered[:-1]
+        mean_run = pairs / np.count_nonzero(starts)
+        expected = min(
+            len(frames), next(c for c in (4, 8, 16, 32, 64) if c >= min(mean_run, 64))
+        )
+    else:
+        expected = 1
+    schedule = prepare_rocking_schedule(frames, peaks, width, axis=axis)
+    assert _rocking_chunk_frames(schedule) == expected
