@@ -199,7 +199,7 @@ def validate_beam_profile(profile):
         raise ValueError("beam density must be finite and non-negative")
 
 
-def _shape_frame_inputs(settings, alpha, azimuth):
+def _shape_frame_inputs(settings, alpha, azimuth, *, allow_empty_selection=False):
     """Validate surface geometry [m/rad] without computing frame factors."""
     shape = shape_from_settings(settings)
     horizontal_settings = settings.get("horizontal")
@@ -222,7 +222,7 @@ def _shape_frame_inputs(settings, alpha, azimuth):
     if not np.isfinite(reference_alpha) or not 0 < reference_alpha <= np.pi / 2:
         raise ValueError("reference incidence must be in (0, 90] degrees")
     valid = np.isfinite(alpha) & (alpha > 0) & (alpha <= np.pi / 2) & np.isfinite(psi)
-    if not valid.any():
+    if not valid.any() and not allow_empty_selection:
         raise ValueError(
             "shape interception needs at least one frame with valid angles"
         )
@@ -267,7 +267,8 @@ def resolve_shape_inputs(scan, settings, alpha, *, count=None, omega=None,
     return alpha, azimuth, settings
 
 
-def shape_frame_factors(settings, vertical, alpha, azimuth, *, progress=None):
+def shape_frame_factors(settings, vertical, alpha, azimuth, *, progress=None,
+                        allow_empty_selection=False):
     """Resolve shape H, f_hit and peak-referenced area fraction per frame.
 
     ``alpha`` and raw ``azimuth`` are radians. Profile offsets align the shape
@@ -278,12 +279,14 @@ def shape_frame_factors(settings, vertical, alpha, azimuth, *, progress=None):
     Invalid angles/zero overlap are recorded as NaN divisors, never as unity.
     """
     shape, horizontal, alpha, psi, valid, geometry = _shape_frame_inputs(
-        settings, alpha, azimuth
+        settings, alpha, azimuth, allow_empty_selection=allow_empty_selection
     )
     illumination = np.full(alpha.shape, np.nan)
     fraction = np.full(alpha.shape, np.nan)
     area = np.full(alpha.shape, np.nan)
     error = np.full(alpha.shape, np.nan)
+    if not valid.any():
+        return illumination, fraction, area, valid, error
     result = overlap(
         shape,
         vertical,
@@ -297,7 +300,7 @@ def shape_frame_factors(settings, vertical, alpha, azimuth, *, progress=None):
     area[valid], error[valid] = result.effective_area, result.error
     valid &= fraction > 0
     illumination[~valid], area[~valid] = np.nan, np.nan
-    if not valid.any():
+    if not valid.any() and not allow_empty_selection:
         raise ValueError("no frame has positive sample/beam overlap")
     threshold = float(settings.get("overspill_threshold", 0.01))
     if np.any(~valid):
@@ -340,7 +343,9 @@ def sample_angle_inputs(scan, settings, alpha, *, count=None, omega=None):
     return alpha, azimuth, settings
 
 
-def replacement_shape_divisor(settings, vertical, record):
+def replacement_shape_divisor(
+    settings, vertical, record, *, allow_empty_selection=False,
+):
     """Rebuild a shape divisor using saved acquisition angles, never solver angles.
 
     Changing a moving readback source requires re-extraction. Sign/reference
@@ -380,7 +385,8 @@ def replacement_shape_divisor(settings, vertical, record):
         ):
             raise ValueError("changing a moving azimuth source requires re-extraction")
         azimuth = np.asarray(record.profile_provenance["sample_azimuth_rad"])
-    factors = shape_frame_factors(settings, vertical, alpha, azimuth)
+    factors = shape_frame_factors(settings, vertical, alpha, azimuth,
+                                  allow_empty_selection=allow_empty_selection)
     return (
         factors[0] if record.scale_convention.startswith("total_flux_") else factors[2]
     )

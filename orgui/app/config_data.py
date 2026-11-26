@@ -473,11 +473,12 @@ def _plain(value):
     return value
 
 
-def _read_group(nxdict, name):
+def _read_group(nxdict, name, *, lazy_vectors=False):
     """Values of one subgroup, without its NeXus bookkeeping keys."""
     group = nxdict.get(name) or {}
     return {
-        key: _plain(value)
+        key: (value if lazy_vectors and isinstance(value, h5py.Dataset)
+              and value.ndim == 1 and value.dtype.kind in "biuf" else _plain(value))
         for key, value in group.items()
         if not key.startswith("@")
     }
@@ -877,10 +878,12 @@ def curve_correction_record_to_nxdict(record):
     return result
 
 
-def curve_correction_record_from_nxdict(nxdict):
+def curve_correction_record_from_nxdict(nxdict, *, lazy_vectors=False):
     """Load a :class:`CurveCorrectionRecord` from its versioned group.
 
     :param dict nxdict: Contents of :data:`CURVE_CORRECTIONS_GROUP`.
+    :param lazy_vectors: Leave numeric vectors in live HDF5 groups available
+        for selection by acquisition frame or ROI.
     :rtype: CurveCorrectionRecord
     :raises ValueError: If this is not a supported versioned curve record.
     """
@@ -892,11 +895,11 @@ def curve_correction_record_from_nxdict(nxdict):
             f"{version}/{contract!r}"
         )
     identity = _read_group(nxdict, "identity")
-    normalization = _read_group(nxdict, "normalization")
-    illumination = _read_group(nxdict, "illumination")
-    base = _read_group(nxdict, "base")
-    pixel = _read_group(nxdict, "pixel_corrections")
-    geometry = _read_group(nxdict, "geometry")
+    normalization = _read_group(nxdict, "normalization", lazy_vectors=lazy_vectors)
+    illumination = _read_group(nxdict, "illumination", lazy_vectors=lazy_vectors)
+    base = _read_group(nxdict, "base", lazy_vectors=lazy_vectors)
+    pixel = _read_group(nxdict, "pixel_corrections", lazy_vectors=lazy_vectors)
+    geometry = _read_group(nxdict, "geometry", lazy_vectors=lazy_vectors)
     components = normalization.get("components", ())
     values = {
         "algorithm": str(identity["algorithm"]),
@@ -906,7 +909,7 @@ def curve_correction_record_from_nxdict(nxdict):
         "illumination_status": str(illumination.get("status", "unknown")),
         "pixel_correction_status": str(pixel.get("status", "unknown")),
         "normalization_components": tuple(_read_string_array(components)),
-        "profile_provenance": _read_group(nxdict, "profile"),
+        "profile_provenance": _read_group(nxdict, "profile", lazy_vectors=lazy_vectors),
     }
     if "divisor_unit" in normalization:
         values["normalization_unit"] = str(normalization["divisor_unit"])

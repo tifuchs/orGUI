@@ -177,6 +177,7 @@ def framewise_illumination_divisor(
     profile,
     *,
     horizontal_fraction,
+    allow_empty_selection=False,
 ):
     r"""Total-flux :math:`H` per frame, excluding nonphysical incidence.
 
@@ -194,6 +195,8 @@ def framewise_illumination_divisor(
     :param profile: A :class:`~.beamprofile.BeamProfile`.
     :param horizontal_fraction: Horizontal intercepted fraction, in
         ``(0, 1]``.
+    :param allow_empty_selection: Return excluded values when an acquisition
+        subset has no physical incidence, preserving the full-curve result.
     :returns: ``(H, f_hit, valid)`` broadcast to the shape of ``alpha``;
         ``valid`` is the boolean mask of frames with a defined :math:`H`.
     :rtype: tuple of numpy.ndarray
@@ -203,6 +206,8 @@ def framewise_illumination_divisor(
     alpha = np.asarray(alpha, dtype=np.float64)
     valid = np.isfinite(alpha) & (alpha > 0) & (alpha <= np.pi / 2)
     if not np.any(valid):
+        if allow_empty_selection:
+            return np.full(alpha.shape, np.nan), np.full(alpha.shape, np.nan), valid
         raise ValueError(
             "total-flux illumination needs at least one frame with an "
             "incidence angle in (0, 90] deg"
@@ -489,12 +494,16 @@ def corrected_curve_from_record(
     replacement_illumination=None,
     replacement_convention=None,
     allow_convention_change=False,
+    allow_empty_illumination=False,
 ):
     """Rebuild a corrected scalar curve from its immutable base values.
 
     Every action starts from ``base_croibg`` and its variance, so applying or
     replacing a footprint repeatedly cannot compound scaling. Unknown or
     unavailable provenance is rejected rather than guessed.
+
+    :param allow_empty_illumination: A frame selection can consist entirely
+        of excluded (NaN) illumination values from a valid full acquisition.
 
     :returns: ``(curve, errors, illumination_status, convention)``.
     :rtype: tuple
@@ -576,7 +585,7 @@ def corrected_curve_from_record(
         if (
             np.any(illumination <= 0)
             or np.any(np.isinf(illumination))
-            or np.all(np.isnan(illumination))
+            or (not allow_empty_illumination and np.all(np.isnan(illumination)))
         ):
             raise ValueError(
                 "illumination divisor must be positive where defined"
