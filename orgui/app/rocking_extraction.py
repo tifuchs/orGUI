@@ -1,6 +1,7 @@
 """Read scheduled detector frames and publish windowed rocking scans."""
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import replace
 from operator import index
 from threading import Event
@@ -410,8 +411,10 @@ def integrate_windowed_rocking(
     :param explicit_centers: Optional motor angles in degrees, in input ROI order.
     :returns: Job status, published paths and execution statistics.
     """
-    writer = progress = restore_cache = None
+    writer = None
+    cleanup = ExitStack()
     state = "failed"
+    result = {}
     try:
         axis = ctx.fscan.axisname
         entries = si._rocking_result_names(ctx, lines)
@@ -471,6 +474,13 @@ def integrate_windowed_rocking(
         library_bytes, restore_cache = _writer_cache_allowance(
             file, budget, len(entries)
         )
+        if restore_cache is not None:
+
+            def restore_file_cache():
+                if file.id.valid:
+                    file.id.set_mdc_config(restore_cache)
+
+            cleanup.callback(restore_file_cache)
         for entry in entries:
             entry["rectangles"] = _rectangles(entry, shape)
             if "point_indices" not in entry:
@@ -515,7 +525,8 @@ def integrate_windowed_rocking(
         ctx = replace(ctx, _roi_uncertainty_model=model)
 
         def open_writer(keep=None):
-            w = _SparseRockingWriter(
+            nonlocal writer
+            writer = _SparseRockingWriter(
                 ctx.database,
                 schedule,
                 entries,
@@ -525,19 +536,23 @@ def integrate_windowed_rocking(
                 moments=plan.field_count == 16,
                 retained_rows=keep,
             )
-            w.group.attrs.update(
+            cleanup.callback(lambda: writer.close(state))
+            writer.group.attrs.update(
                 frame_batch=plan.batch_width,
                 curve_batch=plan.curve_tile,
                 memory_mib=options.memory_mib,
                 workers=plan.workers,
             )
-            return w
 
+        selected = len(schedule.frame_ids)
+        # In RAM mode the collector has a separate writeback pass after reading.
+        finalize_offset = 2 * selected if plan.storage == "ram" else selected
         progress = logger_utils.create_progress_logger(
-            ctx.owner, nf + nr, "Extracting rocking scan"
+            ctx.owner, finalize_offset + nr, "Extracting rocking scan"
         )
+        cleanup.callback(progress.finish)
         if plan.storage == "bounded":
-            writer = open_writer()
+            open_writer()
         required = np.zeros(nf, dtype=bool)
         buffers = plan.allocate_buffers()
         batches = _batches(ctx, schedule, kernel, plan, buffers, required, progress)
@@ -553,11 +568,15 @@ def integrate_windowed_rocking(
             batches.close()
         del values, kernel
         if writer is None:
-            writer = open_writer(_retained(schedule, buffers, entries, plan))
+            open_writer(_retained(schedule, buffers, entries, plan))
             for start in plan.batch_starts:
                 end = min(nf, start + plan.batch_width)
                 a, b = np.searchsorted(schedule.frame_ids, [start, end])
                 if a < b:
+                    progress.update(selected + int(a))
+                    si._validate_context(ctx)
+                    if progress.wasCanceled():
+                        raise si.IntegrationCancelled()
                     writer.write_packed(
                         schedule.frame_ids[a:b],
                         buffers[
@@ -590,7 +609,7 @@ def integrate_windowed_rocking(
                     curve_tile=plan.curve_tile,
                     scan_metadata=metadata,
                     progress=progress,
-                    progress_offset=nf + offset,
+                    progress_offset=finalize_offset + offset,
                 )
             else:
                 identifier = e.get("id", e["name"])
@@ -598,7 +617,7 @@ def integrate_windowed_rocking(
                 if status == "no_coverage":
                     no_coverage.append(identifier)
             offset += n
-            progress.update(nf + offset)
+            progress.update(finalize_offset + offset)
         state = "complete"
         result = dict(
             status="success" if writer.published else "error",
@@ -609,13 +628,12 @@ def integrate_windowed_rocking(
         )
         if not writer.published:
             result["message"] = "All covered rocking ROIs are masked out"
-        return result
     except si.IntegrationCancelled:
         state = "cancelled"
-        return dict(status=state, paths=list(writer.published) if writer else [])
+        result = dict(status=state, paths=list(writer.published) if writer else [])
     except Exception as err:
         logger.warning("Windowed rocking extraction aborted", exc_info=True)
-        return dict(
+        result = dict(
             status="error",
             message=str(err),
             traceback=traceback.format_exc(),
@@ -623,12 +641,14 @@ def integrate_windowed_rocking(
         )
     finally:
         try:
-            if writer is not None:
-                writer.close(state)
-        finally:
-            try:
-                if restore_cache is not None and file.id.valid:
-                    file.id.set_mdc_config(restore_cache)
-            finally:
-                if progress is not None:
-                    progress.finish()
+            cleanup.close()
+        except Exception as err:
+            logger.warning("Windowed rocking cleanup failed", exc_info=True)
+            previous = result.get("message")
+            result.update(
+                status="error",
+                message=f"{previous}; cleanup failed: {err}" if previous else str(err),
+                traceback=traceback.format_exc(),
+                paths=list(writer.published) if writer else [],
+            )
+    return result

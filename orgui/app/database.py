@@ -96,9 +96,6 @@ class RockingBatchWriter:
         self.job_id = uuid.uuid4().hex
         self.path = f"/{self.WORK_ROOT}/{self.job_id}"
         self.group = self.file.require_group(self.path)
-        self.group.attrs["state"] = "extracting"
-        self.group.attrs["frames"] = frames
-        self.group.attrs["rois"] = rois
         self.frames = frames
         self.rois = rois
         self.published = []
@@ -110,6 +107,9 @@ class RockingBatchWriter:
             else {"compression": compression}
         )
         try:
+            self.group.attrs["state"] = "extracting"
+            self.group.attrs["frames"] = frames
+            self.group.attrs["rois"] = rois
             self._allocate(background)
             self.group.create_dataset("committed_frames", shape=(frames,), dtype=bool)
         except Exception:
@@ -262,20 +262,24 @@ class RockingBatchWriter:
         """Clean only this job's unpublished datasets and refresh results."""
         if not self.file.id.valid:
             return
-        self.group.attrs["state"] = state
-        self._flush()
-        if not self.published:
-            for scan_name in self._created_scans:
-                del self.file[scan_name]
-        del self.file[self.path]
-        root = self.file[self.WORK_ROOT]
-        if not len(root):
-            del self.file[self.WORK_ROOT]
-        self._flush()
-        # The tree may have seen staging data during progress/event handling.
-        # Refresh even when failure or cancellation published no result.
-        if hasattr(self.database, "sync_integration_results"):
-            self.database.sync_integration_results()
+        try:
+            self.group.attrs["state"] = state
+            self._flush()
+        finally:
+            # A transient metadata or flush failure can leave the file usable.
+            # Remove this job's private links while preserving committed results.
+            if self.file.id.valid:
+                if not self.published:
+                    for scan_name in self._created_scans:
+                        del self.file[scan_name]
+                del self.file[self.path]
+                root = self.file[self.WORK_ROOT]
+                if not len(root):
+                    del self.file[self.WORK_ROOT]
+                self._flush()
+                # The tree may have seen staging while processing Qt events.
+                if hasattr(self.database, "sync_integration_results"):
+                    self.database.sync_integration_results()
 
 
 class _RockingFrameWriter(RockingBatchWriter):

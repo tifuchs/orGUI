@@ -1873,3 +1873,84 @@ def test_cancel_while_first_ram_batch_is_reading(context, monkeypatch):
     assert result["status"] == "cancelled", result
     assert result["paths"] == [] and not list(file)
     assert 1 <= len(scan.reads) < len(scan)
+
+
+@pytest.mark.parametrize("failure", ["setup", "second_line", "cleanup"])
+def test_windowed_hdf5_failure_preserves_committed_paths(context, monkeypatch, failure):
+    """Reopening after a transient HDF5 error exposes only committed lines."""
+    from orgui.app.rocking_sparse_writer import _SparseRockingWriter
+
+    ctx, scan, file = context
+    ctx = replace(ctx, fscan=scan)
+    filename = file.filename
+    lines = [_prepared_line(ctx), _prepared_line(ctx, 8, "second")]
+    original_set = h5py.AttributeManager.__setitem__
+    original_flush = _SparseRockingWriter._flush
+    injected = False
+
+    def set_attribute(attrs, name, value):
+        nonlocal injected
+        if failure == "setup" and not injected and name == "memory_mib":
+            injected = True
+            raise OSError("injected job metadata failure")
+        return original_set(attrs, name, value)
+
+    def flush(writer):
+        nonlocal injected
+        if not injected and (
+            (failure == "second_line" and "/scan/measurement/second" in file)
+            or (failure == "cleanup" and writer.group.attrs["state"] == "complete")
+        ):
+            injected = True
+            raise OSError("injected publication or close failure")
+        return original_flush(writer)
+
+    monkeypatch.setattr(h5py.AttributeManager, "__setitem__", set_attribute)
+    monkeypatch.setattr(_SparseRockingWriter, "_flush", flush)
+    result = integration.integrate_rocking_scan(
+        ctx,
+        lines=lines,
+        peak_window_half_width_deg=4,
+        batch_options=integration.BatchOptions(storage="bounded"),
+    )
+    assert injected and result["status"] == "error", result
+    committed = {"setup": [], "second_line": ["first"], "cleanup": ["first", "second"]}
+    names = committed[failure]
+    assert result["paths"] == [f"/scan/measurement/{n}" for n in names]
+    file.close()
+    with h5py.File(filename) as saved:
+        assert "_orgui_integration_work" not in saved
+        if names:
+            assert sorted(saved["scan/measurement"]) == names
+            assert saved["scan/measurement"].attrs["default"] == names[-1]
+        else:
+            assert "scan" not in saved
+
+
+def test_cancel_during_ram_writeback_stops_before_next_batch(context, monkeypatch):
+    """A cancelled retained-RAM job discards the current unpublished output."""
+    from orgui.app.rocking_sparse_writer import _SparseRockingWriter
+
+    ctx, scan, file = context
+    ctx = replace(ctx, fscan=scan)
+    writes = []
+    original = _SparseRockingWriter.write_packed
+
+    def write(writer, frames, values):
+        writes.append(frames.copy())
+        original(writer, frames, values)
+
+    monkeypatch.setattr(_SparseRockingWriter, "write_packed", write)
+    progress = SimpleNamespace(
+        update=lambda value: None, wasCanceled=lambda: bool(writes), finish=lambda: None
+    )
+    monkeypatch.setattr(logger_utils, "create_progress_logger", lambda *args: progress)
+    result = integration.integrate_rocking_scan(
+        ctx,
+        lines=[_prepared_line(ctx)],
+        peak_window_half_width_deg=180,
+        batch_options=integration.BatchOptions(storage="ram", frames=2),
+    )
+    assert result["status"] == "cancelled" and result["paths"] == []
+    assert len(writes) == 1
+    assert not list(file)
