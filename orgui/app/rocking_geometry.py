@@ -1,0 +1,149 @@
+"""Pixel rectangles for shared multi-line rocking extraction."""
+
+import numpy as np
+
+
+def _center_bounds(xy, size_xy, limits_xy):
+    """Return clipped (x, y) starts and stops using the rocking ROI tie rule."""
+    centers = np.clip(xy, 0, limits_xy)
+    half = size_xy // 2
+    starts = np.rint(centers - half)
+    stops = np.rint(centers + half)
+    odd = (size_xy % 2) != 0
+    lower_half = (centers % 1) < 0.5
+    starts -= odd & ~lower_half
+    stops += odd & lower_half
+    return np.clip(starts, 0, limits_xy), np.clip(stops, 0, limits_xy)
+
+
+def _auto_sizes(xy, line_index, sizes, automatic):
+    """Apply ceil(median(abs(diff))) separately within each non-singleton line."""
+    same_line = line_index[1:] == line_index[:-1]
+    if not same_line.any():
+        return
+    group = np.empty(len(xy), dtype=np.intp)
+    group[0] = 0
+    np.cumsum(~same_line, out=group[1:])
+    # Each line contributes one fewer spacing than points. Sorting within
+    # groups keeps memory proportional to the actual number of visible ROIs.
+    spacing = np.abs(np.diff(xy, axis=0)[same_line]).T
+    spacing_group = np.broadcast_to(group[1:][same_line], spacing.shape)
+    order = np.lexsort((spacing, spacing_group), axis=1)
+    sorted_spacing = np.take_along_axis(spacing, order, axis=1)
+    counts = np.bincount(group) - 1
+    stop = counts.cumsum()
+    multi = counts > 0
+    middle = stop[multi] - 1 - (counts[multi] - 1) // 2
+    lower_middle = middle - (counts[multi] % 2 == 0)
+    by_line = np.zeros((len(counts), 2), dtype=np.float64)
+    by_line[multi] = np.ceil(
+        (sorted_spacing[:, lower_middle] + sorted_spacing[:, middle]).T * 0.5
+    )
+    np.copyto(sizes, by_line[group], where=multi[group, None] & automatic)
+
+
+def prepare_rocking_rectangles(
+    xy,
+    line_index,
+    detector_shape,
+    size_xy,
+    strips,
+    *,
+    auto_size_xy=(False, False),
+    size_exact=None,
+):
+    """Prepare center, left, right, top and bottom rectangles in detector pixels.
+
+    :param xy: Visible detector centers in original sampling order, shape (N, 2).
+    :param line_index: Nondecreasing integer line ordinals of the N centers.
+    :param detector_shape: Detector height and width in image array order.
+    :param size_xy: Nominal horizontal and vertical ROI sizes in pixels.
+    :param strips: Background strip widths in left, right, top, bottom order.
+    :param auto_size_xy: Axes whose per-line spacing sets the signal ROI size.
+    :param size_exact: Optional per-point sizes from ROIutils.calc_corrections.
+    :returns: Contiguous int64 array (5, N, 2, 2). Each rectangle stores
+        (x, y) axes with inclusive start and exclusive stop on each axis.
+    """
+    xy = np.asarray(xy, dtype=np.float64)
+    lines = np.asarray(line_index)
+    shape = np.asarray(detector_shape)
+    background = np.asarray(strips)
+    automatic = np.asarray(auto_size_xy, dtype=bool)
+    if xy.ndim != 2 or xy.shape[1] != 2 or not np.isfinite(xy).all():
+        raise ValueError("xy must contain finite (x, y) detector coordinates")
+    if (
+        lines.shape != (len(xy),)
+        or (lines.size and lines.dtype.kind not in "iu")
+        or np.any(lines[1:] < lines[:-1])
+    ):
+        raise ValueError("Expected one ordered integer line index per center")
+    if shape.shape != (2,) or shape.dtype.kind not in "iu" or np.any(shape <= 0):
+        raise ValueError("Expected positive integer detector height and width")
+    if (
+        background.shape != (4,)
+        or background.dtype.kind not in "iu"
+        or np.any(background < 0)
+        or np.any(background > np.iinfo(np.int64).max)
+    ):
+        raise ValueError("Expected four nonnegative integer background widths")
+    if automatic.shape != (2,):
+        raise ValueError("Expected horizontal and vertical automatic size flags")
+    size = np.asarray(size_xy if size_exact is None else size_exact, dtype=np.float64)
+    expected = (2,) if size_exact is None else xy.shape
+    if size.shape != expected or not np.isfinite(size).all() or np.any(size < 0):
+        raise ValueError("Expected finite nonnegative ROI sizes in (x, y) order")
+    if automatic.any():
+        size = np.broadcast_to(size, xy.shape).copy()
+        _auto_sizes(xy, lines, size, automatic)
+    limits = shape[::-1]
+    start, stop = _center_bounds(xy, size, limits)
+    rectangles = np.empty((5, len(xy), 2, 2), dtype=np.int64)
+    rectangles[0, :, :, 0] = start
+    rectangles[0, :, :, 1] = stop
+    rectangles[1:] = rectangles[0]
+    left, right, top, bottom = background
+    rectangles[1, :, 0, 0] = np.maximum(0, start[:, 0] - left)
+    rectangles[1, :, 0, 1] = start[:, 0]
+    rectangles[2, :, 0, 0] = stop[:, 0]
+    rectangles[2, :, 0, 1] = np.minimum(limits[0], stop[:, 0] + right)
+    rectangles[3, :, 1, 0] = np.maximum(0, start[:, 1] - top)
+    rectangles[3, :, 1, 1] = start[:, 1]
+    rectangles[4, :, 1, 0] = stop[:, 1]
+    rectangles[4, :, 1, 1] = np.minimum(limits[1], stop[:, 1] + bottom)
+    return rectangles
+
+
+def rocking_repair_region(center, detector_shape):
+    """Return the union of the center rectangles for the repair covariance plan.
+
+    :param center: Integer pixel bounds of shape (N, 2, 2), x axis first,
+        with exclusive stops as returned by :func:`prepare_rocking_rectangles`.
+    :param detector_shape: Detector height and width in image array order.
+    :returns: Boolean detector image. Preparation also uses a signed
+        (height + 1, width + 1) corner-count array, normally int32.
+    """
+    center = np.asarray(center)
+    height, width = detector_shape
+    if center.ndim != 3 or center.shape[1:] != (2, 2) or center.dtype.kind not in "iu":
+        raise ValueError("Expected integer center rectangles in (x, y) order")
+    x0, x1 = center[:, 0, 0], center[:, 0, 1]
+    y0, y1 = center[:, 1, 0], center[:, 1, 1]
+    if (
+        np.any(x0 < 0)
+        or np.any(x0 > x1)
+        or np.any(x1 > width)
+        or np.any(y0 < 0)
+        or np.any(y0 > y1)
+        or np.any(y1 > height)
+    ):
+        raise ValueError("Repair rectangles must already be clipped to the detector")
+    dtype = np.int32 if len(center) <= np.iinfo(np.int32).max else np.int64
+    corners = np.zeros((height + 1, width + 1), dtype=dtype)
+    np.add.at(corners, (y0, x0), 1)
+    np.add.at(corners, (y1, x0), -1)
+    np.add.at(corners, (y0, x1), -1)
+    np.add.at(corners, (y1, x1), 1)
+    counts = corners[:-1, :-1]
+    np.cumsum(counts, axis=0, dtype=dtype, out=counts)
+    np.cumsum(counts, axis=1, dtype=dtype, out=counts)
+    return counts > 0

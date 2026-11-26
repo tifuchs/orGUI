@@ -63,6 +63,7 @@ import traceback
 from . import qutils, ROIutils, autoBraggWorkflow
 from .QScanSelector import QScanSelector
 from . import scan_integration
+from .rocking_geometry import _center_bounds
 from .scan_integration import (
     _rocking_arm_snapshot as _rocking_arm_snapshot,
     _correction_region_counters as _correction_region_counters,
@@ -1112,39 +1113,8 @@ ub : gui for UB matrix and angle calculations
 
         detvsize, dethsize = self.ubcalc.detectorCal.detector.shape
 
-        coord_restr = np.clip(xy, [0, 0], [dethsize, detvsize])
-        if size_exact is not None:
-            vhalfsize = size_exact[:, 1] // 2
-            hhalfsize = size_exact[:, 0] // 2
-            fromcoords = np.round(coord_restr - np.vstack([hhalfsize, vhalfsize]).T)
-            tocoords = np.round(coord_restr + np.vstack([hhalfsize, vhalfsize]).T)
-
-            mask_hsize = (size_exact[:, 0] % 2).astype(bool)
-            remainder_mask = coord_restr[:, 0] % 1 < 0.5
-            tocoords[mask_hsize & remainder_mask, 0] += 1
-            fromcoords[mask_hsize & ~remainder_mask, 0] -= 1
-
-            mask_vsize = (size_exact[:, 1] % 2).astype(bool)
-            remainder_mask = coord_restr[:, 1] % 1 < 0.5
-            tocoords[mask_vsize & remainder_mask, 1] += 1
-            fromcoords[mask_vsize & ~remainder_mask, 1] -= 1
-
-        else:
-            vhalfsize = vsize // 2
-            hhalfsize = hsize // 2
-            fromcoords = np.round(coord_restr - np.array([hhalfsize, vhalfsize]))
-            tocoords = np.round(coord_restr + np.array([hhalfsize, vhalfsize]))
-            if hsize % 2:
-                remainder_mask = coord_restr[:, 0] % 1 < 0.5
-                tocoords[remainder_mask, 0] += 1
-                fromcoords[~remainder_mask, 0] -= 1
-            if vsize % 2:
-                remainder_mask = coord_restr[:, 1] % 1 < 0.5
-                tocoords[remainder_mask, 1] += 1
-                fromcoords[~remainder_mask, 1] -= 1
-
-        fromcoords = np.clip(fromcoords, [0, 0], [dethsize, detvsize])
-        tocoords = np.clip(tocoords, [0, 0], [dethsize, detvsize])
+        sizes = np.array([hsize, vsize]) if size_exact is None else size_exact
+        fromcoords, tocoords = _center_bounds(xy, sizes, [dethsize, detvsize])
 
         locations = []
         for roifrom, toroi in zip(
