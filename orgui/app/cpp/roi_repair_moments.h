@@ -2,7 +2,8 @@
 // original donor counts plus a residual. This is an algebraic covariance
 // decomposition, not a replacement of the repaired median intensity.
 
-void prepare_repair_moment(const RoiRepairFrame& frame, const RoiRepairRecord& record) {
+template<class Frame>
+void prepare_repair_moment(const Frame& frame, const RoiRepairRecord& record) {
     if (!record.median || record.moments_ready) return;
     record.moments_ready = true;
     const double rate = frame.rates[record.cluster];
@@ -13,8 +14,8 @@ void prepare_repair_moment(const RoiRepairFrame& frame, const RoiRepairRecord& r
         return;
     }
     const auto moment = frame.tables
-        ? frame.tables->moments(static_cast<int>(record.donors.size()), rate)
-        : median_poisson_moments(static_cast<int>(record.donors.size()), rate);
+        ? frame.tables->moments(static_cast<int>(record.donors.size()), rate, frame.poisson_workspace)
+        : median_poisson_moments(static_cast<int>(record.donors.size()), rate, frame.poisson_workspace);
     record.linear_coefficient = rate > 0.0 ? moment.donor_covariance / rate : 0.0;
     record.residual_variance = moment.variance
         - record.donors.size() * record.linear_coefficient * moment.donor_covariance;
@@ -32,13 +33,7 @@ double repair_overlap_sum(const RoiRepairRectangle& a, const RoiRepairRectangle&
     return result;
 }
 
-template<class BackgroundWeight>
-void add_repair_covariance(const RoiRepairFrame& frame,
-                           const RoiRepairRectangle& center,
-                           const double* image, py::ssize_t width, int max_span,
-                           double center_pixels, double background_pixels,
-                           BackgroundWeight background_weight, double* moments,
-                           bool center_includes_repair = false) {
+struct RepairCovarianceScratch {
     struct Source {
         py::ssize_t index;
         double added;
@@ -47,6 +42,24 @@ void add_repair_covariance(const RoiRepairFrame& frame,
     std::vector<std::pair<const RoiRepairRecord*, int>> selected;
     std::vector<std::size_t> clusters;
     std::vector<Source> sources;
+};
+
+template<class Frame, class BackgroundWeight>
+void add_repair_covariance(const Frame& frame,
+                           const RoiRepairRectangle& center,
+                           const double* image, py::ssize_t width, int max_span,
+                           double center_pixels, double background_pixels,
+                           BackgroundWeight background_weight, double* moments,
+                           bool center_includes_repair = false,
+                           RepairCovarianceScratch* prepared = nullptr) {
+    RepairCovarianceScratch local;
+    auto& scratch = prepared ? *prepared : local;
+    auto& selected = scratch.selected;
+    auto& clusters = scratch.clusters;
+    auto& sources = scratch.sources;
+    selected.clear();
+    clusters.clear();
+    sources.clear();
     std::vector<RoiRepairRecord>::const_iterator first = std::lower_bound(
         frame.records.begin(), frame.records.end(),
         center.y0 - max_span + 1,
@@ -56,6 +69,7 @@ void add_repair_covariance(const RoiRepairFrame& frame,
     for (; first != frame.records.end()
             && first->targets.front() / width < center.y1; ++first) {
         const RoiRepairRecord& record = *first;
+        if (record.donors.empty()) continue;
         int count = 0;
         for (const auto target : record.targets) count += center.contains(target, width);
         if (!count) continue;
@@ -63,7 +77,7 @@ void add_repair_covariance(const RoiRepairFrame& frame,
         if (center_includes_repair) moments[0] -= count * record.value;
         selected.emplace_back(&record, count);
         clusters.push_back(record.cluster);
-        const RoiRepairCluster& cluster = frame.cluster(record.cluster);
+        const auto& cluster = frame.cluster(record.cluster);
         for (const auto& donor : record.donors) {
             const double coefficient = record.median
                 ? record.linear_coefficient : donor.second;
@@ -85,7 +99,7 @@ void add_repair_covariance(const RoiRepairFrame& frame,
         }
     }
     std::sort(sources.begin(), sources.end(),
-        [](const Source& a, const Source& b) { return a.index < b.index; });
+        [](const auto& a, const auto& b) { return a.index < b.index; });
     for (std::size_t i = 0; i < sources.size();) {
         const auto index = sources[i].index;
         const double variance = sources[i].variance;
@@ -121,9 +135,9 @@ void add_repair_covariance(const RoiRepairFrame& frame,
             }
             const double covariance = frame.tables
                 ? frame.tables->covariance(static_cast<int>(a.donors.size()),
-                    static_cast<int>(b.donors.size()), static_cast<int>(overlap), rate)
+                    static_cast<int>(b.donors.size()), static_cast<int>(overlap), rate, frame.poisson_workspace)
                 : median_poisson_covariance(static_cast<int>(a.donors.size()),
-                    static_cast<int>(b.donors.size()), static_cast<int>(overlap), rate);
+                    static_cast<int>(b.donors.size()), static_cast<int>(overlap), rate, frame.poisson_workspace);
             const double residual = covariance
                 - overlap * a.linear_coefficient * b.linear_coefficient * rate;
             moments[0] += 2.0 * selected[i].second * selected[j].second * residual;

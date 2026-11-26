@@ -1,6 +1,7 @@
 // Immutable geometry for repeated frames with a fixed detector mask and ROIs.
 // All per-frame scratch is local, so frame workers may share one plan.
 class PolynomialBackgroundPlan {
+    friend class PackedRoiPlan;
     struct Rectangle {
         std::int64_t x0, x1, y0, y1;
         bool contains(std::int64_t x, std::int64_t y) const {
@@ -44,9 +45,10 @@ public:
         const RoiArray3D top,
         const RoiArray3D bottom,
         const int fit_order,
-        const PixelRepairPlan* repair_plan = nullptr
+        const PixelRepairPlan* repair_plan = nullptr,
+        bool summed_background = false
     ) : order_(fit_order), repair_plan_(repair_plan) {
-        if (order_ < 0 || order_ > 4) {
+        if ((!summed_background && order_ < 0) || order_ > 4 || order_ < -1) {
             throw py::value_error("fit_order must be between 0 and 4");
         }
         const auto mask_info = mask.request();
@@ -90,6 +92,7 @@ public:
         const py::buffer_info *background[4] = {
             &left_info, &right_info, &top_info, &bottom_info,
         };
+        if (summed_background) return;
         rows_.reserve(center_info.shape[0]);
         py::gil_scoped_release release;
         for (py::ssize_t n = 0; n < center_info.shape[0]; ++n) {
@@ -146,62 +149,9 @@ public:
         }
         py::gil_scoped_release release;
         for (py::ssize_t n = 0; n < static_cast<py::ssize_t>(rows_.size()); ++n) {
-            const Row *row = &rows_[n];
-            Row fallback;
-            const RoiSums center = repaired_data ? sum_roi_with_mask(
-                data, correction_data, nullptr, mask_data, repaired_data, true,
-                width_, roi_ptr(center_info), center_info, n) : sum_roi(
-                data, correction_data, nullptr, mask_data, width_,
-                roi_ptr(center_info), center_info, n);
-            if (repaired_data && center.pixels != row->center_pixels) {
-                fallback = prepare(data, center_info, background, n, repaired_data);
-                row = &fallback;
-            }
-            // Missing measured donors must be excluded, not replaced by zeros.
-            // Rebuild only this ROI when its finite-source pattern changes.
-            BackgroundSums sums = stream_background(
-                *row, data, correction_data, mask_data, moment_data != nullptr);
-            if (sums.missing) {
-                fallback = prepare(data, center_info, background, n, repaired_data);
-                row = &fallback;
-                sums = stream_background(
-                    *row, data, correction_data, mask_data, moment_data != nullptr);
-            }
-            output[4 * n] = center.image;
-            output[4 * n + 1] = center.pixels;
-            output[4 * n + 2] = sums.image;
-            output[4 * n + 3] = row->samples;
-            corr_output[4 * n] = center.correction;
-            corr_output[4 * n + 1] = center.pixels;
-            corr_output[4 * n + 2] = sums.correction;
-            corr_output[4 * n + 3] = sums.pixels;
-            if (moment_data) {
-                const double ratio = row->samples > 0.0
-                    ? center.pixels / row->samples : 0.0;
-                moment_data[4 * n] = center.image;
-                moment_data[4 * n + 1] = sums.variance;
-                moment_data[4 * n + 2] = sums.covariance;
-                moment_data[4 * n + 3] = center.image
-                    + ratio * ratio * sums.variance - 2.0 * ratio * sums.covariance;
-                if (repair_plan_) {
-                    add_repair_covariance(repair_frame, repair_rectangle(center_info, n),
-                        data, width_, repair_plan_->maximum_span(), center.pixels,
-                        row->samples, [&](py::ssize_t index) {
-                            const auto x = index % width_, y = index / width_;
-                            int multiplicity = 0;
-                            for (const auto& rectangle : row->background)
-                                multiplicity += rectangle.contains(x, y);
-                            if (!multiplicity || row->order < 0) return 0.0;
-                            double basis[15];
-                            polynomial_basis((x - row->x_origin) * row->inverse_scale,
-                                (y - row->y_origin) * row->inverse_scale, row->order, basis);
-                            double value = 0.0;
-                            for (int j = 0; j < polynomial_terms(row->order); ++j)
-                                value += basis[j] * row->influence[j];
-                            return multiplicity * value;
-                        }, moment_data + 4 * n, true);
-                }
-            }
+            sum_fitted_row(n, data, correction_data, mask_data, repaired_data,
+                center_info, background, repair_frame, output + 4*n, corr_output + 4*n,
+                moment_data ? moment_data + 4*n : nullptr, nullptr);
         }
     }
 
@@ -221,6 +171,72 @@ public:
     }
 
 private:
+    template<class Frame>
+    void sum_fitted_row(py::ssize_t n, const double* data, const double* correction_data,
+                        const bool* mask_data, const bool* repaired_data,
+                        const py::buffer_info& center_info,
+                        const py::buffer_info *const background[4], const Frame& repair_frame,
+                        double* output, double* corr_output, double* moment_data,
+                        RepairCovarianceScratch* covariance_scratch,
+                        const RoiRepairValues* repair_values = nullptr) const {
+        const Row *row = &rows_[n];
+        Row fallback;
+        const RoiSums center = repaired_data ? sum_roi_with_mask(
+            data, correction_data, nullptr, mask_data, repaired_data, true,
+            width_, roi_ptr(center_info), center_info, n, repair_values) : sum_roi(
+            data, correction_data, nullptr, mask_data, width_,
+            roi_ptr(center_info), center_info, n);
+        if (repaired_data && center.pixels != row->center_pixels) {
+            fallback = prepare(data, center_info, background, n, repaired_data);
+            row = &fallback;
+        }
+        // Missing measured donors must be excluded, not replaced by zeros.
+        // Rebuild only this ROI when its finite-source pattern changes.
+        BackgroundSums sums = stream_background(
+            *row, data, correction_data, mask_data, moment_data != nullptr);
+        if (sums.missing) {
+            fallback = prepare(data, center_info, background, n, repaired_data);
+            row = &fallback;
+            sums = stream_background(
+                *row, data, correction_data, mask_data, moment_data != nullptr);
+        }
+        output[0] = center.image;
+        output[1] = center.pixels;
+        output[2] = sums.image;
+        output[3] = row->samples;
+        corr_output[0] = center.correction;
+        corr_output[1] = center.pixels;
+        corr_output[2] = sums.correction;
+        corr_output[3] = sums.pixels;
+        if (moment_data) {
+            const double ratio = row->samples > 0.0
+                ? center.pixels / row->samples : 0.0;
+            moment_data[0] = center.image;
+            moment_data[1] = sums.variance;
+            moment_data[2] = sums.covariance;
+            moment_data[3] = center.image
+                + ratio * ratio * sums.variance - 2.0 * ratio * sums.covariance;
+            if (repair_plan_) {
+                add_repair_covariance(repair_frame, repair_rectangle(center_info, n),
+                    data, width_, repair_plan_->maximum_span(), center.pixels,
+                    row->samples, [&](py::ssize_t index) {
+                        const auto x = index % width_, y = index / width_;
+                        int multiplicity = 0;
+                        for (const auto& rectangle : row->background)
+                            multiplicity += rectangle.contains(x, y);
+                        if (!multiplicity || row->order < 0) return 0.0;
+                        double basis[15];
+                        polynomial_basis((x - row->x_origin) * row->inverse_scale,
+                            (y - row->y_origin) * row->inverse_scale, row->order, basis);
+                        double value = 0.0;
+                        for (int j = 0; j < polynomial_terms(row->order); ++j)
+                            value += basis[j] * row->influence[j];
+                        return multiplicity * value;
+                    }, moment_data, true, covariance_scratch);
+            }
+        }
+    }
+
     BackgroundSums stream_background(
         const Row &row, const double *data, const double *correction,
         const bool *mask, const bool moments

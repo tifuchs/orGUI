@@ -52,25 +52,27 @@ struct RoiMedianTableBank {
     std::map<int, std::shared_ptr<const MedianPoissonMomentsTable>> single;
     std::map<RoiMedianKey, std::shared_ptr<const MedianPoissonTable>> pairs;
 
-    MedianPoissonMoments moments(int n, double rate) const {
+    MedianPoissonMoments moments(int n, double rate,
+            roi_median_poisson_detail::PoissonSupport* workspace = nullptr) const {
         if (!median_poisson_supported(n, n, n) || !std::isfinite(rate)
                 || rate < 0.0 || rate > median_poisson_max_rate) {
             const double unavailable = std::numeric_limits<double>::quiet_NaN();
             return {unavailable, unavailable, unavailable};
         }
         const auto found = single.find(n);
-        return found == single.end() ? median_poisson_interpolated_moments(n, rate)
-            : found->second->moments(rate);
+        return found == single.end() ? median_poisson_interpolated_moments(n, rate, workspace)
+            : found->second->moments(rate, workspace);
     }
-    double covariance(int n, int m, int overlap, double rate) const {
+    double covariance(int n, int m, int overlap, double rate,
+            roi_median_poisson_detail::PoissonSupport* workspace = nullptr) const {
         if (!median_poisson_supported(n, m, overlap) || !std::isfinite(rate)
                 || rate < 0.0 || rate > median_poisson_max_rate)
             return std::numeric_limits<double>::quiet_NaN();
         if (n > m) std::swap(n, m);
-        if (n == m && overlap == n) return moments(n, rate).variance;
+        if (n == m && overlap == n) return moments(n, rate, workspace).variance;
         const auto found = pairs.find({n, m, overlap});
-        return found == pairs.end() ? median_poisson_interpolated_covariance(n, m, overlap, rate)
-            : found->second->covariance(rate);
+        return found == pairs.end() ? median_poisson_interpolated_covariance(n, m, overlap, rate, workspace)
+            : found->second->covariance(rate, workspace);
     }
 };
 
@@ -91,7 +93,22 @@ struct RoiRepairCluster {
     double rate = 0.0;
 };
 
+// Only successfully repaired, masked center pixels use this sparse lookup.
+// Backgrounds and provenance always read the original detector image.
+struct RoiRepairValues {
+    using Target = std::pair<py::ssize_t, std::size_t>;
+    const std::vector<Target>* targets = nullptr;
+    const std::vector<RoiRepairRecord>* records = nullptr;
+
+    double at(py::ssize_t pixel) const {
+        const auto found = std::lower_bound(targets->begin(), targets->end(), pixel,
+            [](const Target& target, py::ssize_t index) { return target.first < index; });
+        return (*records)[found->second].value;
+    }
+};
+
 struct RoiRepairFrame {
+    roi_median_poisson_detail::PoissonSupport* poisson_workspace = nullptr;
     const RoiMedianTableBank* tables = nullptr;
     std::vector<RoiRepairRecord> records;
     std::vector<RoiRepairCluster> clusters;

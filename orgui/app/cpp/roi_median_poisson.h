@@ -4,6 +4,7 @@
 // All donors in a connected repair neighborhood have ONE independent Poisson
 // rate. This is not a model for spatial gradients or interpolation bias.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -52,7 +53,15 @@ struct PoissonSupport {
     std::vector<double> cdf;
     std::vector<double> survival;
 
-    explicit PoissonSupport(double rate) {
+    // The packed kernel provisions the maximum supported count-model workspace
+    // once per repair worker. Existing callers use exactly the requested length.
+    static constexpr int maximum_length = 240099;
+    void reserve_maximum() {
+        mass.reserve(maximum_length);
+        cdf.reserve(maximum_length);
+        survival.reserve(maximum_length);
+    }
+    void set_rate(double rate) {
         const double sigma = std::sqrt(rate);
         first = std::max(0, static_cast<int>(std::floor(rate-12.*sigma-32.)));
         const int last = static_cast<int>(std::ceil(rate+12.*sigma+64.));
@@ -90,13 +99,19 @@ struct DifferenceTerm {
     double coefficient;
 };
 
-inline std::vector<std::vector<DifferenceTerm>> difference_terms(int n, int shared) {
+using MedianPowers = std::array<double, median_poisson_max_donors + 1>;
+struct DifferenceTerms {
+    std::array<DifferenceTerm, median_poisson_max_donors + 1> terms;
+    int size = 0;
+};
+using DifferenceOrders = std::array<DifferenceTerms, median_poisson_max_donors + 1>;
+inline DifferenceOrders difference_terms(int n, int shared) {
     // E[Delta^j 1{Binomial(n-j,p) <= rank-1}]. Even medians average
     // both middle order statistics, preserving Poisson ties exactly.
-    std::vector<std::vector<DifferenceTerm>> result(shared+1);
+    DifferenceOrders result{};
     const int low = (n+1)/2;
     for (int j = 1; j <= shared; ++j) {
-        std::vector<double> coefficients(n-j+1, 0.);
+        MedianPowers coefficients{};
         for (int a = 0; a < j; ++a) {
             const double sign = (j-a)%2 ? -1. : 1.;
             const double factor = sign*choose(j-1,a)*(n%2 ? 1. : .5);
@@ -108,17 +123,19 @@ inline std::vector<std::vector<DifferenceTerm>> difference_terms(int n, int shar
         }
         for (int index = 0; index <= n-j; ++index)
             if (coefficients[index])
-                result[j].push_back({index,n-j-index,coefficients[index]});
+                result[j].terms[result[j].size++] = {index,n-j-index,coefficients[index]};
     }
     return result;
 }
 
-inline double evaluate_difference(const std::vector<DifferenceTerm>& terms,
-                                 const std::vector<double>& p,
-                                 const std::vector<double>& q) {
+inline double evaluate_difference(const DifferenceTerms& terms,
+                                 const MedianPowers& p,
+                                 const MedianPowers& q) {
     double result = 0.;
-    for (const auto& term : terms)
+    for (int i = 0; i < terms.size; ++i) {
+        const auto& term = terms.terms[i];
         result += term.coefficient*p[term.left_power]*q[term.right_power];
+    }
     return result;
 }
 
@@ -126,17 +143,20 @@ inline double evaluate_difference(const std::vector<DifferenceTerm>& terms,
 
 // Deterministic evaluation, with support tails beyond 12 sigma plus padding.
 // No fitted Gaussian/continuous-median approximation or simulation is used.
-inline MedianPoissonMoments median_poisson_moments(int n, double rate) {
+inline MedianPoissonMoments median_poisson_moments(int n, double rate,
+        roi_median_poisson_detail::PoissonSupport* workspace = nullptr) {
     using namespace roi_median_poisson_detail;
     require_arguments(n, rate);
     if (!rate) return {0., 0., 0.};
     if (n <= 2) return {rate, rate/n, rate/n};
-    const PoissonSupport support(rate);
+    PoissonSupport local;
+    auto& support = workspace ? *workspace : local;
+    support.set_rate(rate);
     double mean = 0., second = 0., donor = 0.;
     double gap_second = 0., gap_prefix = 0.;
     const int low = (n+1)/2;
     const double gap_factor = n%2 ? 0. : choose(n, n/2);
-    std::vector<double> p_power(n+1), q_power(n+1), binomial(n+1);
+    MedianPowers p_power, q_power, binomial;
     for (int j = 0; j <= n; ++j) binomial[j] = choose(n,j);
     const double donor_low = choose(n-1,low-1), donor_high = choose(n-1,low);
     for (std::size_t i = 0; i < support.mass.size(); ++i) {
@@ -169,22 +189,25 @@ inline MedianPoissonMoments median_poisson_moments(int n, double rate) {
     return {support.first+mean, std::max(0., variance), rate*donor};
 }
 
-inline double median_poisson_covariance(int n, int m, int shared, double rate) {
+inline double median_poisson_covariance(int n, int m, int shared, double rate,
+        roi_median_poisson_detail::PoissonSupport* workspace = nullptr) {
     using namespace roi_median_poisson_detail;
     require_arguments(n, rate);
     require_arguments(m, rate);
     if (shared < 0 || shared > std::min(n,m))
         throw std::invalid_argument("invalid shared median donor count");
     if (!shared || !rate) return 0.;
-    if (n == m && shared == n) return median_poisson_moments(n, rate).variance;
-    if (n <= 2) return double(shared)/n * median_poisson_moments(m, rate).donor_covariance;
-    if (m <= 2) return double(shared)/m * median_poisson_moments(n, rate).donor_covariance;
-    const PoissonSupport support(rate);
-    std::vector<double> prefix_n(shared+1, 0.), prefix_m(shared+1, 0.);
+    if (n == m && shared == n) return median_poisson_moments(n, rate, workspace).variance;
+    if (n <= 2) return double(shared)/n * median_poisson_moments(m, rate, workspace).donor_covariance;
+    if (m <= 2) return double(shared)/m * median_poisson_moments(n, rate, workspace).donor_covariance;
+    PoissonSupport local;
+    auto& support = workspace ? *workspace : local;
+    support.set_rate(rate);
+    MedianPowers prefix_n{}, prefix_m{};
     const auto terms_n = difference_terms(n,shared);
     const auto terms_m = n == m ? terms_n : difference_terms(m,shared);
     const int largest = std::max(n,m);
-    std::vector<double> p_power(largest+1), q_power(largest+1), factors(shared+1);
+    MedianPowers p_power, q_power, factors;
     for (int j = 1; j <= shared; ++j) factors[j] = choose(shared,j);
     double covariance = 0.;
     for (std::size_t i = 0; i < support.mass.size(); ++i) {
@@ -237,32 +260,34 @@ inline const std::vector<double>& median_poisson_rate_grid() {
 // A previously unseen NaN donor subset must use these same-grid fallbacks,
 // rather than mix exact-at-lambda entries with interpolated entries from other
 // repair types in one joint covariance matrix. No persistent cache is mutated.
-inline MedianPoissonMoments median_poisson_interpolated_moments(int n, double rate) {
+inline MedianPoissonMoments median_poisson_interpolated_moments(int n, double rate,
+        roi_median_poisson_detail::PoissonSupport* workspace = nullptr) {
     const auto& grid = median_poisson_rate_grid();
     if (rate < grid[1] || !std::isfinite(rate) || rate > grid.back())
-        return median_poisson_moments(n,rate);
+        return median_poisson_moments(n,rate, workspace);
     const auto upper = std::lower_bound(grid.begin(),grid.end(),rate);
-    if (*upper == rate) return median_poisson_moments(n,rate);
+    if (*upper == rate) return median_poisson_moments(n,rate, workspace);
     const double low = *(upper-1), high = *upper;
     const double weight = (rate-low)/(high-low);
-    const auto a = median_poisson_moments(n,low);
-    const auto b = median_poisson_moments(n,high);
+    const auto a = median_poisson_moments(n,low, workspace);
+    const auto b = median_poisson_moments(n,high, workspace);
     return {a.mean+weight*(b.mean-a.mean),
         a.variance+weight*(b.variance-a.variance),
         a.donor_covariance+weight*(b.donor_covariance-a.donor_covariance)};
 }
 
 inline double median_poisson_interpolated_covariance(int n, int m, int shared,
-                                                    double rate) {
+                                                    double rate,
+        roi_median_poisson_detail::PoissonSupport* workspace = nullptr) {
     const auto& grid = median_poisson_rate_grid();
     if (rate < grid[1] || !std::isfinite(rate) || rate > grid.back())
-        return median_poisson_covariance(n,m,shared,rate);
+        return median_poisson_covariance(n,m,shared,rate, workspace);
     const auto upper = std::lower_bound(grid.begin(),grid.end(),rate);
-    if (*upper == rate) return median_poisson_covariance(n,m,shared,rate);
+    if (*upper == rate) return median_poisson_covariance(n,m,shared,rate, workspace);
     const double low = *(upper-1), high = *upper;
     const double weight = (rate-low)/(high-low);
-    const double a = median_poisson_covariance(n,m,shared,low);
-    const double b = median_poisson_covariance(n,m,shared,high);
+    const double a = median_poisson_covariance(n,m,shared,low, workspace);
+    const double b = median_poisson_covariance(n,m,shared,high, workspace);
     return a+weight*(b-a);
 }
 
@@ -274,11 +299,12 @@ public:
             values_.push_back(median_poisson_moments(n, rate));
     }
 
-    MedianPoissonMoments moments(double rate) const {
+    MedianPoissonMoments moments(double rate,
+        roi_median_poisson_detail::PoissonSupport* workspace = nullptr) const {
         const auto& grid = median_poisson_rate_grid();
         if (rate < 0. || !std::isfinite(rate) || rate > grid.back()
             || (rate > 0. && rate < grid[1]))
-            return median_poisson_moments(n_, rate);
+            return median_poisson_moments(n_, rate, workspace);
         const auto upper = std::lower_bound(grid.begin(), grid.end(), rate);
         const std::size_t hi = static_cast<std::size_t>(upper-grid.begin());
         if (!hi || *upper == rate) return values_[hi];
@@ -307,11 +333,12 @@ public:
             values_.push_back(median_poisson_covariance(n,m,shared,rate));
     }
 
-    double covariance(double rate) const {
+    double covariance(double rate,
+        roi_median_poisson_detail::PoissonSupport* workspace = nullptr) const {
         const auto& grid = median_poisson_rate_grid();
         if (rate < 0. || !std::isfinite(rate) || rate > grid.back()
             || (rate > 0. && rate < grid[1]))
-            return median_poisson_covariance(n_,m_,shared_,rate);
+            return median_poisson_covariance(n_,m_,shared_,rate, workspace);
         const auto upper = std::lower_bound(grid.begin(),grid.end(),rate);
         const std::size_t hi = static_cast<std::size_t>(upper-grid.begin());
         if (!hi || *upper == rate) return values_[hi];

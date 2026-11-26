@@ -1,3 +1,5 @@
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <algorithm>
@@ -390,6 +392,7 @@ int side_count(const unsigned char sides) {
 }
 
 class PixelRepairPlan {
+    friend class PackedRepairGeometry;
 public:
     PixelRepairPlan(
         const BoolArray2D mask,
@@ -785,7 +788,8 @@ RoiSums sum_roi_with_mask(
     const py::ssize_t image_width,
     const std::int64_t *roi,
     const py::buffer_info &roi_info,
-    const py::ssize_t n
+    const py::ssize_t n,
+    const RoiRepairValues* repair_values = nullptr
 ) {
     const std::int64_t x0 = roi_value(roi, roi_info, n, 0, 0);
     const std::int64_t x1 = roi_value(roi, roi_info, n, 0, 1);
@@ -800,7 +804,8 @@ RoiSums sum_roi_with_mask(
                 || (include_repaired && repaired_data[idx]);
             if (valid) {
                 sums.pixels += 1.0;
-                const double image_value = image_data[idx];
+                const double image_value = repair_values && mask_data[idx]
+                    ? repair_values->at(idx) : image_data[idx];
                 if (!std::isnan(image_value)) {
                     sums.image += image_value;
                 }
@@ -2258,13 +2263,17 @@ void calcMaxSum_bg(
     }
 }
 
+#include "roi_packed.h"
+
 PYBIND11_MODULE(_roi_sum_cpp, module) {
     module.doc() = "CPU C++ acceleration kernels for ROI image summing.";
     module.def("_median_poisson_moments", [](int n, double rate) {
         const auto value = median_poisson_moments(n, rate);
         return py::make_tuple(value.mean, value.variance, value.donor_covariance);
     });
-    module.def("_median_poisson_covariance", &median_poisson_covariance);
+    module.def("_median_poisson_covariance", [](int n, int m, int k, double rate) {
+        return median_poisson_covariance(n, m, k, rate);
+    });
     py::class_<MedianPoissonMomentsTable>(module, "_MedianPoissonMomentsTable")
         .def(py::init<int>())
         .def("moments", [](const MedianPoissonMomentsTable& table, double rate) {
@@ -2273,7 +2282,9 @@ PYBIND11_MODULE(_roi_sum_cpp, module) {
         });
     py::class_<MedianPoissonTable>(module, "_MedianPoissonTable")
         .def(py::init<int, int, int>())
-        .def("covariance", &MedianPoissonTable::covariance);
+        .def("covariance", [](const MedianPoissonTable& table, double rate) {
+            return table.covariance(rate);
+        });
     py::class_<PixelRepairPlan>(module, "PixelRepairPlan")
         .def(
             py::init<
@@ -2421,4 +2432,5 @@ PYBIND11_MODULE(_roi_sum_cpp, module) {
     module.def("calcMaxSum", &calcMaxSum);
     module.def("calcBgSub", &calcBgSub);
     module.def("calcMaxSum_bg", &calcMaxSum_bg);
+    bind_packed_roi(module);
 }

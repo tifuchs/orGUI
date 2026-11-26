@@ -186,3 +186,54 @@ _bind_backend(ROI_ACCEL_BACKEND, _counter_backend)
 if _cpp_backend is not None:
     interpolate_polybg_croi = _cpp_backend.interpolate_polybg_croi
     processImage_polybg_Carr = _cpp_backend.processImage_polybg_Carr
+
+
+def make_packed_roi_plan(mask, correction, center, left, right, top, bottom, *,
+                         background=None, fit_order=None, repair_plan=None,
+                         backend=None):
+    """Prepare immutable geometry and correction fields for active ROI ranges.
+
+    Rectangles have shape (ROI, x/y, start/stop) in detector pixels with
+    exclusive stops. Call ``make_scratch()`` once for each concurrent worker.
+    ``sum_into(image, first, stop, out, scratch)`` fills a disjoint, contiguous
+    float64 view of shape (stop-first, field_count). For a range that wraps
+    across the angular seam, use ``sum_cyclic_into`` with the same arguments
+    and an exclusive stop beyond the number of ROIs. With ``N`` ROIs the
+    output begins with rows ``[first, N)`` and ends with ``[0, stop-N)``.
+
+    Measured counts, correction and optional detector background each use
+    four fields (center sum, center pixels, background sum, background pixels).
+    Repair and fitted backgrounds add a fourth group holding center variance,
+    background variance, their covariance, and background-subtracted variance.
+    In this layout an absent detector background has four zero placeholders.
+    ``storage_bytes`` and ``scratch_bytes`` report plan-owned storage and
+    additional storage for each worker. Count the supplied
+    ``repair_plan.configuration()["storage_bytes"]`` and decoded images
+    separately in the caller's RAM budget.
+    """
+    import numpy as np
+
+    selected = ROI_ACCEL_BACKEND if backend is None else backend
+    if selected not in {"cpp", "numba", "numpy"}:
+        raise ValueError("backend must be cpp, numba or numpy")
+    if fit_order is not None and background is not None:
+        raise ValueError("choose a fitted or detector background")
+    if selected != "cpp" and (fit_order is not None or repair_plan is not None):
+        raise ValueError("polynomial background and masked-pixel repair require C++")
+    rectangles = []
+    for region in (center, left, right, top, bottom):
+        region = np.asarray(region)
+        if not np.issubdtype(region.dtype, np.integer):
+            raise TypeError("ROI pixel bounds must be integers")
+        rectangles.append(np.ascontiguousarray(region, dtype=np.int64))
+    mask = np.ascontiguousarray(mask, dtype=bool)
+    correction = np.ascontiguousarray(correction, dtype=np.float64)
+    if background is not None:
+        background = np.ascontiguousarray(background, dtype=np.float64)
+    if selected == "cpp":
+        return _load_cpp_backend()._PackedRoiPlan(
+            mask, correction, *rectangles, background, fit_order, repair_plan
+        )
+    from ._roi_sum_packed_numpy import _NumpyPackedRoiPlan
+
+    return _NumpyPackedRoiPlan(mask, correction, *rectangles, background)
