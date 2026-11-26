@@ -18,6 +18,11 @@ def structure_from_cif(path, block=None):
         site properties. Missing displacement data remain ``None``. Tensors
         are rotated for each symmetry image; published equivalent scalars
         are retained independently. ``cif_block`` records the selected block.
+        Anisotropic tensors may be given as ``_atom_site_aniso_U_ij`` or
+        ``_atom_site_aniso_B_ij`` (Angstrom squared), or as dimensionless
+        ``_atom_site_aniso_beta_ij`` (as exported by ICSD), converted with
+        ``U_ij = beta_ij / (2 pi^2 a*_i a*_j)``. Several forms of one tensor
+        must agree.
     :raises ValueError: For ambiguous blocks, labels, unsupported mixed sites,
         unknown occupancies, or invalid displacement values.
     """
@@ -85,15 +90,24 @@ def structure_from_cif(path, block=None):
 
     # CIF Uij use reciprocal-axis length factors, not fractional covariance.
     a_matrix = structure.lattice.matrix.T
-    to_cart = a_matrix @ np.diag(
-        structure.lattice.reciprocal_lattice_crystallographic.abc
+    reciprocal = np.asarray(structure.lattice.reciprocal_lattice_crystallographic.abc)
+    to_cart = a_matrix @ np.diag(reciprocal)
+    # Dimensionless beta_ij enter as exp(-sum beta_ij h_i h_j), so
+    # U_ij = beta_ij / (2 pi^2 a*_i a*_j) with a* excluding the factor 2 pi.
+    pairs = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+    beta_to_u = np.array(
+        [1 / (2 * np.pi**2 * reciprocal[i] * reciprocal[j]) for i, j in pairs]
     )
     tensors = {}
     for index, label in enumerate(data.get("_atom_site_aniso_label", [])):
         if label not in label_indices or label in tensors:
             raise ValueError(f"Ambiguous anisotropic CIF label {label!r}.")
         candidates = []
-        for kind, factor in (("u", 1.0), ("b", 1 / (8 * np.pi**2))):
+        for kind, factor in (
+            ("u", 1.0),
+            ("b", 1 / (8 * np.pi**2)),
+            ("beta", beta_to_u),
+        ):
             keys = [
                 f"_atom_site_aniso_{kind}_{ij}"
                 for ij in ("11", "22", "33", "12", "13", "23")
@@ -116,10 +130,11 @@ def structure_from_cif(path, block=None):
             if np.linalg.eigvalsh(tensor).min() < -1e-8:
                 raise ValueError(f"Nonphysical displacement tensor for {label}.")
             candidates.append(tensor)
-        if len(candidates) == 2 and not np.allclose(
-            candidates[0], candidates[1], rtol=1e-3, atol=1e-6
+        if any(
+            not np.allclose(candidates[0], other, rtol=1e-3, atol=1e-6)
+            for other in candidates[1:]
         ):
-            raise ValueError(f"Inconsistent anisotropic U and B for {label}.")
+            raise ValueError(f"Inconsistent anisotropic U, B and beta for {label}.")
         if candidates:
             tensors[label] = candidates[0]
 
