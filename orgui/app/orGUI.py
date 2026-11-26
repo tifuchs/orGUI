@@ -974,12 +974,8 @@ ub : gui for UB matrix and angle calculations
                 except Exception as e:
                     raise Exception("Cannot calculate Bragg reflections") from e
 
-        if hkls.size > 0:
-            s_points = np.arange(hkls.shape[0])
-            mask = np.ones(hkls.shape[0], dtype=bool)
-        else:
-            s_points = np.array([])
-            mask = np.array([])
+        s_points = np.arange(hkls.shape[0])
+        mask = np.ones(hkls.shape[0], dtype=bool)
 
         refldict = {
             "hkl": hkls,

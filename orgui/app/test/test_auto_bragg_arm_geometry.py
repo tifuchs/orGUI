@@ -388,6 +388,23 @@ def test_fixed_arm_calculated_candidates_match_calibration_path(monkeypatch):
         np.testing.assert_allclose(current, calibrated, atol=1e-10)
 
 
+def test_empty_bragg_rocking_range_produces_indexable_selection(monkeypatch):
+    """No predicted reflections must yield a valid empty detector selection."""
+    gui, hkls, _positions, _peaks = _indexed_peaks()
+    gui.fscan.omega = np.zeros(len(gui.fscan))
+    gui.ubcalc.crystal.setEnergy = lambda _energy: None
+    gui.scanSelector = SimpleNamespace(
+        roioptions=SimpleNamespace(get_offsets=lambda: (0, 0)),
+        bragg_multiple_enable=SimpleNamespace(isChecked=lambda: False),
+    )
+    monkeypatch.setattr(rn, "allowedReflections_G", lambda *args, **kwargs: hkls)
+    reflections = orGUI.get_Bragg_rocking_coordinates(gui, strainVec=np.zeros(3))
+    valid = reflections["mask_1"]
+    assert valid.dtype == np.bool_
+    assert reflections["xy_1"][valid].shape == (0, 2)
+    assert reflections["hkl"][valid].shape == (0, 3)
+
+
 def test_mu_scan_reference_rows_retain_each_incidence_angle():
     """Keep each mu-scan reference aligned with its own incidence angle."""
     scan = SimulationScan((1, 1), 0.3, 0.9, 3, axis="mu", fixed=12.5)
