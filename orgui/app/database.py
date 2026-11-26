@@ -86,9 +86,10 @@ class RockingBatchWriter:
     """
 
     WORK_ROOT = "_orgui_integration_work"
+    _allow_empty_rois = False
 
     def __init__(self, database, frames, rois, *, background=False):
-        if frames < 1 or rois < 1:
+        if frames < 1 or rois < 0 or (rois == 0 and not self._allow_empty_rois):
             raise ValueError("Rocking staging requires frames and ROIs")
         self.database = database
         self.file = database._requireOpenFile()
@@ -216,13 +217,16 @@ class RockingBatchWriter:
         self._rows[name] = offset + size
         self._flush()
 
+    def _frames_complete(self):
+        return np.all(self.group["committed_frames"][()])
+
     def publish(self, scan_name, name, *, line_id=None, scan_metadata=None):
         """Publish a finished line and its metadata at the measurement path.
 
         Optional ``scan_metadata`` is a NeXus mapping keyed by scan name.
         Keep new scan metadata private until a complete line is available.
         """
-        if not np.all(self.group["committed_frames"][()]):
+        if not self._frames_complete():
             raise ValueError("Cannot publish incomplete frame extraction")
         if not self._rows.get(name):
             return None
