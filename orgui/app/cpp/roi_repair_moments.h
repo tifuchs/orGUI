@@ -51,7 +51,8 @@ void add_repair_covariance(const Frame& frame,
                            double center_pixels, double background_pixels,
                            BackgroundWeight background_weight, double* moments,
                            bool center_includes_repair = false,
-                           RepairCovarianceScratch* prepared = nullptr) {
+                           RepairCovarianceScratch* prepared = nullptr,
+                           const std::vector<std::size_t>* components = nullptr) {
     RepairCovarianceScratch local;
     auto& scratch = prepared ? *prepared : local;
     auto& selected = scratch.selected;
@@ -60,19 +61,11 @@ void add_repair_covariance(const Frame& frame,
     selected.clear();
     clusters.clear();
     sources.clear();
-    std::vector<RoiRepairRecord>::const_iterator first = std::lower_bound(
-        frame.records.begin(), frame.records.end(),
-        center.y0 - max_span + 1,
-        [width](const RoiRepairRecord& record, std::int64_t row) {
-            return record.targets.front() / width < row;
-        });
-    for (; first != frame.records.end()
-            && first->targets.front() / width < center.y1; ++first) {
-        const RoiRepairRecord& record = *first;
-        if (record.donors.empty()) continue;
+    auto collect = [&](const RoiRepairRecord& record) {
+        if (record.donors.empty()) return;
         int count = 0;
         for (const auto target : record.targets) count += center.contains(target, width);
-        if (!count) continue;
+        if (!count) return;
         prepare_repair_moment(frame, record);
         if (center_includes_repair) moments[0] -= count * record.value;
         selected.emplace_back(&record, count);
@@ -86,6 +79,20 @@ void add_repair_covariance(const Frame& frame,
                     ? frame.rates[record.cluster] : image[donor.first]});
         }
         if (record.median) moments[0] += count * count * record.residual_variance;
+    };
+    if (components) {
+        for (auto i : *components) collect(frame.records[i]);
+    } else {
+        std::vector<RoiRepairRecord>::const_iterator first = std::lower_bound(
+            frame.records.begin(), frame.records.end(),
+            center.y0 - max_span + 1,
+            [width](const RoiRepairRecord& record, std::int64_t row) {
+                return record.targets.front() / width < row;
+            });
+        for (; first != frame.records.end()
+                && first->targets.front() / width < center.y1; ++first) {
+            collect(*first);
+        }
     }
     if (selected.empty()) return;
     std::sort(clusters.begin(), clusters.end());

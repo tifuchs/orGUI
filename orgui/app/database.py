@@ -51,6 +51,7 @@ import numpy as np
 
 from .. import resources
 from .config_data import ConfigData, ConfigHandler
+from .rocking_virtual_angles import _delete_angle_node, _rename_angle_node
 
 import logging
 from silx.io.dictdump import dicttonx, nxtodict
@@ -1314,10 +1315,9 @@ class DataBase(qt.QMainWindow):
         return h5_obj
 
     def delete_node(self, obj):
+        """Delete a result and release any shared angle snapshot it solely owns."""
         nxfile = self._requireOpenFile()
-        basename = obj.name.split("/")[-1]
-        objpar = obj.parent
-        del objpar[basename]
+        _delete_angle_node(obj)
         while self.hdf5model.hasPendingOperations():
             qt.QApplication.processEvents()
             time.sleep(0.01)
@@ -1350,10 +1350,9 @@ class DataBase(qt.QMainWindow):
                 )
 
     def rename_node(self, obj, newname):
+        """Rename a node and retarget this scan's shared acquisition angles."""
         nxfile = self._requireOpenFile()
-        basename = obj.name.split("/")[-1]
-        objpar = obj.parent
-        objpar.move(basename, newname)
+        _rename_angle_node(obj, newname)
         while self.hdf5model.hasPendingOperations():
             qt.QApplication.processEvents()
             time.sleep(0.01)

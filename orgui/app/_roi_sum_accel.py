@@ -210,7 +210,8 @@ def _repair_axis_eligible(length, gaps):
 
 
 def packed_roi_prepare_bytes(mask, roi_count, *, fitted=False, background=False,
-                             repair_radius=None, row_gaps=None, col_gaps=None):
+                             repair_radius=None, row_gaps=None, col_gaps=None,
+                             center_rectangles=None):
     """Bound native memory for constructing both packed ROI and repair plans.
 
     :param mask: Two-dimensional boolean detector mask, including module gaps.
@@ -218,6 +219,8 @@ def packed_roi_prepare_bytes(mask, roi_count, *, fitted=False, background=False,
     :param repair_radius: Optional native donor search radius in detector pixels.
     :param row_gaps: Optional half-open detector row gap intervals in pixels.
     :param col_gaps: Optional half-open detector column gap intervals in pixels.
+    :param center_rectangles: Optional center rectangles in detector pixels for
+        a tighter bound on stored ROI-to-repair-component indices.
     :returns: Estimated peak bytes for native plans and construction workspace.
         The caller budgets its inputs, worker scratch and decoded images separately.
         After construction use the plans' reported storage for execution planning.
@@ -273,7 +276,17 @@ def packed_roi_prepare_bytes(mask, roi_count, *, fitted=False, background=False,
     # Allow overlapping lifetimes across PixelRepairPlan, PackedRepairGeometry,
     # and their temporary covariance graphs, including vector capacity growth
     # and 64-bit node-based maps. Each overlap occurs once in the pair map.
-    return (base + 8 * pixels + 64 * masked + 1024 * targets
+    # Each component selected by a center has at least one target inside it.
+    # Include spare vector capacity as well as each ROI's vector header.
+    links = roi_count * targets
+    if center_rectangles is not None:
+        rect = np.asarray(center_rectangles, dtype=np.int64)
+        x = np.clip(rect[:, 0, :], 0, width)
+        y = np.clip(rect[:, 1, :], 0, height)
+        areas = np.maximum(x[:, 1] - x[:, 0], 0) * np.maximum(y[:, 1] - y[:, 0], 0)
+        links = min(links, int(np.minimum(areas, targets).sum(dtype=np.int64)))
+    return (base + 32 * roi_count + 16 * links
+            + 8 * pixels + 64 * masked + 1024 * targets
             + 320 * donors + 160 * pairs + table_bytes)
 
 

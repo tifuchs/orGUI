@@ -178,7 +178,8 @@ private:
                         const py::buffer_info *const background[4], const Frame& repair_frame,
                         double* output, double* corr_output, double* moment_data,
                         RepairCovarianceScratch* covariance_scratch,
-                        const RoiRepairValues* repair_values = nullptr) const {
+                        const RoiRepairValues* repair_values = nullptr,
+                        const std::vector<std::size_t>* components = nullptr) const {
         const Row *row = &rows_[n];
         Row fallback;
         const RoiSums center = repaired_data ? sum_roi_with_mask(
@@ -232,7 +233,7 @@ private:
                         for (int j = 0; j < polynomial_terms(row->order); ++j)
                             value += basis[j] * row->influence[j];
                         return multiplicity * value;
-                    }, moment_data, true, covariance_scratch);
+                    }, moment_data, true, covariance_scratch, components);
             }
         }
     }

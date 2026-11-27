@@ -165,8 +165,12 @@ class BatchOptions:
         output to use same-file HDF5 virtual datasets. The default stores
         independently writable angle arrays. With sharing enabled, treat
         ``rois/alpha``, ``rois/omega`` and ``rois/theta`` as read-only. A write
-        to a shared source affects every mapped ROI at that frame. Keep the
-        scan's angle snapshot with the lines when copying data. Pass these options as
+        to a shared source affects every mapped ROI at that frame. HDF5
+        Boolean selections on virtual datasets can fail. Read a bounded slice
+        and mask it in NumPy, e.g. ``angles[rows, :][mask]``, or select
+        ``shared_angle_vds=False`` for direct h5py mask indexing. When copying
+        groups between files, include the snapshot at its original absolute
+        HDF5 path. Use ``database.rename_node`` to rename a scan. Pass these options as
         ``batch_options`` to :func:`integrate_rocking_scan` or set
         ``window.rocking_batch_options`` before calling ``rocking_extraction``.
     """

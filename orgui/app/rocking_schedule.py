@@ -395,30 +395,27 @@ def plan_rocking_memory(
 
     # The entire acquisition is the common generous-budget case. It needs no
     # candidate table, no second output buffer and no implicit 64-frame cap.
-    ram_workers = 0
-    if storage in ("auto", "ram"):
-        # A dispatch ceiling limits collector workspace even when the single
-        # retained output buffer covers the full acquisition.
-        ram_pairs = total if cap == nf else _one_capacity(schedule.frame_offsets, cap)
-        ram_workers = int(evaluate(cap, ram_pairs, 1, True)[0])
-        if storage == "ram" or (cap == nf and ram_workers == workers):
-            return materialize(cap, ram_pairs, 1, True, prep)
-    if cap == nf and evaluate(nf, total, 1, False)[0] == workers:
+    ram_allowed = storage != "bounded"
+    cap_pairs = total if cap == nf else _one_capacity(schedule.frame_offsets, cap)
+    fallback = None
+    if ram_allowed:
+        if evaluate(cap, cap_pairs, 1, True)[0] > 0:
+            fallback = materialize(cap, cap_pairs, 1, True, prep)
+            if storage == "ram" or (cap == nf and fallback.workers == workers):
+                return fallback
+        elif evaluate(1, schedule.max_active_rois, 1, True)[0] > 0:
+            fallback = materialize(1, schedule.max_active_rois, 1, True, prep)
+    if storage != "ram" and cap == nf and evaluate(nf, total, 1, False)[0] == workers:
         return materialize(nf, total, 1, False, prep)
-    # First establish a feasible single-frame fallback independent of the
-    # candidate table. RAM releases workers before writing, so a reduced-
-    # worker RAM plan can succeed even when no bounded plan is possible.
-    if ram_workers > 0:
-        fallback = materialize(cap, ram_pairs, 1, True, prep)
-        if evaluate(1, schedule.max_active_rois, 1, False)[0] < 1:
-            return fallback
-    else:
-        fallback = materialize(1, schedule.max_active_rois, 1, False, prep)
+    # A single frame minimizes routing workspace even when all packed counters
+    # are retained. Establish feasibility before allocating the search table.
+    if fallback is None:
+        fallback = materialize(1, schedule.max_active_rois, 1, storage == "ram", prep)
     chunk = min(chunk, cap + 1)
     subchunk = min(cap, chunk - 1)
-    nwidths = subchunk + cap // chunk + 1
+    nwidths = subchunk + cap // chunk + 2
     # Upper bound on search arrays (all width candidates, both buffer counts,
-    # plus the optional full-RAM candidate). Avoid large planning allocations
+    # and retained RAM at the same widths). Avoid large planning allocations
     # when the budget is already almost completely consumed by the schedule.
     candidate_bytes = nwidths * 512
     if shared + candidate_bytes > budget:
@@ -428,7 +425,7 @@ def plan_rocking_memory(
             (
                 np.arange(1, subchunk + 1, dtype=np.int64),
                 np.arange(chunk, cap + 1, chunk, dtype=np.int64),
-                [cap],
+                [workers, cap],
             )
         )
     )
@@ -442,7 +439,18 @@ def plan_rocking_memory(
         # Evaluate safe capacities without that table, still considering every
         # width and concurrency. Refine the selected width before allocating.
         pairs = np.minimum(total, widths * schedule.max_active_rois)
+        pairs[-1] = cap_pairs
         prep = max(prep, shared + candidate_bytes)
+
+    # RAM dispatch width bounds retained-row routing temporaries. It does
+    # not change the one packed buffer spanning the whole acquisition.
+    if ram_allowed:
+        ram_active = evaluate(widths, pairs, 1, True)[0]
+        best = len(widths) - 1 - np.argmax(ram_active[::-1])
+        if ram_active[best] > 0:
+            fallback = materialize(widths[best], pairs[best], 1, True, prep)
+            if storage == "ram" or (cap == nf and fallback.workers == workers):
+                return fallback
     overlap = widths < nf
     buffers = np.concatenate(
         (
@@ -452,27 +460,21 @@ def plan_rocking_memory(
     )
     widths = np.concatenate((widths, widths[overlap]))
     pairs = np.concatenate((pairs, pairs[overlap]))
-    ram = np.zeros(buffers.size, dtype=bool)
-    if ram_workers > 0:
-        widths = np.append(widths, cap)
-        pairs = np.append(pairs, ram_pairs)
-        buffers = np.append(buffers, 1)
-        ram = np.append(ram, True)
-
-    active = evaluate(widths, pairs, buffers, ram)[0]
-    # At equal concurrency, prefer full-scan RAM when no ceiling intervenes.
-    # With an explicit smaller ceiling, keep the requested batching and
-    # bounded output, including overlap, when it reaches the same concurrency.
-    preferred_mode = ram if cap == nf else ~ram
-    best = np.lexsort((widths, widths % chunk == 0, buffers, preferred_mode, active))[
-        -1
-    ]
+    active = evaluate(widths, pairs, buffers, False)[0]
+    best = np.lexsort((widths, widths % chunk == 0, buffers, active))[-1]
+    # At equal concurrency, an explicit smaller ceiling prefers bounded
+    # overlapped output. Otherwise prefer a single retained RAM buffer.
+    if fallback.storage == "ram" and (
+        fallback.workers > active[best]
+        or (cap == nf and fallback.workers == active[best])
+    ):
+        return fallback
     width, capacity = int(widths[best]), int(pairs[best])
-    buffer_count, retain = int(buffers[best]), bool(ram[best])
+    buffer_count = int(buffers[best])
     if shared + search_bytes > budget and width < nf:
         # Views of equally spaced prefix sums count complete batches; a scalar
         # accounts for the final short batch. Release the search candidates
         # before reserving this temporary.
-        del widths, pairs, nbatches, buffers, ram, active, overlap
+        del widths, pairs, nbatches, buffers, active, overlap
         capacity = _one_capacity(schedule.frame_offsets, width)
-    return materialize(width, capacity, buffer_count, retain, prep)
+    return materialize(width, capacity, buffer_count, False, prep)

@@ -81,13 +81,45 @@ def _rectangles(entry, shape):
     return a.astype(np.int64, copy=False)
 
 
-def _peak_angles(entry, axis):
-    if entry.get("peak_centers_deg") is not None:
-        return entry["peak_centers_deg"]
-    angles = np.asarray((entry.get("reflections") or {}).get("angles"))
-    if angles.ndim != 2 or angles.shape[1] < 4:
-        raise ValueError("Windowed fixed-pixel extraction requires peak_centers_deg")
-    return np.rad2deg(-angles[:, 3] if axis == "th" else angles[:, 0])
+def _peak_angles(entries, axis, explicit, roi_count):
+    """Validate every line before assigning predictions in detector-valid ROI order."""
+    if explicit is None:
+        centers = np.empty(roi_count, dtype=np.float64)
+    else:
+        centers = np.asarray(explicit, dtype=np.float64)
+        if centers.shape != (roi_count,):
+            raise ValueError(
+                "Expected one predicted motor angle per detector-valid ROI"
+            )
+    start = 0
+    for entry in entries:
+        count = len(entry["xy"])
+        part = slice(start, start + count)
+        start += count
+        reflections = entry.get("reflections") or {}
+        angles = None
+        if count and "angles" in reflections:
+            angles = np.asarray(reflections["angles"])
+            if angles.ndim != 2 or angles.shape[0] != count or angles.shape[1] < 6:
+                raise ValueError(
+                    f"Expected six reflection angles per ROI in {entry['name']}"
+                )
+        if explicit is not None:
+            entry["peak_centers_deg"] = centers[part]
+        elif entry.get("peak_centers_deg") is not None:
+            values = np.asarray(entry["peak_centers_deg"])
+            if values.shape != (count,):
+                raise ValueError(
+                    f"Expected one predicted motor angle per ROI in {entry['name']}"
+                )
+            centers[part] = values
+        elif count:
+            if angles is None:
+                raise ValueError(
+                    "Windowed fixed-pixel extraction requires peak_centers_deg"
+                )
+            centers[part] = np.rad2deg(-angles[:, 3] if axis == "th" else angles[:, 0])
+    return centers
 
 
 def _rectangle_sums(image, rectangles):
@@ -189,6 +221,7 @@ def _prepare_kernel(ctx, rect, schedule, budget, job_costs):
             repair_radius=opts.radius if repair[0] else None,
             row_gaps=row_gaps,
             col_gaps=col_gaps,
+            center_rectangles=rect[0],
         )
         if prepare_peak > budget:
             raise MemoryError(
@@ -419,24 +452,7 @@ def integrate_windowed_rocking(
         axis = ctx.fscan.axisname
         entries = si._rocking_result_names(ctx, lines)
         nr = sum(len(e["xy"]) for e in entries)
-        if explicit_centers is None:
-            centers = (
-                np.concatenate([_peak_angles(e, axis) for e in entries if len(e["xy"])])
-                if nr
-                else []
-            )
-        else:
-            centers = np.asarray(explicit_centers)
-        if np.shape(centers) != (nr,):
-            raise ValueError(
-                "Expected one predicted motor angle per detector-valid ROI"
-            )
-        if explicit_centers is not None:
-            offset = 0
-            for entry in entries:
-                end = offset + len(entry["xy"])
-                entry["peak_centers_deg"] = centers[offset:end]
-                offset = end
+        centers = _peak_angles(entries, axis, explicit_centers, nr)
         budget = int(options.memory_mib * 2**20)
         schedule = prepare_rocking_schedule(
             ctx.fscan.axis, centers, width, axis=axis, budget_bytes=budget

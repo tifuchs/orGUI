@@ -110,7 +110,7 @@ public:
         const bool* repaired = nullptr;
         RoiRepairValues repair_values;
         if (repair_) {
-            repair_->apply(data, *scratch.repair);
+            repair_->apply(data, first, stop, *scratch.repair);
             repaired = scratch.repair->repaired.get();
             repair_values = repair_->values(*scratch.repair);
         }
@@ -124,7 +124,8 @@ public:
                 geometry_.sum_fitted_row(n, data, correction_.data(), mask, repaired,
                     regions_[0], background, frame, dest, dest+4, dest+12,
                     repair_ ? &scratch.repair->covariance : nullptr,
-                    repair_ ? &repair_values : nullptr);
+                    repair_ ? &repair_values : nullptr,
+                    repair_ ? &repair_->components_for(n) : nullptr);
             } else {
                 std::fill_n(dest, 8, 0.);
                 for (int j=0; j<5; ++j) {
@@ -165,7 +166,7 @@ private:
                 int count = 0;
                 for (const auto& rect : bg) count += rect.contains(p,width);
                 return static_cast<double>(count);
-            }, moments, true, &frame.covariance);
+            }, moments, true, &frame.covariance, &repair_->components_for(n));
     }
 
     PolynomialBackgroundPlan geometry_;

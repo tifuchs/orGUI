@@ -119,20 +119,21 @@ struct RoiRepairFrame {
         return cached_clusters ? (*cached_clusters)[index] : clusters[index];
     }
 
+    static double estimate_rate(const double* image, const RoiRepairCluster& group) {
+        double sum = 0.0;
+        for (const auto donor : group.donors) {
+            if (!std::isfinite(image[donor]) || image[donor] < 0.0)
+                return std::numeric_limits<double>::quiet_NaN();
+            sum += image[donor];
+        }
+        return sum / static_cast<double>(group.donors.size());
+    }
+
     void estimate_rates(const double* image) {
         const auto& groups = cached_clusters ? *cached_clusters : clusters;
         rates.resize(groups.size());
-        for (std::size_t i = 0; i < groups.size(); ++i) {
-            double sum = 0.0;
-            for (const auto donor : groups[i].donors) {
-                if (!std::isfinite(image[donor]) || image[donor] < 0.0) {
-                    sum = std::numeric_limits<double>::quiet_NaN();
-                    break;
-                }
-                sum += image[donor];
-            }
-            rates[i] = sum / static_cast<double>(groups[i].donors.size());
-        }
+        for (std::size_t i = 0; i < groups.size(); ++i)
+            rates[i] = estimate_rate(image, groups[i]);
     }
 
     // Rebuild the sparse dependency graph from actual finite donor subsets.

@@ -17,17 +17,19 @@ struct PackedRepairFrame : RoiRepairFrame {
     std::unique_ptr<bool[]> repaired;
     std::vector<std::size_t> owner, parent, offsets, cursor;
     std::vector<py::ssize_t> cluster_donors;
-    std::vector<unsigned char> median_groups;
+    std::vector<unsigned char> median_groups, group_seen;
+    std::vector<std::size_t> active_groups;
     roi_median_poisson_detail::PoissonSupport support;
     RepairCovarianceScratch covariance;
 
     ClusterView cluster(std::size_t i) const {
-        if (cached_clusters) {
+        if (i < cached_clusters->size()) {
             const auto& group = (*cached_clusters)[i];
             return {group.median, {group.donors.data(), group.donors.size()}};
         }
+        i -= cached_clusters->size();
         return {median_groups[i] != 0,
-                {cluster_donors.data() + offsets[i], offsets[i + 1] - offsets[i]}};
+                {cluster_donors.data() + offsets[i], cursor[i] - offsets[i]}};
     }
 
     std::size_t root(std::size_t i) {
@@ -85,7 +87,6 @@ public:
             RoiRepairRecord record;
             record.median = c.median;
             for (const auto& d : c.candidates) {
-                donor_pixels_.push_back(d.index);
                 record.donors.emplace_back(d.index, 0.);
             }
             geometry_.records.push_back(std::move(record));
@@ -96,16 +97,24 @@ public:
         }
         std::sort(targets_.begin(), targets_.end());
         geometry_.connect(nullptr);
-        std::sort(donor_pixels_.begin(), donor_pixels_.end());
-        donor_pixels_.erase(std::unique(donor_pixels_.begin(), donor_pixels_.end()), donor_pixels_.end());
-        for (const auto* c : components_) {
+        members_.resize(geometry_.clusters.size());
+        donor_offsets_.push_back(0);
+        for (const auto& group : geometry_.clusters) {
+            donor_offsets_.push_back(donor_offsets_.back() + group.donors.size());
+            max_group_donors_ = std::max(max_group_donors_, group.donors.size());
+        }
+        for (std::size_t i = 0; i < components_.size(); ++i) {
+            const auto group = geometry_.records[i].cluster;
+            members_[group].push_back(i);
+            const auto& donors = geometry_.clusters[group].donors;
             auto& slots = candidate_slots_.emplace_back();
-            for (const auto& d : c->candidates)
-                slots.push_back(std::lower_bound(donor_pixels_.begin(), donor_pixels_.end(), d.index)
-                                - donor_pixels_.begin());
+            for (const auto& d : components_[i]->candidates)
+                slots.push_back(std::lower_bound(donors.begin(), donors.end(), d.index)
+                                - donors.begin());
         }
         // Bound the per-ROI covariance merge, including direct donors from
         // connected medians. Losing donors in a frame can only split clusters.
+        roi_components_.resize(center.shape[0]);
         std::vector<std::size_t> used;
         for (py::ssize_t n = 0; n < center.shape[0]; ++n) {
             auto r = repair_rectangle(center, n);
@@ -120,7 +129,9 @@ public:
                 if (std::none_of(c.targets.begin(), c.targets.end(),
                     [&](auto p) { return r.contains(p, width); })) continue;
                 sources += c.candidates.size();
-                used.push_back(geometry_.records[first-components_.begin()].cluster);
+                const auto index = first - components_.begin();
+                roi_components_[n].push_back(index);
+                used.push_back(geometry_.records[index].cluster);
             }
             max_selected_ = std::max(max_selected_, used.size());
             std::sort(used.begin(), used.end());
@@ -138,19 +149,23 @@ public:
     std::size_t storage_bytes() const {
         std::size_t bytes = sizeof(*this) + vector_bytes(components_)
             + vector_bytes(geometry_.records) + vector_bytes(geometry_.clusters)
-            + vector_bytes(donor_pixels_) + vector_bytes(candidate_slots_) + vector_bytes(targets_);
+            + vector_bytes(donor_offsets_) + vector_bytes(candidate_slots_) + vector_bytes(targets_)
+            + vector_bytes(members_) + vector_bytes(roi_components_);
+        for (const auto& v : members_) bytes += vector_bytes(v);
+        for (const auto& v : roi_components_) bytes += vector_bytes(v);
         for (const auto& v : candidate_slots_) bytes += vector_bytes(v);
         for (const auto& c : geometry_.clusters) bytes += vector_bytes(c.donors);
         return bytes;
     }
 
     std::size_t scratch_bytes() const {
-        const auto n = components_.size(), d = donor_pixels_.size();
+        const auto n = components_.size();
         return sizeof(PackedRepairFrame) + image_size_*sizeof(bool)
             + n*sizeof(RoiRepairRecord) + donor_total_*sizeof(std::pair<py::ssize_t,double>)
             + target_total_*sizeof(py::ssize_t) + max_candidates_*sizeof(double)
             + n*(sizeof(double) + sizeof(unsigned char) + 3*sizeof(std::size_t))
-            + sizeof(std::size_t) + d*(sizeof(std::size_t)+sizeof(py::ssize_t))
+            + max_group_donors_*sizeof(std::size_t) + donor_offsets_.back()*sizeof(py::ssize_t)
+            + members_.size()*(sizeof(unsigned char)+sizeof(std::size_t)+sizeof(double))
             + max_selected_*(sizeof(std::pair<const RoiRepairRecord*,int>)+sizeof(std::size_t))
             + max_sources_*sizeof(RepairCovarianceScratch::Source)
             + (has_median_ ? 3*sizeof(double)*roi_median_poisson_detail::PoissonSupport::maximum_length : 0);
@@ -165,12 +180,15 @@ public:
             f.records[i].donors.reserve(components_[i]->candidates.size());
         }
         f.tables = tables_;
-        f.rates.resize(n);
+        f.cached_clusters = &geometry_.clusters;
+        f.rates.resize(members_.size() + n);
         f.median_values.reserve(max_candidates_);
-        f.owner.resize(donor_pixels_.size());
-        f.cluster_donors.resize(donor_pixels_.size());
+        f.group_seen.resize(members_.size());
+        f.active_groups.reserve(members_.size());
+        f.owner.resize(max_group_donors_);
+        f.cluster_donors.resize(donor_offsets_.back());
         f.parent.resize(n);
-        f.offsets.resize(n+1);
+        f.offsets.resize(n);
         f.cursor.resize(n);
         f.median_groups.resize(n);
         f.covariance.selected.reserve(max_selected_);
@@ -186,101 +204,131 @@ public:
         return {&targets_, &f.records};
     }
 
-    void apply(const double* input, PackedRepairFrame& f) const {
-        bool complete = true;
-        for (std::size_t i = 0; i < components_.size(); ++i) {
-            const auto& c = *components_[i];
-            auto& r = f.records[i];
-            r.median = c.median;
-            r.moments_ready = false;
-            r.cluster = geometry_.records[i].cluster;
-            r.donors.clear();
-            f.median_values.clear();
-            unsigned char sides = 0;
-            double sum = 0., weight = 0.;
-            for (const auto& d : c.candidates) {
-                const double value = input[d.index];
-                if (std::isnan(value)) { complete = false; continue; }
-                sides |= d.sides;
-                r.donors.emplace_back(d.index, c.median ? 0. : d.inverse_distance2);
-                if (c.median) f.median_values.push_back(value);
-                else { weight += d.inverse_distance2; sum += value*d.inverse_distance2; }
-            }
-            const bool valid = r.donors.size() >= static_cast<std::size_t>(min_neighbors_)
-                               && side_count(sides) >= 2;
-            if (!valid) { r.donors.clear(); complete = false; }
-            else if (c.median) {
-                auto& values = f.median_values;
-                std::sort(values.begin(), values.end());
-                auto mid = values.size()/2;
-                r.value = values.size()%2 ? values[mid] : 0.5*(values[mid-1]+values[mid]);
-            } else {
-                r.value = sum / weight;
-                for (auto& d : r.donors) d.second /= weight;
-            }
-            for (auto target : c.targets) f.repaired[target] = valid;
-        }
-        if (complete) {
-            f.cached_clusters = &geometry_.clusters;
-            f.estimate_rates(input);
-            return;
-        }
-        f.cached_clusters = nullptr;
-        reconnect(input, f);
+    const std::vector<std::size_t>& components_for(std::size_t roi) const {
+        return roi_components_[roi];
     }
+
+    void apply(const double* input, py::ssize_t first, py::ssize_t stop,
+               PackedRepairFrame& f) const {
+        f.active_groups.clear();
+        const auto total = static_cast<py::ssize_t>(roi_components_.size());
+        for (auto slot = first; slot < stop; ++slot) {
+            for (auto i : components_for(slot < total ? slot : slot-total)) {
+                const auto group = geometry_.records[i].cluster;
+                if (!f.group_seen[group]) {
+                    f.group_seen[group] = 1;
+                    f.active_groups.push_back(group);
+                }
+            }
+        }
+        // A missing donor may split one connected neighborhood. Keep static
+        // cluster IDs and dynamic component-root IDs in separate namespaces.
+        for (auto group : f.active_groups) {
+            f.group_seen[group] = 0;
+            bool complete = true;
+            for (auto i : members_[group])
+                if (!estimate_component(input, i, f)) complete = false;
+            if (complete)
+                f.rates[group] = RoiRepairFrame::estimate_rate(input, geometry_.clusters[group]);
+            else
+                reconnect(input, group, f);
+        }
+    }
+
 private:
-    void reconnect(const double* image, PackedRepairFrame& f) const {
+    bool estimate_component(const double* input, std::size_t i, PackedRepairFrame& f) const {
+        bool complete = true;
+        const auto& c = *components_[i];
+        auto& r = f.records[i];
+        r.median = c.median;
+        r.moments_ready = false;
+        r.cluster = geometry_.records[i].cluster;
+        r.donors.clear();
+        f.median_values.clear();
+        unsigned char sides = 0;
+        double sum = 0., weight = 0.;
+        for (const auto& d : c.candidates) {
+            const double value = input[d.index];
+            if (std::isnan(value)) { complete = false; continue; }
+            sides |= d.sides;
+            r.donors.emplace_back(d.index, c.median ? 0. : d.inverse_distance2);
+            if (c.median) f.median_values.push_back(value);
+            else { weight += d.inverse_distance2; sum += value*d.inverse_distance2; }
+        }
+        const bool valid = r.donors.size() >= static_cast<std::size_t>(min_neighbors_)
+                           && side_count(sides) >= 2;
+        if (!valid) { r.donors.clear(); complete = false; }
+        else if (c.median) {
+            auto& values = f.median_values;
+            std::sort(values.begin(), values.end());
+            auto mid = values.size()/2;
+            r.value = values.size()%2 ? values[mid] : 0.5*(values[mid-1]+values[mid]);
+        } else {
+            r.value = sum / weight;
+            for (auto& d : r.donors) d.second /= weight;
+        }
+        for (auto target : c.targets) f.repaired[target] = valid;
+        return complete;
+    }
+
+    void reconnect(const double* image, std::size_t group, PackedRepairFrame& f) const {
         const auto n = components_.size();
-        std::fill(f.owner.begin(), f.owner.end(), n);
-        for (std::size_t i = 0; i < n; ++i) {
+        const auto& donors = geometry_.clusters[group].donors;
+        const auto& members = members_[group];
+        std::fill_n(f.owner.begin(), donors.size(), n);
+        for (auto i : members) {
+            f.rates[members_.size() + i] = 0.;
+            f.cursor[i] = 0;
+            f.median_groups[i] = 0;
             f.parent[i] = i;
             if (f.records[i].donors.empty()) continue;
             for (auto slot : candidate_slots_[i]) {
-                if (std::isnan(image[donor_pixels_[slot]])) continue;
+                if (std::isnan(image[donors[slot]])) continue;
                 if (f.owner[slot] == n) f.owner[slot] = i;
                 else f.parent[f.root(i)] = f.root(f.owner[slot]);
             }
         }
-        f.rates.resize(n);
-        std::fill(f.rates.begin(), f.rates.end(), 0.);
-        std::fill(f.offsets.begin(), f.offsets.end(), 0);
-        std::fill(f.median_groups.begin(), f.median_groups.end(), 0);
-        for (std::size_t i = 0; i < n; ++i) {
+        for (auto i : members) {
             auto& r = f.records[i];
-            r.cluster = f.root(i);
-            if (!r.donors.empty() && r.median) f.median_groups[r.cluster] = 1;
+            const auto root = f.root(i);
+            r.cluster = members_.size() + root;
+            if (!r.donors.empty() && r.median) f.median_groups[root] = 1;
         }
-        for (auto& owner : f.owner) if (owner != n) {
+        for (std::size_t slot = 0; slot < donors.size(); ++slot) {
+            auto& owner = f.owner[slot];
+            if (owner == n) continue;
             owner = f.root(owner);
-            ++f.offsets[owner+1];
+            ++f.cursor[owner];
         }
-        for (std::size_t i = 0; i < n; ++i) {
-            f.cursor[i] = f.offsets[i];
-            f.offsets[i+1] += f.offsets[i];
+        std::size_t offset = donor_offsets_[group];
+        for (auto i : members) {
+            const auto count = f.cursor[i];
+            f.offsets[i] = f.cursor[i] = offset;
+            offset += count;
         }
-        for (std::size_t j = 0; j < donor_pixels_.size(); ++j) {
-            const auto group = f.owner[j];
-            if (group == n) continue;
-            const auto donor = donor_pixels_[j];
+        for (std::size_t j = 0; j < donors.size(); ++j) {
+            const auto root = f.owner[j];
+            if (root == n) continue;
+            const auto donor = donors[j];
             const auto v = image[donor];
-            f.cluster_donors[f.cursor[group]++] = donor;
-            f.rates[group] += std::isfinite(v) && v >= 0. ? v
+            f.cluster_donors[f.cursor[root]++] = donor;
+            f.rates[members_.size() + root] += std::isfinite(v) && v >= 0. ? v
                 : std::numeric_limits<double>::quiet_NaN();
         }
-        for (std::size_t i=0; i<n; ++i) {
-            const auto count = f.offsets[i+1]-f.offsets[i];
-            if (count) f.rates[i] /= static_cast<double>(count);
+        for (auto i : members) {
+            const auto count = f.cursor[i] - f.offsets[i];
+            if (count) f.rates[members_.size() + i] /= static_cast<double>(count);
         }
     }
 
     int min_neighbors_;
     const RoiMedianTableBank* tables_;
     std::size_t image_size_, max_candidates_=0, max_selected_=0, max_sources_=0;
-    std::size_t donor_total_=0, target_total_=0;
+    std::size_t donor_total_=0, target_total_=0, max_group_donors_=0;
     bool has_median_ = false;
     RoiRepairFrame geometry_;
     std::vector<const PlannedRepairComponent*> components_;
-    std::vector<py::ssize_t> donor_pixels_;
+    std::vector<std::size_t> donor_offsets_;
     std::vector<RoiRepairValues::Target> targets_;
-    std::vector<std::vector<std::size_t>> candidate_slots_;
+    std::vector<std::vector<std::size_t>> candidate_slots_, members_, roi_components_;
 };

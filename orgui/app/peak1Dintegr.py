@@ -58,8 +58,8 @@ import traceback
 from . import qutils
 from .scan_integration import BatchOptions, IntegrationCancelled
 from .rocking_tiles import (
-    _FrameRuns, _RowDataset, _RowGroup, _covered_curve_tiles, _read_roi_tile,
-    _store_reduced_tile,
+    _BandAxis, _FrameRuns, _RowDataset, _RowGroup, _covered_curve_tiles, _read_roi_tile,
+    _reduction_selections, _store_reduced_tile,
 )
 from .config_data import (
     CURVE_CORRECTIONS_GROUP,
@@ -269,6 +269,7 @@ def _compute_rocking_integration(
                 "auxillary_num": dict((a, []) for a in aux),
             }
 
+    band_axis = _BandAxis(axis) if band_slices is None else None
     for i, s in enumerate(s_array):
         croibg = croibg_curves[i]
         croibg_errors = croibg_errors_curves[i]
@@ -276,11 +277,9 @@ def _compute_rocking_integration(
         for roikey in int_data:
             roi = roi_info[roikey]
 
-            if band_slices is None:
-                a = np.argmin(np.abs(axis - roi["from"][i]))
-                b = np.argmin(np.abs(axis - roi["to"][i]))
-                idx_from, idx_to = min(a, b), max(a, b)
-            elif band_slices[roikey] is None:
+            roi_slice = (band_axis.bounds(roi["from"][i], roi["to"][i])
+                         if band_slices is None else band_slices[roikey])
+            if roi_slice is None:
                 # No integral or uncertainty exists for a partially observed band.
                 for key, values in int_data[roikey].items():
                     if key.startswith("auxillary"):
@@ -295,9 +294,7 @@ def _compute_rocking_integration(
                     else:
                         values.append(np.nan)
                 continue
-            else:
-                idx_from = band_slices[roikey].start
-                idx_to = band_slices[roikey].stop - 1
+            idx_from, idx_to = roi_slice.start, roi_slice.stop - 1
             int_interval = np.abs(axis[idx_to] - axis[idx_from])  # can be negative!
             sign_interval = np.sign(
                 axis[idx_to] - axis[idx_from]
@@ -306,7 +303,6 @@ def _compute_rocking_integration(
 
             # ROI boundaries are included so the integrated samples, error
             # weights, and reported interval all describe the same domain.
-            roi_slice = slice(idx_from, idx_to + 1)
             roi_axis = axis[roi_slice]
             cnts = croibg[roi_slice]
             cnts_errors = croibg_errors[roi_slice]
@@ -2263,18 +2259,22 @@ class RockingPeakIntegrator(qt.QMainWindow):
 
     def _integrate_curve_tile(
         self, h5_obj, rows, progress, *, stored_record=None, detector=_UNSET,
-        on_incomplete="flag",
+        on_incomplete="flag", sparse_selection=None,
     ):
-        roi_info = _read_roi_tile(h5_obj["integration"], rows)
+        roi_info = (_read_roi_tile(h5_obj["integration"], rows)
+                    if sparse_selection is None else sparse_selection[0])
         frames = None
         band_slices = None
         selection_options = {}
         if "coverage" in h5_obj:
             full_axis = self._currentRoInfo["axis"]
-            coverage = _FrameRuns.from_row(
-                h5_obj["coverage"], rows.start, len(full_axis),
-            )
-            frames, band_slices = coverage.for_bands(full_axis, roi_info)
+            if sparse_selection is None:
+                coverage = _FrameRuns.from_row(
+                    h5_obj["coverage"], rows.start, len(full_axis)
+                )
+                frames, band_slices = coverage.for_bands(full_axis, roi_info)
+            else:
+                _, frames, band_slices = sparse_selection
             missing = [name for name, part in band_slices.items() if part is None]
             if missing and on_incomplete == "raise":
                 raise ValueError(f"Incomplete rocking coverage for row {rows.start}, "
@@ -2473,9 +2473,6 @@ class RockingPeakIntegrator(qt.QMainWindow):
             raise ValueError("No rocking curves selected")
         options = getattr(self, "rocking_batch_options", BatchOptions())
         _, tile_size = options.sizes(len(self._currentRoInfo["axis"]), count)
-        if "coverage" in h5_obj:
-            # Each row has its own compact frame axis and reduction bands.
-            tile_size = 1
         progress = logger_utils.create_progress_logger(
             self, count, "Integrating rocking scans"
         )
@@ -2488,13 +2485,14 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 self._stored_detector(h5_obj.parent.parent)
                 if self.lorentzButton.isChecked() else None
             )
-            for start in range(0, count, tile_size):
+            for rows, selection in _reduction_selections(
+                h5_obj, count, tile_size, self._currentRoInfo["axis"]
+            ):
                 _raise_if_cancelled(progress)
-                rows = slice(start, min(start + tile_size, count))
                 tile, metadata = self._integrate_curve_tile(
                     h5_obj, rows, progress,
                     stored_record=stored_record, detector=detector,
-                    on_incomplete=on_incomplete,
+                    on_incomplete=on_incomplete, sparse_selection=selection,
                 )
                 _store_reduced_tile(result, tile, rows, count)
                 if metadata["detector_acceptance"] is not None:

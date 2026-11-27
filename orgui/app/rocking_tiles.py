@@ -9,11 +9,11 @@ import numpy as np
 class _CoveredCurveTile:
     """Covered samples in output order, with one file selection per counter."""
 
-    def __init__(self, offsets, starts, stops, rows, frame_count):
+    def __init__(self, offsets, starts, stops, rows, frame_count, *, row_origin=0):
         self.rows = np.asarray(rows, dtype=np.intp)
         first = min(rows, default=0)
         last = max(rows, default=-1)
-        offsets = offsets[first:last + 2]
+        offsets = offsets[first - row_origin:last - row_origin + 2]
         if len(offsets) != last - first + 2 or np.any(np.diff(offsets) < 0):
             raise ValueError("Invalid rocking coverage offsets")
         counts = np.diff(offsets)[self.rows - first]
@@ -98,6 +98,22 @@ def _covered_curve_tiles(coverage, rows, frame_count):
         )
 
 
+class _BandAxis:
+    """Nearest finite motor positions, in original acquisition order."""
+
+    def __init__(self, axis):
+        self.indices = np.flatnonzero(np.isfinite(axis))
+        self.values = np.asarray(axis)[self.indices]
+
+    def bounds(self, low, high):
+        """Return the inclusive endpoints as a half-open original-frame slice."""
+        if not self.values.size or not (np.isfinite(low) and np.isfinite(high)):
+            return None
+        a = self.indices[np.argmin(np.abs(self.values - low))]
+        b = self.indices[np.argmin(np.abs(self.values - high))]
+        return slice(min(a, b), max(a, b) + 1)
+
+
 class _FrameRuns:
     """Ordered, disjoint half-open intervals in original acquisition coordinates."""
 
@@ -145,12 +161,16 @@ class _FrameRuns:
 
     def for_bands(self, axis, roi_info):
         """Map full-axis band endpoints to compact slices, marking gaps with None."""
+        if not isinstance(axis, _BandAxis):
+            axis = _BandAxis(axis)
         bounds = {}
         for name, band in roi_info.items():
             if name.startswith(("sig", "bg")):
-                a = int(np.argmin(np.abs(axis - band["from"][0])))
-                b = int(np.argmin(np.abs(axis - band["to"][0])))
-                begin, end = min(a, b), max(a, b) + 1
+                part = axis.bounds(band["from"][0], band["to"][0])
+                if part is None:
+                    bounds[name] = None
+                    continue
+                begin, end = part.start, part.stop
                 run = np.searchsorted(self.starts, begin, side="right") - 1
                 bounds[name] = (
                     (begin, end) if run >= 0 and end <= self.stops[run] else None
@@ -190,11 +210,19 @@ class _RowDataset:
         self.attrs = getattr(dataset, "attrs", {})
 
     def __array__(self, dtype=None, copy=None):
+        rows = self.rows
+        reverse = isinstance(rows, slice) and rows.step is not None and rows.step < 0
+        if reverse:
+            indices = range(*rows.indices(self.dataset.shape[0]))
+            rows = (slice(indices[-1], indices[0] + 1, -indices.step)
+                    if indices else slice(0, 0))
         values = (
-            self.dataset[self.rows]
+            self.dataset[rows]
             if self.frames is None
-            else self.frames.read(self.dataset, self.rows)
+            else self.frames.read(self.dataset, rows)
         )
+        if reverse:
+            values = values[::-1]
         array = np.asarray(values, dtype=dtype)
         return array.copy() if copy else array
 
@@ -224,6 +252,8 @@ class _RowGroup:
             and key in {"alpha", "theta", "delta", "gamma", "gamma_arm", "delta_arm"}
             else None
         )
+        if frames is None and isinstance(self.frames, _ReductionRow):
+            return self.frames.row_field(dataset)
         return _RowDataset(dataset, self.rows, frames)
 
 
@@ -233,8 +263,82 @@ def _read_roi_tile(group, rows):
         if hasattr(item, "items"):
             result[name] = _read_roi_tile(item, rows)
         else:
-            result[name] = item[rows] if item.ndim else item[()]
+            if np.ndim(item):
+                result[name] = item[rows]
+            else:
+                result[name] = item[()] if isinstance(item, h5py.Dataset) else item
     return result
+
+
+class _ReductionRow:
+    """One ROI's selected bands within the tile's shared counter reads."""
+
+    def __init__(self, runs, tile, part, row, rows, sampled, metadata):
+        self.runs = runs
+        self.frame_count, self.size = runs.frame_count, runs.size
+        self.tile, self.part = tile, part
+        self.row, self.rows = row, rows
+        self.sampled, self.metadata = sampled, metadata
+
+    def read(self, dataset, rows=()):
+        """Gather a dataset once per tile and expose this ROI's frame values."""
+        if not isinstance(dataset, h5py.Dataset):
+            return self.runs.read(dataset, rows)
+        if dataset not in self.sampled:
+            self.sampled[dataset] = self.tile.read(dataset)
+        values = self.sampled[dataset][self.part]
+        if dataset.ndim == 2 and isinstance(rows, slice):
+            return values[None, :]
+        return values
+
+    def row_field(self, dataset):
+        """Read ROI metadata for the tile and preserve the leading row axis."""
+        if dataset not in self.metadata:
+            self.metadata[dataset] = dataset[self.rows]
+        return self.metadata[dataset][self.row:self.row + 1]
+
+
+def _reduction_selections(group, count, tile_size, axis):
+    """Batch integration bounds, coverage and requested fields for neighbouring ROIs."""
+    coverage = group.get("coverage")
+    if coverage is None:
+        for start in range(0, count, tile_size):
+            yield slice(start, min(start + tile_size, count)), None
+        return
+    if coverage.attrs.get("version") != 1:
+        raise ValueError("Unsupported rocking coverage version")
+    band_axis = _BandAxis(axis)
+    for start in range(0, count, tile_size):
+        end = min(start + tile_size, count)
+        rows = slice(start, end)
+        bands = _read_roi_tile(group["integration"], rows)
+        offsets = coverage["row_offsets"][start:end + 1]
+        if len(offsets) != end - start + 1 or np.any(np.diff(offsets) < 0):
+            raise ValueError("Invalid rocking coverage offsets")
+        extent = slice(offsets[0], offsets[-1])
+        starts, stops = (coverage[key][extent] for key in ("frame_start", "frame_stop"))
+        offsets -= offsets[0]
+        selections = []
+        for i in range(end - start):
+            roi_info = _read_roi_tile(bands, slice(i, i + 1))
+            part = slice(offsets[i], offsets[i + 1])
+            runs = _FrameRuns(starts[part], stops[part], len(axis))
+            frames, slices = runs.for_bands(band_axis, roi_info)
+            selections.append((roi_info, frames, slices))
+        selected = [frames for _, frames, _ in selections]
+        run_offsets = np.cumsum([0, *(len(f.starts) for f in selected)])
+        tile = _CoveredCurveTile(
+            run_offsets, np.concatenate([f.starts for f in selected]),
+            np.concatenate([f.stops for f in selected]), range(start, end),
+            len(axis), row_origin=start,
+        )
+        sampled, metadata = {}, {}
+        first = 0
+        for i, (info, frames, slices) in enumerate(selections):
+            part = slice(first, first + frames.size)
+            selection = _ReductionRow(frames, tile, part, i, rows, sampled, metadata)
+            yield slice(start + i, start + i + 1), (info, selection, slices)
+            first = part.stop
 
 
 def _store_reduced_tile(result, tile, rows, count):
