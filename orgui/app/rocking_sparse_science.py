@@ -355,6 +355,7 @@ def _finalize_sparse_rocking_line(
     kept = writer.finalize_rows(name)
     if not len(kept):
         return None
+    virtual_angles = writer.virtual_angle_paths(name)
     size = len(context.fscan)
     parameters = context.scanSelector.roioptions.get_parameters()
     fitted = (
@@ -441,6 +442,8 @@ def _finalize_sparse_rocking_line(
                 for key in ("rois/croibg", "rois/ctr_croibg"):
                     sampled[key][ambiguous[members]] = np.nan
             for path, values in sampled.items():
+                if path in virtual_angles:
+                    continue
                 if path not in output:
                     output[path] = np.full(len(columns), np.nan, dtype=float)
                 output[path][slots] = values

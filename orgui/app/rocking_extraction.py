@@ -510,6 +510,23 @@ def integrate_windowed_rocking(
             field_count=kernel.field_count,
             chunk_frames=chunk_frames,
         )
+        # Preserve the selected worker/buffer plan. Share only when the
+        # producer declares acquisition-wide values and the three exported
+        # float64 vectors plus conversion workspace fit beside that plan.
+        angle_bytes = nf * 32
+        share_angles = (
+            options.shared_angle_vds
+            and isinstance(ctx.getMuOm, si._CapturedScanAngles)
+            and ctx.getMuOm._shared
+            and geometry_provider is None
+            and all(e.get("geometry") is None for e in entries)
+            and max(plan.extract_bytes, plan.write_bytes, plan.finalize_bytes)
+            + angle_bytes <= budget
+        )
+        if share_angles:
+            plan = replace(plan, extract_bytes=plan.extract_bytes + angle_bytes,
+                           write_bytes=plan.write_bytes + angle_bytes,
+                           finalize_bytes=plan.finalize_bytes + angle_bytes)
         stats.update(
             workers=plan.workers,
             storage=plan.storage,
@@ -526,6 +543,7 @@ def integrate_windowed_rocking(
 
         def open_writer(keep=None):
             nonlocal writer
+            angles = ctx.getMuOm._shared_angles_deg(nf) if share_angles else None
             writer = _SparseRockingWriter(
                 ctx.database,
                 schedule,
@@ -536,6 +554,8 @@ def integrate_windowed_rocking(
                 background=plan.field_count >= 12,
                 moments=plan.field_count == 16,
                 retained_rows=keep,
+                shared_angles=angles,
+                angle_mapping_budget_bytes=max(0, budget - plan.finalize_bytes),
             )
             cleanup.callback(lambda: writer.close(state))
             writer.group.attrs.update(

@@ -8,11 +8,18 @@ import numpy as np
 
 from .database import _RockingFrameWriter
 from .rocking_schedule import RockingMemoryCosts
+from .rocking_virtual_angles import (
+    _BROADCAST_ROWS,
+    _angle_mapping_bytes,
+    _covered_angle_layouts,
+    _shared_sources,
+)
 
 
 _COMPACTION_POINTS = 16384
 _COVERAGE_PROBES = 65536
 _BUFFERED_RUNS = 8192
+_ANGLE_PATHS = frozenset(("rois/alpha", "rois/omega", "rois/theta"))
 
 
 def sparse_writer_memory_costs(frame_count, roi_count, line_count, *, hdf5_bytes=0):
@@ -221,8 +228,18 @@ class _SparseRockingWriter(_RockingFrameWriter):
         background=False,
         moments=False,
         retained_rows=None,
+        shared_angles=None,
+        angle_mapping_budget_bytes=None,
     ):
         self._schedule = schedule
+        self._shared_angles = dict(shared_angles or {})
+        self._angle_budget = angle_mapping_budget_bytes
+        self._virtual_angle_lines = set()
+        for path, vector in self._shared_angles.items():
+            if (path not in _ANGLE_PATHS or not isinstance(vector, np.ndarray)
+                    or vector.shape != schedule.first.shape
+                    or vector.dtype != np.float64 or vector.flags.writeable):
+                raise ValueError("Expected immutable float64 acquisition-angle vectors")
         self._chunk_frames = index(chunk_frames)
         self._chunk_rows = index(chunk_rows)
         self._point_limit = (
@@ -293,6 +310,14 @@ class _SparseRockingWriter(_RockingFrameWriter):
             background=background,
             moments=moments,
         )
+        if self._shared_angles:
+            with closing(self.file.id.get_access_plist()) as access:
+                _, upper = access.get_libver_bounds()
+            if (not hasattr(h5py, "VirtualLayout")
+                    or not hasattr(h5py.h5f, "LIBVER_V110")
+                    or upper < h5py.h5f.LIBVER_V110):
+                # Honor an explicit HDF5 1.8-compatible destination.
+                self._shared_angles.clear()
 
     def _allocate(self, background):
         if self._selection is not None:
@@ -591,6 +616,14 @@ class _SparseRockingWriter(_RockingFrameWriter):
                 version=1, peak_window_half_width_deg=self._half_width, units="deg"
             )
             self._write_coverage(name, rows, coverage)
+            if self._shared_angles and len(rows):
+                runs = len(coverage["frame_start"])
+                charge = _angle_mapping_bytes(len(rows), runs, len(self._shared_angles))
+                if runs and (
+                    self._angle_budget is None or charge <= self._angle_budget
+                ):
+                    self._virtual_angle_lines.add(name)
+                    self.line_write_peak_bytes = max(self.line_write_peak_bytes, charge)
             if self._selection is None:
                 self._compact_rows(name, rows)
             for dataset in self._datasets[name].values():
@@ -603,6 +636,10 @@ class _SparseRockingWriter(_RockingFrameWriter):
             self._failed = True
             raise
         return rows
+
+    def virtual_angle_paths(self, name):
+        """Return the degree-valued frame fields supplied from a shared snapshot."""
+        return self._shared_angles.keys() if name in self._virtual_angle_lines else ()
 
     def read_covered(self, name, row):
         """Read raw counters only for the covered runs of a finalized line row."""
@@ -688,6 +725,8 @@ class _SparseRockingWriter(_RockingFrameWriter):
         try:
             for path, value in fields.items():
                 _field_path(path)
+                if path in self.virtual_angle_paths(name):
+                    raise ValueError(f"Snapshot supplies this sampled angle: {path}")
                 if path in self._row_paths:
                     raise ValueError(f"Expected a sampled field: {path}")
                 if (self._packed_buffer is None and path in {
@@ -766,6 +805,41 @@ class _SparseRockingWriter(_RockingFrameWriter):
             self._failed = True
             raise
 
+    def _publish_virtual_angles(self, scan_name, name, rollback):
+        """Resolve source paths in the final scan before moving the staged line."""
+        # A new NXentry moves into place with the first line. For existing
+        # scans, undo only the links created by this attempt if publication
+        # fails. Previously committed snapshots have independent job IDs.
+        scan = (self.file[scan_name] if scan_name in self.file else
+                self.group.require_group(f"scan_metadata/{scan_name}"))
+        parent = scan
+        for part in ("instrument", "rocking_angle_snapshots"):
+            if part in parent:
+                parent = parent[part]
+            else:
+                child = parent.create_group(part)
+                rollback.callback(parent.__delitem__, part)
+                parent = child
+        source_root = f"/{scan_name}/instrument/rocking_angle_snapshots/{self.job_id}"
+        nrows = min(_BROADCAST_ROWS, max(self._capacities.values()))
+        if self.job_id not in parent:
+            snapshot = parent.create_group(self.job_id)
+            rollback.callback(parent.__delitem__, self.job_id)
+            _shared_sources(snapshot, source_root, self._shared_angles,
+                            nrows, self.filters)
+        line = self.group[f"results/{name}"]
+        layouts = _covered_angle_layouts(line["coverage"], self.frames,
+                                         nrows, source_root, self._shared_angles)
+        for path, layout in layouts.items():
+            # The materialized schema reserved an empty placeholder. No
+            # samples were written to it and none of these fields has aliases.
+            attrs = dict(line[path].attrs)
+            del self._datasets[name][path]
+            del line[path]
+            line.create_virtual_dataset(path, layout, fillvalue=np.nan).attrs.update(
+                attrs
+            )
+
     def publish(
         self, scan_name, name, *, line_id=None, scan_metadata=None, metadata=None
     ):
@@ -791,9 +865,14 @@ class _SparseRockingWriter(_RockingFrameWriter):
                 }
             if metadata:
                 self._write_metadata(self.group[f"results/{name}"], metadata)
-            return super().publish(
-                scan_name, name, line_id=line_id, scan_metadata=scan_metadata
-            )
+            with ExitStack() as rollback:
+                if name in self._virtual_angle_lines:
+                    self._publish_virtual_angles(scan_name, name, rollback)
+                target = super().publish(
+                    scan_name, name, line_id=line_id, scan_metadata=scan_metadata
+                )
+                rollback.pop_all()
+                return target
         except Exception:
             self._failed = True
             if self.file.id.valid:

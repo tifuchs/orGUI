@@ -1260,7 +1260,10 @@ ub : gui for UB matrix and angle calculations
             xy,
             footprint,
         )
-        angles = tuple(np.array(value, copy=True) for value in self.getMuOm())
+        get_angles = self.getMuOm
+        angles = scan_integration._CapturedScanAngles(
+            *get_angles(), shared=getattr(get_angles, "__func__", None) is orGUI.getMuOm
+        )
         arms = tuple(np.array(value, copy=True) for value in self.getArmAngles())
         arm_groups = self.armFrameGroups(len(scan))
         mask = self.get_detector_mask(shape) if options["mask"] else None
@@ -1296,7 +1299,7 @@ ub : gui for UB matrix and angle calculations
             numberthreads=self.numberthreads,
             owner=self,
             integrdataPlot=scan_integration._PlotBudget(self.integrdataPlot),
-            getMuOm=lambda: angles,
+            getMuOm=angles,
             getArmAngles=lambda: arms,
             getROIloc=self.getROIloc,
             get_detector_mask=lambda shape: mask,

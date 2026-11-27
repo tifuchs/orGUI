@@ -124,6 +124,33 @@ class _Value:
         return bool(self._value)
 
 
+def _rocking_angles_deg(mu, omega):
+    """Return the three public rocking motor counters from radian inputs."""
+    return {"alpha": np.rad2deg(mu), "theta": np.rad2deg(-omega),
+            "omega": np.rad2deg(omega)}
+
+
+class _CapturedScanAngles:
+    """Own the acquisition mu/omega snapshot, in radians, for one job."""
+
+    def __init__(self, mu, omega, *, shared=True):
+        self._angles = tuple(np.array(v, copy=True) for v in (mu, omega))
+        for angle in self._angles:
+            angle.flags.writeable = False
+        self._shared = shared
+
+    def __call__(self):
+        return self._angles
+
+    def _shared_angles_deg(self, frame_count):
+        """Export the captured motor counters in source frame order and degrees."""
+        return {
+            f"rois/{key}": np.broadcast_to(np.asarray(value, dtype=np.float64),
+                                           (frame_count,))
+            for key, value in _rocking_angles_deg(*self._angles).items()
+        }
+
+
 @dataclass(frozen=True)
 class BatchOptions:
     """Execution limits; sizes do not affect scientific results.
@@ -134,12 +161,21 @@ class BatchOptions:
         images and shared maps in the legacy dense path. Windowed extraction
         budgets the shared plans, frame workers, packed counters and writer.
     :param storage: Windowed output buffer strategy: auto, ram or bounded.
+    :param bool shared_angle_vds: Allow immutable acquisition angles in windowed
+        output to use same-file HDF5 virtual datasets. The default stores
+        independently writable angle arrays. With sharing enabled, treat
+        ``rois/alpha``, ``rois/omega`` and ``rois/theta`` as read-only. A write
+        to a shared source affects every mapped ROI at that frame. Keep the
+        scan's angle snapshot with the lines when copying data. Pass these options as
+        ``batch_options`` to :func:`integrate_rocking_scan` or set
+        ``window.rocking_batch_options`` before calling ``rocking_extraction``.
     """
 
     frames: int | None = None
     curves: int = 32
     memory_mib: float = 256.0
     storage: str = "auto"
+    shared_angle_vds: bool = False
 
     def sizes(self, frame_count, roi_count):
         """Return batch sizes within the working-array budget."""
@@ -3312,9 +3348,8 @@ def _assemble_rocking_tile(
     fields = {
         "@NX_class": "NXcollection", "@default": "croibg",
         "@orgui_meta": "roi rocking",
-        "alpha": np.broadcast_to(np.rad2deg(mu), (roi_count, frame_count)),
-        "theta": np.broadcast_to(np.rad2deg(-om), (roi_count, frame_count)),
-        "omega": np.broadcast_to(np.rad2deg(om), (roi_count, frame_count)),
+        **{key: np.broadcast_to(value, (roi_count, frame_count))
+           for key, value in _rocking_angles_deg(mu, om).items()},
         "chi": np.broadcast_to(np.atleast_1d(np.rad2deg(self.ubcalc.chi)),
                                (roi_count, np.size(self.ubcalc.chi))),
         "phi": np.broadcast_to(np.atleast_1d(np.rad2deg(self.ubcalc.phi)),

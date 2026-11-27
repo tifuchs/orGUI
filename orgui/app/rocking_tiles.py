@@ -64,11 +64,20 @@ class _CoveredCurveTile:
                 coords = np.column_stack((unique, np.zeros_like(unique)))
             coords = np.ascontiguousarray(coords, dtype=np.uint64)
         if isinstance(value, h5py.Dataset):
-            result = np.empty(len(coords), dtype=value.dtype)
-            with (closing(value.id.get_space()) as source,
-                  closing(h5py.h5s.create_simple(result.shape)) as dest):
-                source.select_elements(coords)
-                value.id.read(dest, source, result)
+            if value.is_virtual:
+                # HDF5 cannot reliably project point selections through nested
+                # virtual mappings. Read the bounded tile and gather in RAM;
+                # this also preserves the caller's order for reversed rows.
+                first = coords.min(axis=0)
+                last = coords.max(axis=0) + 1
+                bounds = tuple(slice(a, b) for a, b in zip(first, last, strict=True))
+                result = value[bounds][tuple((coords - first).T)]
+            else:
+                result = np.empty(len(coords), dtype=value.dtype)
+                with (closing(value.id.get_space()) as source,
+                      closing(h5py.h5s.create_simple(result.shape)) as dest):
+                    source.select_elements(coords)
+                    value.id.read(dest, source, result)
         else:
             result = np.asarray(value)[tuple(coords.T)]
         return result if inverse is None else result[inverse]
