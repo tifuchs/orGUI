@@ -37,6 +37,7 @@ import copy
 import sys
 import os
 from contextlib import contextmanager
+from functools import lru_cache
 from silx.gui import qt
 
 from io import StringIO
@@ -70,7 +71,6 @@ from .scan_integration import (
     _warn_masked_peak_scaling as _warn_masked_peak_scaling,
     _curve_profile_provenance as _curve_profile_provenance,
 )
-from ..datautils.xrayutils.corrections import detector as detector_corrections
 from .QReflectionSelector import QReflectionSelector, QReflectionAnglesDialog
 from .QUBCalculator import QUBCalculator
 from .peak1Dintegr import RockingPeakIntegrator
@@ -1265,7 +1265,6 @@ ub : gui for UB matrix and angle calculations
             *get_angles(), shared=getattr(get_angles, "__func__", None) is orGUI.getMuOm
         )
         arms = tuple(np.array(value, copy=True) for value in self.getArmAngles())
-        arm_groups = self.armFrameGroups(len(scan))
         mask = self.get_detector_mask(shape) if options["mask"] else None
         repair = self._repair_config_for_image(shape)
 
@@ -1305,7 +1304,7 @@ ub : gui for UB matrix and angle calculations
             get_detector_mask=lambda shape: mask,
             _repair_config_for_image=lambda shape: repair,
             _saveIntegrationResult=save,
-            armFrameGroups=lambda count: arm_groups,
+            armFrameGroups=lambda count: orGUI._group_frame_arms(count, *arms),
             validate=validate,
         )
 
@@ -1351,12 +1350,15 @@ ub : gui for UB matrix and angle calculations
         lines = (
             self.scanSelector.get_integration_lines("stationary") if mode == 0 else []
         )
+        # All lines in this integration share the same detector and frame arms.
+        q_bounds = lru_cache(maxsize=1)(self._qRangePerFrame)
         return self._run_scan_integration(
             lambda context: scan_integration.integrate_stationary_scan(
                 context,
                 lines=lines,
                 geometry_provider=lambda line: self.getROIloc(
-                    H_0=np.asarray(line["H_0"]), H_1=np.asarray(line["H_1"])
+                    H_0=np.asarray(line["H_0"]), H_1=np.asarray(line["H_1"]),
+                    _q_bounds=q_bounds,
                 ),
             )
         )
@@ -2970,100 +2972,10 @@ ub : gui for UB matrix and angle calculations
             return np.full(3, np.nan)
 
     def _polarizationArmFactor(self, dc, row, column, row_size, column_size, alpha):
-        """Per-frame factor moving the polarization onto the real arm position.
-
-        The per-pixel polarization array is built once, from the calibrated
-        geometry. That is correct for a detector whose arm does not move, but
-        on a scan that drives the arm the same pixel looks in a different
-        direction on every frame and the correction comes out far too small --
-        10 % at a scattering angle of 18 degrees, 33 % at 30. This returns
-        what the already-corrected intensity has to be multiplied by; see
-        ``doc/design/ctr_structure_factor_scale.md`` finding F5.
-
-        The factor is exactly ``1.0`` wherever the arm sits at its calibrated
-        reference, because both evaluations then use the same geometry, so a
-        fixed-arm scan is untouched without needing to be special-cased. A
-        constant arm is evaluated once and broadcast, which keeps the cost off
-        the common path.
-
-        A rocking or reflectivity scan tracks one region across many frames
-        with the arm (and, for a mu scan, alpha itself) different on every
-        one -- so nothing is constant, only the region is. That is the case
-        :func:`~.corrections.detector.polarization_arm_correction_frames`
-        batches into one call instead of one per frame; evaluating the
-        per-frame geometry separately for every frame of a mu scan with
-        thousands of s points used to make the reduction take minutes. Only
-        when the region also changes frame to frame -- a stationary
-        integration tracking a rod across the detector -- is there no shared
-        region left to batch on, and this falls back to the per-frame loop.
-
-        The arm position comes from :meth:`getArmAngles`, so this shares its
-        convention with every other arm consumer in the application: a scan
-        that knows nothing about an arm reports zero, which is the calibrated
-        reference for the default calibration and therefore leaves the
-        correction at one.
-
-        :param dc: The calibrated
-            :class:`~orgui.datautils.xrayutils.DetectorCalibration.Detector2D_SXRD`.
-        :param row: Region centre row per frame, in pixels (orGUI's ``y``).
-        :param column: Region centre column per frame, in pixels (``x``).
-        :param row_size: Region height per frame, in pixels.
-        :param column_size: Region width per frame, in pixels.
-        :param alpha: Incidence angle per frame, in radian.
-        :returns: The factor per frame.
-        :rtype: numpy.ndarray
-        """
-        gamma_arm, delta_arm = self.getArmAngles()
-        row, column, row_size, column_size, alpha, gamma_arm, delta_arm = (
-            np.broadcast_arrays(
-                np.asarray(row, dtype=np.float64),
-                np.asarray(column, dtype=np.float64),
-                np.maximum(np.asarray(row_size, dtype=np.float64), 1.0),
-                np.maximum(np.asarray(column_size, dtype=np.float64), 1.0),
-                np.asarray(alpha, dtype=np.float64),
-                np.asarray(gamma_arm, dtype=np.float64),
-                np.asarray(delta_arm, dtype=np.float64),
-            )
+        """Return the integration polarization factor for this ROI trajectory."""
+        return scan_integration._polarization_arm_factor(
+            self, dc, row, column, row_size, column_size, alpha
         )
-        if not row.size:
-            return np.ones(row.shape, dtype=np.float64)
-
-        def _is_constant(values):
-            return np.all(values == values.flat[0])
-
-        if _is_constant(alpha) and _is_constant(gamma_arm) and _is_constant(delta_arm):
-            constant = _is_constant(row) and _is_constant(column) and (
-                _is_constant(row_size) and _is_constant(column_size)
-            )
-            if constant:
-                index = np.unravel_index(0, row.shape)
-                factor = detector_corrections.polarization_arm_correction(
-                    dc, row[index], column[index], row_size[index],
-                    column_size[index], alpha[index], float(gamma_arm[index]),
-                    float(delta_arm[index]),
-                )
-                return np.full(row.shape, factor)
-
-        region_constant = (
-            _is_constant(row) and _is_constant(column)
-            and _is_constant(row_size) and _is_constant(column_size)
-        )
-        if region_constant:
-            index = np.unravel_index(0, row.shape)
-            return detector_corrections.polarization_arm_correction_frames(
-                dc, row[index], column[index], row_size[index],
-                column_size[index], alpha.ravel(), gamma_arm.ravel(),
-                delta_arm.ravel(),
-            ).reshape(row.shape)
-
-        factor = np.ones(row.shape, dtype=np.float64)
-        for index in np.ndindex(*row.shape):
-            factor[index] = detector_corrections.polarization_arm_correction(
-                dc, row[index], column[index], row_size[index],
-                column_size[index], alpha[index], float(gamma_arm[index]),
-                float(delta_arm[index]),
-            )
-        return factor
 
     def getArmAngles(self, imageno=None):
         """Return the detector arm position for an image or the whole scan.
@@ -4885,16 +4797,22 @@ ub : gui for UB matrix and angle calculations
         """
         dc = self.ubcalc.detectorCal
         count = int(np.prod(shape)) if shape else 1
-        lower = np.empty(count, dtype=np.float64)
-        upper = np.empty(count, dtype=np.float64)
         if count != len(self.fscan):
             frame = self.imageno if imageno is None else imageno
-            lower[:], upper[:] = dc.qRangeAtArm(*self.getArmAngles(frame))
-        else:
-            for selection, gamma_arm, delta_arm in self.armFrameGroups(count):
-                lower[selection], upper[selection] = dc.qRangeAtArm(
-                    gamma_arm, delta_arm
-                )
+            low, high = dc.qRangeAtArm(*self.getArmAngles(frame))
+            return np.full(shape, low), np.full(shape, high)
+        gamma, delta = self.getArmAngles()
+        if gamma is None and delta is None:
+            low, high = dc.qRangeAtArm()
+            return np.full(shape, low), np.full(shape, high)
+        if hasattr(dc, "qRangesAtArms"):
+            return dc.qRangesAtArms(
+                np.broadcast_to(gamma, (count,)).reshape(shape),
+                np.broadcast_to(delta, (count,)).reshape(shape),
+            )
+        lower, upper = np.empty(count), np.empty(count)
+        for selection, ga, da in self.armFrameGroups(count):
+            lower[selection], upper[selection] = dc.qRangeAtArm(ga, da)
         return lower.reshape(shape), upper.reshape(shape)
 
     def _pixelsCrystalAnglesPerFrame(
@@ -4928,6 +4846,11 @@ ub : gui for UB matrix and angle calculations
         alpha_frames = np.broadcast_to(
             np.asarray(alpha_i_cry, dtype=np.float64), (count,)
         )
+        gamma_arm, delta_arm = self.getArmAngles()
+        if hasattr(dc, "pixelsCrystalAnglesAtArms"):
+            return dc.pixelsCrystalAnglesAtArms(
+                gamma_cry, delta, alpha_frames, self.ubcalc.n, gamma_arm, delta_arm
+            )
         pixels = np.empty((count, 2), dtype=np.float64)
         for selection, gamma_arm, delta_arm in self.armFrameGroups(count):
             pixels[selection] = dc.pixelsCrystalAngles(
@@ -4943,11 +4866,8 @@ ub : gui for UB matrix and angle calculations
     def armFrameGroups(self, count=None):
         """Group frame indices by detector arm position.
 
-        A detector geometry describes one orientation, so a conversion can only
-        be vectorised across frames while the arm holds still. This returns the
-        groups a caller has to loop over: a parked arm gives a single group
-        covering the whole scan, which keeps the fast path, and a scanned arm
-        gives one group per frame.
+        For callers requiring scalar arm angles, a parked arm gives one group
+        covering the whole scan and a scanned arm gives one group per frame.
 
         :param int count:
             Number of frames; the active scan length when omitted.
@@ -4962,7 +4882,12 @@ ub : gui for UB matrix and angle calculations
         """
         if count is None:
             count = len(self.fscan)
-        gamma_arm, delta_arm = self.getArmAngles()
+        return orGUI._group_frame_arms(count, *self.getArmAngles())
+
+    @staticmethod
+    def _group_frame_arms(count, gamma_arm, delta_arm):
+        if not count:
+            return []
         gamma_arm = np.broadcast_to(
             np.asarray(gamma_arm, dtype=np.float64), (count,)
         )
@@ -4994,8 +4919,7 @@ ub : gui for UB matrix and angle calculations
            CLI-safe when scan and UB state are loaded.
         """
         context = SimpleNamespace(
-            fscan=self.fscan, getMuOm=self.getMuOm,
-            armFrameGroups=self.armFrameGroups,
+            fscan=self.fscan, getMuOm=self.getMuOm, getArmAngles=self.getArmAngles,
             ubcalc=SimpleNamespace(
                 detectorCal=self.ubcalc.detectorCal, n=self.ubcalc.n,
                 angles=self.ubcalc.angles, chi=self.ubcalc.chi, phi=self.ubcalc.phi,
@@ -5030,103 +4954,35 @@ ub : gui for UB matrix and angle calculations
         if self.fscan is None:
             raise Exception("No scan loaded!")
 
-        mu, om = self.getMuOm(imageno)
-        mu_cryst = HKLVlieg.crystalAngles_singleArray(mu, self.ubcalc.n)
         dc = self.ubcalc.detectorCal
-        # mu = self.ubcalc.mu
-        angles = self.ubcalc.angles
-
         if self.scanSelector.scanstab.currentIndex() == 1 and not kwargs.get(
             "intersect", False
         ):
-            if imageno is None:
-                hkl_del_gam_1 = np.ones((len(self.fscan), 6), dtype=np.float64)
-                x = np.full(len(self.fscan), self.scanSelector.xy_static[0].value())
-                y = np.full(len(self.fscan), self.scanSelector.xy_static[1].value())
-
-                count = len(self.fscan)
-                mu_frames = np.broadcast_to(
-                    np.asarray(mu, dtype=np.float64), (count,)
-                )
-                gamma = np.empty(count, dtype=np.float64)
-                delta = np.empty(count, dtype=np.float64)
-                alpha = np.empty(count, dtype=np.float64)
-                for selection, gamma_arm, delta_arm in self.armFrameGroups(count):
-                    gamma_s, delta_s, alpha_s = (
-                        self.ubcalc.detectorCal.crystalAnglesPoint(
-                            np.atleast_1d(y[selection]),
-                            np.atleast_1d(x[selection]),
-                            mu_frames[selection],
-                            self.ubcalc.n,
-                            gamma_arm,
-                            delta_arm,
-                        )
+            x, y = self.scanSelector.xy_static
+            xy = np.array([[x.value(), y.value()]], dtype=np.float64)
+            frame_ids = None
+            if imageno is not None:
+                if not self.isValidImageNo(imageno):
+                    raise IndexError(
+                        f"Image number {imageno} is outside the active scan range."
                     )
-                    gamma[selection] = gamma_s
-                    delta[selection] = delta_s
-                    alpha[selection] = alpha_s
-
-                if len(np.asarray(om).shape) == 0:
-                    om = np.full(len(self.fscan), om)
-
-                yx1 = np.vstack((y, x)).T
-                yx2 = np.full_like(yx1, np.inf)
-
-                for i in range(len(self.fscan)):
-                    pos = [
-                        alpha[i],
-                        delta[i],
-                        gamma[i],
-                        om[i],
-                        self.ubcalc.chi,
-                        self.ubcalc.phi,
-                    ]
-                    # pos = np.vstack(pos).T
-                    hkl = np.array(self.ubcalc.angles.anglesToHkl(*pos))
-                    hkl_del_gam_1[i, :3] = hkl
-                hkl_del_gam_1[:, 3] = delta
-                hkl_del_gam_1[:, 4] = gamma
-                hkl_del_gam_1[:, 5] = self.fscan.axis
-                hkl_del_gam_2 = np.full_like(hkl_del_gam_1, -1)
-            else:
-                hkl_del_gam_1 = np.ones(6, dtype=np.float64)
-                x = self.scanSelector.xy_static[0].value()
-                y = self.scanSelector.xy_static[1].value()
-                yx1 = np.zeros((1, 2))
-                yx1[0][0] = y
-                yx1[0][1] = x
-                yx2 = np.full_like(yx1, np.inf)
-
-                if len(np.asarray(om).shape) > 0:
-                    om = om[imageno]
-                if len(np.asarray(mu).shape) > 0:
-                    mu = mu[imageno]
-                frame_gamma_arm, frame_delta_arm = self.getArmAngles(imageno)
-                gamma, delta, alpha = self.ubcalc.detectorCal.crystalAnglesPoint(
-                    np.array([y]),
-                    np.array([x]),
-                    mu,
-                    self.ubcalc.n,
-                    frame_gamma_arm,
-                    frame_delta_arm,
-                )
-                gamma, delta, alpha = (
-                    gamma[0],
-                    delta[0],
-                    alpha,
-                )  # crystalAnglesPoint retains shape, even for 0d array
-                pos = [alpha, delta, gamma, om, self.ubcalc.chi, self.ubcalc.phi]
-                hkl_del_gam_1[:3] = np.array(self.ubcalc.angles.anglesToHkl(*pos))
-                hkl_del_gam_1[3] = delta
-                hkl_del_gam_1[4] = gamma
-                hkl_del_gam_1[5] = self.fscan.axis[imageno]
-                hkl_del_gam_2 = np.full_like(hkl_del_gam_1, -1)
-
+                frame_ids = [int(imageno)]
+            hkl_del_gam_1 = self.getStaticROIparams(xy, frame_ids=frame_ids)[0]
+            hkl_del_gam_2 = np.full_like(hkl_del_gam_1, -1)
+            yx1 = np.broadcast_to(xy[:, ::-1], (len(hkl_del_gam_1), 2))
+            yx2 = np.full_like(yx1, np.inf)
         else:
+            mu, om = self.getMuOm(imageno)
+            mu_cryst = HKLVlieg.crystalAngles_singleArray(mu, self.ubcalc.n)
+            angles = self.ubcalc.angles
             if H_0 is None or H_1 is None:
                 H_1 = np.array([h.value() for h in self.scanSelector.H_1])
                 H_0 = np.array([h.value() for h in self.scanSelector.H_0])
 
+            if (imageno is None and np.size(mu) == np.size(om) == 1
+                    and np.shape(H_0) == np.shape(H_1) == (3,)):
+                # The sample can stand still while either detector arm moves.
+                om = np.broadcast_to(om, (len(self.fscan),))
             hkl_del_gam_1, hkl_del_gam_2, Qa_1, Qa_2 = angles.anglesIntersectLineEwald(
                 H_0, H_1, mu_cryst, om, self.ubcalc.phi, self.ubcalc.chi, Qalpha=True
             )
@@ -5140,7 +4996,8 @@ ub : gui for UB matrix and angle calculations
             Qa_1_n = np.linalg.norm(Qa_1, axis=-1)
             Qa_2_n = np.linalg.norm(Qa_2, axis=-1)
             # Per frame: a scanned arm reaches a different Q band on each one.
-            Qmin, Qmax = self._qRangePerFrame(np.shape(Qa_1_n), imageno)
+            q_bounds = kwargs.get("_q_bounds", self._qRangePerFrame)
+            Qmin, Qmax = q_bounds(np.shape(Qa_1_n), imageno)
 
             mask1 = np.logical_and(Qmin <= Qa_1_n, Qmax >= Qa_1_n)
             mask2 = np.logical_and(Qmin <= Qa_2_n, Qmax >= Qa_2_n)

@@ -1320,12 +1320,11 @@ class VliegAngles:
         Qalp = np.ascontiguousarray(Qalp.reshape((-1, 3)))
 
         # now UBi * PHIi * CHIi * OMEGAi * Q_alpha
-        if omega.ndim > 0:
-            omega = omega.ravel()
-        if chi.ndim > 0:
-            chi = chi.ravel()
-        if phi.ndim > 0:
-            phi = phi.ravel()
+        # A single orientation uses one 3x3 matrix even when the caller
+        # selected one frame using a length-one array.
+        omega = omega.reshape(()) if omega.size == 1 else omega.ravel()
+        chi = chi.reshape(()) if chi.size == 1 else chi.ravel()
+        phi = phi.reshape(()) if phi.size == 1 else phi.ravel()
         # calculate PHIi @ CHIi @ OMEGAi
         sinphi = np.sin(phi)
         cosphi = np.cos(phi)

@@ -25,6 +25,7 @@ from .config_data import (
     CurveCorrectionRecord,
     curve_correction_record_to_nxdict,
 )
+from ..datautils.xrayutils.HKLVlieg import crystalAngles_singleArray
 from ..datautils.xrayutils.corrections import detector as detector_corrections
 from ..datautils.xrayutils.corrections.roi import roi_difference_variance
 
@@ -513,6 +514,58 @@ def integrate_stationary_scan(context, *, lines=None, geometry_provider=None):
         }
 
 
+def _stationary_rectangles(context, trajectories):
+    """Prepare moving ROI bounds in frame, region, intersection, axis, limit order."""
+    from .rocking_geometry import prepare_rocking_rectangles
+
+    selector = context.scanSelector
+    detector = context.ubcalc.detectorCal
+    shape = detector.detector.shape
+    xy = np.stack([trajectory[:, 6:8] for trajectory in trajectories], axis=1)
+    valid = np.stack([t[:, -1] for t in trajectories], axis=1).astype(bool)
+    frames, slots = valid.shape
+    center_method = getattr(context.intkey, "__func__", None)
+    bkg_method = getattr(context.bkgkeys, "__func__", None)
+    if center_method is not IntegrationContext.intkey or (
+        bkg_method is not IntegrationContext.bkgkeys
+    ):
+        # Custom contexts may use other region definitions than the GUI.
+        bounds = np.zeros((frames, 5, slots, 2, 2), dtype=np.int64)
+        centers = np.empty((frames, slots, 2, 2), dtype=np.int64)
+        for frame, slot in np.ndindex(frames, slots):
+            point = xy[frame, slot]
+            center = context.intkey(point)
+            centers[frame, slot] = [(s.start, s.stop) for s in center]
+            if valid[frame, slot]:
+                for i, region in enumerate((center, *context.bkgkeys(point))):
+                    bounds[frame, i, slot] = [(s.start, s.stop) for s in region]
+        return bounds, centers
+    xy = np.clip(xy.reshape(-1, 2), 0, shape[::-1])
+    # A missing Ewald intersection may be NaN. Its integration region is
+    # empty, and finite clipped bounds retain the legacy metadata for +/-inf.
+    xy[~valid.ravel() & ~np.all(np.isfinite(xy), axis=1)] = 0
+    sizes = np.array([selector.hsize.value(), selector.vsize.value()], dtype=int)
+    strips = [
+        getattr(selector, key).value() for key in ("left", "right", "top", "bottom")
+    ]
+    options = selector.roioptions.get_parameters()
+    exact = None
+    if (selector.scanstab.currentIndex() != 1
+            and (options["project_sample_size"] or options["detector_inclination"])):
+        exact = ROIutils.calc_corrections(
+            xy, detector, sizes, options if options["project_sample_size"] else None,
+            options["detector_inclination"], options["factor"],
+        )
+    bounds = prepare_rocking_rectangles(
+        xy, np.zeros(len(xy), dtype=np.intp), shape, sizes, strips, size_exact=exact,
+    )
+    bounds = bounds.reshape(5, frames, slots, 2, 2).swapaxes(0, 1)
+    # Stored ROI dimensions include clipped invalid positions.
+    centers = bounds[:, 0].copy()
+    np.copyto(bounds, 0, where=~valid[:, None, :, None, None])
+    return bounds, centers
+
+
 def _integrate_stationary_job(context, lines, geometry_provider):
     lines = normalize_lines(lines or [])
     if not lines or context.scanSelector.scanstab.currentIndex() == 1:
@@ -529,20 +582,9 @@ def _integrate_stationary_job(context, lines, geometry_provider):
             )
         )
     slots = 2 * len(lines)
-    rectangles = []
-    for frame in range(frame_count):
-        regions = [[] for _ in range(5)]
-        for pair in trajectories:
-            for trajectory in pair:
-                valid = bool(trajectory[frame, -1])
-                xy = trajectory[frame, 6:8] if valid else np.zeros(2)
-                keys = (context.intkey(xy), *context.bkgkeys(xy))
-                for index, key in enumerate(keys):
-                    bounds = [[part.start, part.stop] for part in key]
-                    regions[index].append(bounds if valid else [[0, 0], [0, 0]])
-        rectangles.append(
-            [np.ascontiguousarray(array, dtype=np.int64) for array in regions]
-        )
+    rectangles, centers = _stationary_rectangles(
+        context, [trajectory for pair in trajectories for trajectory in pair],
+    )
     first = rectangles[0]
     regions = {
         name: [_rectangle_key(rectangle) for rectangle in first[i]]
@@ -596,15 +638,6 @@ def _integrate_stationary_job(context, lines, geometry_provider):
     for index, line in enumerate(lines):
         _validate_context(context)
 
-        def counter_rows(index=index):
-            """Yield one line's S1/S2 counters in source-frame order."""
-            for frame in range(frame_count):
-                yield (
-                    frame,
-                    tuple(array[frame, 2 * index : 2 * index + 2]
-                          for array in arrays[:-1]),
-                )
-
         def save(data, description, line=line):
             """Attach the stable line ID before saving its ordinary results."""
             for key, value in data[context.activescanname]["measurement"].items():
@@ -614,10 +647,16 @@ def _integrate_stationary_job(context, lines, geometry_provider):
 
         result = _integrate_stationary_line(
             replace(context, _saveIntegrationResult=save),
-            counters=counter_rows(),
+            counters=tuple(
+                array[:, 2 * index : 2 * index + 2] for array in arrays[:-1]
+            ),
             geometry=trajectories[index],
             line=line,
             polarization_counters=arrays[-1][:, 2 * index : 2 * index + 2],
+            center_bounds=centers[:, 2 * index : 2 * index + 2],
+            frame_shape=getattr(
+                worker, "frame_shape", context.ubcalc.detectorCal.detector.shape
+            ),
         )
         if result["status"] != "success":
             result["completed_lines"] = completed
@@ -1324,9 +1363,8 @@ def _polarization_arm_factor(self, dc, row, column, row_size, column_size, alpha
     batches into one call instead of one per frame; evaluating the
     per-frame geometry separately for every frame of a mu scan with
     thousands of s points used to make the reduction take minutes. Only
-    when the region also changes frame to frame -- a stationary
-    integration tracking a rod across the detector -- is there no shared
-    region left to batch on, and this falls back to the per-frame loop.
+    when the region also changes frame to frame is the midpoint grid paired
+    separately with each frame, in bounded NumPy batches.
 
     The arm position comes from :meth:`getArmAngles`, so this shares its
     convention with every other arm consumer in the application: a scan
@@ -1408,6 +1446,10 @@ def _polarization_arm_factor(self, dc, row, column, row_size, column_size, alpha
             delta_arm.ravel(),
         ).reshape(row.shape)
 
+    if hasattr(dc, "polarizationAtPointPairs"):
+        return detector_corrections.paired_roi_arm_factors(
+            dc, row, column, row_size, column_size, alpha, gamma_arm, delta_arm)
+    # Custom detector adapters which only provide the original scalar API.
     factor = np.ones(row.shape, dtype=np.float64)
     for index in np.ndindex(*row.shape):
         factor[index] = detector_corrections.polarization_arm_correction(
@@ -1424,7 +1466,8 @@ def _polarization_arm_factor(self, dc, row, column, row_size, column_size, alpha
 
 
 def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
-                               polarization_counters=None):
+                               polarization_counters=None, center_bounds=None,
+                               frame_shape=None):
     """Integrate the active ROI workflow and save data to the database.
 
     The active tab in ``self.scanSelector.scanstab`` selects the
@@ -1463,25 +1506,26 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
        CLI-capable when scan, database, and ROI state are preconfigured.
     """
 
-    try:
-        image = self.fscan.get_raw_img(0)
-    except Exception:
-        logger.exception(
-            "Cannot perform stationary scan integration: no images found.",
-            extra={
-                "title": "Cannot integrate scan",
-                "description": "Cannot perform stationary scan integration: no images found.",  # noqa: E501
-                "show_dialog": False,
-                "dialog_level": logging.WARNING,
-                "parent": self.owner,
-            },
-        )
-        # print("no images found! %s" % e)
-        return {
-            "status": "error",
-            "message": "No image found in current scan",
-            "traceback": traceback.format_exc(),
-        }
+    if frame_shape is None:
+        try:
+            frame_shape = self.fscan.get_raw_img(0).img.shape
+        except Exception:
+            logger.exception(
+                "Cannot perform stationary scan integration: no images found.",
+                extra={
+                    "title": "Cannot integrate scan",
+                    "description": "Cannot perform stationary scan integration: no images found.",  # noqa: E501
+                    "show_dialog": False,
+                    "dialog_level": logging.WARNING,
+                    "parent": self.owner,
+                },
+            )
+            # print("no images found! %s" % e)
+            return {
+                "status": "error",
+                "message": "No image found in current scan",
+                "traceback": traceback.format_exc(),
+            }
     if not self.database.isOpen():
         logger.error(
             "Cannot perform stationary scan integration: no database available.",
@@ -1507,12 +1551,11 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
 
     vsize = int(self.scanSelector.vsize.value())
     hsize = int(self.scanSelector.hsize.value())
-    vsize * hsize  # as set in GUI, no corrections
 
     imgmask = None
 
-    if self.scanSelector.useMaskBox.isChecked():
-        imgmask = self.get_detector_mask(image.img.shape)
+    if counters is None and self.scanSelector.useMaskBox.isChecked():
+        imgmask = self.get_detector_mask(frame_shape)
         if imgmask is None:
             # GUI-only: compatibility path for direct private helper calls.
             if logger_utils.get_logging_context() == "gui":
@@ -1536,20 +1579,12 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     pixel_polarization = use_polarization and _polarization_mode(self) == "pixel"
     corr = use_solid_angle or use_polarization
 
-    # One definition of the per-pixel factors, shared with the rocking
-    # integration and the reciprocal-space reconstruction. It returns None
-    # when neither correction is enabled, so that the reconstruction can
-    # skip its multiplication; here the array of ones is required, because
-    # the branch below that rebuilds it runs only under HAS_ACCEL and the
-    # NumPy-only path would otherwise be handed None.
-    C_arr = detector_corrections.pixel_factors(
-        dc,
-        solid_angle=use_solid_angle,
-        polarization=pixel_polarization,
-    )
-    if C_arr is None:
-        C_arr = np.ones(dc.detector.shape, dtype=np.float64)
-    P_arr = detector_corrections.pixel_factors(dc, polarization=pixel_polarization)
+    # The shared multi-line worker has already accumulated both factor maps.
+    if counters is None:
+        C_arr = detector_corrections.pixel_factors(
+            dc, solid_angle=use_solid_angle, polarization=pixel_polarization
+        )
+        P_arr = detector_corrections.pixel_factors(dc, polarization=pixel_polarization)
 
     hkl_del_gam_s1, hkl_del_gam_s2 = (
         geometry if geometry is not None else self.getROIloc()
@@ -1578,12 +1613,6 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     bgpixel1_a = np.zeros_like(dataavail, dtype=np.float64)
     x_coord1_a = hkl_del_gam_1[:, 6]
     y_coord1_a = hkl_del_gam_1[:, 7]
-    roi_hsize1_a = np.full_like(dataavail, hsize, dtype=int)
-    roi_vsize1_a = np.full_like(dataavail, vsize, dtype=int)
-    roi_x_start1_a = np.zeros_like(dataavail, dtype=int)
-    roi_x_stop1_a = np.zeros_like(dataavail, dtype=int)
-    roi_y_start1_a = np.zeros_like(dataavail, dtype=int)
-    roi_y_stop1_a = np.zeros_like(dataavail, dtype=int)
 
     croi2_a = np.zeros_like(dataavail, dtype=np.float64)
     cpixel2_a = np.zeros_like(dataavail, dtype=np.float64)
@@ -1612,12 +1641,6 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
 
     x_coord2_a = hkl_del_gam_2[:, 6]
     y_coord2_a = hkl_del_gam_2[:, 7]
-    roi_hsize2_a = np.full_like(dataavail, hsize, dtype=int)
-    roi_vsize2_a = np.full_like(dataavail, vsize, dtype=int)
-    roi_x_start2_a = np.zeros_like(dataavail, dtype=int)
-    roi_x_stop2_a = np.zeros_like(dataavail, dtype=int)
-    roi_y_start2_a = np.zeros_like(dataavail, dtype=int)
-    roi_y_stop2_a = np.zeros_like(dataavail, dtype=int)
 
     progress = logger_utils.create_progress_logger(
         self.owner, len(self.fscan), "Integrating stationary scan"
@@ -1625,7 +1648,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
 
     has_bg_img = (
         self.background_image is not None
-        and self.background_image.shape == image.img.shape
+        and self.background_image.shape == frame_shape
     )
     roioptions = self.scanSelector.roioptions.get_parameters()
     use_fitted_background = bool(roioptions.get("fitted_background", False))
@@ -1636,7 +1659,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             "using summed background ROIs instead."
         )
     repair_enabled, repair, row_gaps, col_gaps = self._repair_config_for_image(
-        image.img.shape
+        frame_shape
     )
     use_roi_moments = HAS_ACCEL and (
         repair_enabled or (use_fitted_background and not has_bg_img)
@@ -1646,87 +1669,41 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         if use_roi_moments else None
     )
 
-    if imgmask is not None:
-        # A running job and its native geometry plans share one fixed mask.
-        mask = np.array(imgmask, dtype=bool, order="C", copy=True)
-    else:
-        mask = np.zeros(image.img.shape, dtype=bool)
     repair_plan = None
-    if corr:
-        C_arr = np.ascontiguousarray(C_arr, dtype=np.float64)
-    else:
-        C_arr = np.ones(image.img.shape, dtype=np.float64)
-    if not repair_enabled:
-        C_arr[mask] = 0.0
+    if counters is None:
+        if imgmask is not None:
+            mask = np.array(imgmask, dtype=bool, order="C", copy=True)
+        else:
+            mask = np.zeros(frame_shape, dtype=bool)
+        if C_arr is None:
+            C_arr = np.ones(frame_shape, dtype=np.float64)
+        else:
+            C_arr = np.array(C_arr, dtype=np.float64, order="C", copy=True)
+        if not repair_enabled:
+            C_arr[mask] = 0.0
 
-    for i in range(len(self.fscan)):
-        key = self.intkey(hkl_del_gam_1[i, 6:8])
-        croi_key = np.array([[key[0].start, key[0].stop], [key[1].start, key[1].stop]])
-        roi_hsize1_a[i] = int(np.abs(np.diff(croi_key[0])[0]))
-        roi_vsize1_a[i] = int(np.abs(np.diff(croi_key[1])[0]))
-        roi_x_start1_a[i], roi_x_stop1_a[i] = croi_key[0]
-        roi_y_start1_a[i], roi_y_stop1_a[i] = croi_key[1]
-        key = self.intkey(hkl_del_gam_2[i, 6:8])
-        croi_key = np.array([[key[0].start, key[0].stop], [key[1].start, key[1].stop]])
-        roi_hsize2_a[i] = int(np.abs(np.diff(croi_key[0])[0]))
-        roi_vsize2_a[i] = int(np.abs(np.diff(croi_key[1])[0]))
-        roi_x_start2_a[i], roi_x_stop2_a[i] = croi_key[0]
-        roi_y_start2_a[i], roi_y_stop2_a[i] = croi_key[1]
-
-    if HAS_ACCEL:
-        roi_lists_accel = []
-        for i in range(len(self.fscan)):
-            roi_lists = [[], [], [], [], []]
-            if hkl_del_gam_1[i, -1]:
-                key = self.intkey(hkl_del_gam_1[i, 6:8])
-                croi_key = np.array(
-                    [[key[0].start, key[0].stop], [key[1].start, key[1].stop]]
-                )
-                roi_lists[0].append(croi_key)  # center
-                bkgkey = self.bkgkeys(hkl_del_gam_1[i, 6:8])
-                for r, l in zip(bkgkey, roi_lists[1:]):  # noqa: E741
-                    l.append(
-                        np.array([[r[0].start, r[0].stop], [r[1].start, r[1].stop]])
-                    )
-            else:
-                [
-                    l.append(np.array([[0, 0], [0, 0]]))
-                    for l in roi_lists[1:]  # noqa: E741
-                ]  # will result in zeros, convert to np.nan later
-                roi_lists[0].append(np.array([[0, 0], [0, 0]]))
-            if hkl_del_gam_2[i, -1]:
-                key = self.intkey(hkl_del_gam_2[i, 6:8])
-                croi_key = np.array(
-                    [[key[0].start, key[0].stop], [key[1].start, key[1].stop]]
-                )
-                roi_lists[0].append(croi_key)  # center
-                bkgkey = self.bkgkeys(hkl_del_gam_2[i, 6:8])
-                for r, l in zip(bkgkey, roi_lists[1:]):  # noqa: E741
-                    l.append(
-                        np.array([[r[0].start, r[0].stop], [r[1].start, r[1].stop]])
-                    )
-            else:
-                [
-                    l.append(np.array([[0, 0], [0, 0]]))
-                    for l in roi_lists[1:]  # noqa: E741
-                ]  # will result in zeros, convert to np.nan later
-                roi_lists[0].append(np.array([[0, 0], [0, 0]]))
-            roi_lists = [
-                np.ascontiguousarray(np.stack(l), dtype=np.int64)
-                for l in roi_lists  # noqa: E741
-            ]
-            roi_lists_accel.append(roi_lists)
-        if repair_enabled and counters is None:
-            repair_plan = _repair_moment_plan(
-                mask, row_gaps, col_gaps, repair,
-                (frame[0] for frame in roi_lists_accel),
-            )
+    if center_bounds is None:
+        roi_lists_accel, center_bounds = _stationary_rectangles(
+            self, (hkl_del_gam_1, hkl_del_gam_2)
+        )
+    roi_x_start1_a, roi_x_stop1_a = center_bounds[:, 0, 0].T
+    roi_y_start1_a, roi_y_stop1_a = center_bounds[:, 0, 1].T
+    roi_x_start2_a, roi_x_stop2_a = center_bounds[:, 1, 0].T
+    roi_y_start2_a, roi_y_stop2_a = center_bounds[:, 1, 1].T
+    roi_hsize1_a = roi_x_stop1_a - roi_x_start1_a
+    roi_vsize1_a = roi_y_stop1_a - roi_y_start1_a
+    roi_hsize2_a = roi_x_stop2_a - roi_x_start2_a
+    roi_vsize2_a = roi_y_stop2_a - roi_y_start2_a
+    if HAS_ACCEL and repair_enabled and counters is None:
+        repair_plan = _repair_moment_plan(
+            mask, row_gaps, col_gaps, repair, roi_lists_accel[:, 0]
+        )
 
     if counters is None:
         if HAS_ACCEL:
             if (
                 self.background_image is not None
-                and self.background_image.shape == image.img.shape
+                and self.background_image.shape == frame_shape
             ):
                 if use_fitted_background:
                     logger.warning(
@@ -1862,7 +1839,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         else:  # not HAS_ACCEL
             if (
                 self.background_image is not None
-                and self.background_image.shape == image.img.shape
+                and self.background_image.shape == frame_shape
             ):
                 has_bg_img = True
                 background_image = self.background_image.astype(
@@ -1897,8 +1874,11 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
                             range(2), [hkl_del_gam_1, hkl_del_gam_2]
                         ):
                             if hkl_del_gam_current[i, -1]:
-                                key = self.intkey(hkl_del_gam_current[i, 6:8])
-                                bkgkey = self.bkgkeys(hkl_del_gam_current[i, 6:8])
+                                key = _rectangle_key(roi_lists_accel[i, 0, intersect])
+                                bkgkey = [
+                                    _rectangle_key(r[intersect])
+                                    for r in roi_lists_accel[i, 1:]
+                                ]
 
                                 all_counters[intersect, 0] = np.nansum(image[key[::-1]])
                                 Carr_counters[intersect, 0] = np.nansum(
@@ -1957,8 +1937,11 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
                             range(2), [hkl_del_gam_1, hkl_del_gam_2]
                         ):
                             if hkl_del_gam_current[i, -1]:
-                                key = self.intkey(hkl_del_gam_current[i, 6:8])
-                                bkgkey = self.bkgkeys(hkl_del_gam_current[i, 6:8])
+                                key = _rectangle_key(roi_lists_accel[i, 0, intersect])
+                                bkgkey = [
+                                    _rectangle_key(r[intersect])
+                                    for r in roi_lists_accel[i, 1:]
+                                ]
 
                                 all_counters[intersect, 0] = np.nansum(image[key[::-1]])
                                 Carr_counters[intersect, 0] = np.nansum(
@@ -1997,16 +1980,16 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             result = image_worker(i)
             for intersect, trajectory in enumerate((hkl_del_gam_1, hkl_del_gam_2)):
                 if trajectory[i, -1]:
-                    coordinates = trajectory[i, 6:8]
                     polarization_counters[i, intersect] = polarization_count(
-                        self.intkey(coordinates), self.bkgkeys(coordinates)
+                        _rectangle_key(roi_lists_accel[i, 0, intersect]),
+                        [_rectangle_key(r[intersect]) for r in roi_lists_accel[i, 1:]],
                     )
             return result
 
     cancelled = False
     try:
         results = (
-            counters
+            ((slice(None), counters),)
             if counters is not None
             else _bounded_results(
                 sumImage,
@@ -2025,14 +2008,14 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
                     result = result[:3 if has_bg_img else 2]
                 if has_bg_img:
                     all_counters, Carr_counters, BgImg_counters = result
-                    bgimg_croi1_a[i] = BgImg_counters[0, 0]
-                    bgimg_cpixel1_a[i] = BgImg_counters[0, 1]
-                    bgimg_bgroi1_a[i] = BgImg_counters[0, 2]
-                    bgimg_bgpixel1_a[i] = BgImg_counters[0, 3]
-                    bgimg_croi2_a[i] = BgImg_counters[1, 0]
-                    bgimg_cpixel2_a[i] = BgImg_counters[1, 1]
-                    bgimg_bgroi2_a[i] = BgImg_counters[1, 2]
-                    bgimg_bgpixel2_a[i] = BgImg_counters[1, 3]
+                    bgimg_croi1_a[i] = BgImg_counters[..., 0, 0]
+                    bgimg_cpixel1_a[i] = BgImg_counters[..., 0, 1]
+                    bgimg_bgroi1_a[i] = BgImg_counters[..., 0, 2]
+                    bgimg_bgpixel1_a[i] = BgImg_counters[..., 0, 3]
+                    bgimg_croi2_a[i] = BgImg_counters[..., 1, 0]
+                    bgimg_cpixel2_a[i] = BgImg_counters[..., 1, 1]
+                    bgimg_bgroi2_a[i] = BgImg_counters[..., 1, 2]
+                    bgimg_bgpixel2_a[i] = BgImg_counters[..., 1, 3]
 
                 else:
                     all_counters, Carr_counters = result
@@ -2045,25 +2028,27 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
                     bgimg_bgroi2_a[i] = 0.0
                     bgimg_bgpixel2_a[i] = 0.0
 
-                croi1_a[i] = all_counters[0, 0]
-                cpixel1_a[i] = all_counters[0, 1]
-                bgroi1_a[i] = all_counters[0, 2]
-                bgpixel1_a[i] = all_counters[0, 3]
-                croi2_a[i] = all_counters[1, 0]
-                cpixel2_a[i] = all_counters[1, 1]
-                bgroi2_a[i] = all_counters[1, 2]
-                bgpixel2_a[i] = all_counters[1, 3]
+                croi1_a[i] = all_counters[..., 0, 0]
+                cpixel1_a[i] = all_counters[..., 0, 1]
+                bgroi1_a[i] = all_counters[..., 0, 2]
+                bgpixel1_a[i] = all_counters[..., 0, 3]
+                croi2_a[i] = all_counters[..., 1, 0]
+                cpixel2_a[i] = all_counters[..., 1, 1]
+                bgroi2_a[i] = all_counters[..., 1, 2]
+                bgpixel2_a[i] = all_counters[..., 1, 3]
 
-                Corr_croi1_a[i] = Carr_counters[0, 0]
-                Corr_cpixel1_a[i] = Carr_counters[0, 1]
-                Corr_bgroi1_a[i] = Carr_counters[0, 2]
-                Corr_bgpixel1_a[i] = Carr_counters[0, 3]
-                Corr_croi2_a[i] = Carr_counters[1, 0]
-                Corr_cpixel2_a[i] = Carr_counters[1, 1]
-                Corr_bgroi2_a[i] = Carr_counters[1, 2]
-                Corr_bgpixel2_a[i] = Carr_counters[1, 3]
-                progress.update(i + 1)
+                Corr_croi1_a[i] = Carr_counters[..., 0, 0]
+                Corr_cpixel1_a[i] = Carr_counters[..., 0, 1]
+                Corr_bgroi1_a[i] = Carr_counters[..., 0, 2]
+                Corr_bgpixel1_a[i] = Carr_counters[..., 0, 3]
+                Corr_croi2_a[i] = Carr_counters[..., 1, 0]
+                Corr_cpixel2_a[i] = Carr_counters[..., 1, 1]
+                Corr_bgroi2_a[i] = Carr_counters[..., 1, 2]
+                Corr_bgpixel2_a[i] = Carr_counters[..., 1, 3]
+                progress.update(nodatapoints if counters is not None else i + 1)
             except Exception:
+                if counters is not None:
+                    raise
                 logger.warning("Cannot read image:\n%s", traceback.format_exc())
             if progress.wasCanceled():
                 cancelled = True
@@ -3246,6 +3231,7 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
                 )
             return (*result, polarization)
 
+        sumImage.frame_shape = image.img.shape
         return sumImage, None, None
     # Fixed rocking ROIs share these factors across all frames.
     polarization_counters = np.array([
@@ -3382,6 +3368,12 @@ def _assemble_rocking_tile(
             fields[key] = values.T
     fields.update(_rocking_peak_fields(refldict, roi_count))
     croibg1_bgimg_a = croibg1_bgimg_err_a = None
+    arm_factors = None
+    if use_polarization and hasattr(dc, "armAtReference"):
+        arm_factors = detector_corrections.rocking_polarization_factors(
+            dc, fields["y"], fields["x"], fields["vsize"], fields["hsize"],
+            mu, gamma_arm, delta_arm, center=_polarization_mode(self) == "center",
+        )
     for d in range(croi1_all.shape[1]):
         if frame_ids is not None:
             croibg1_bgimg_a = croibg1_bgimg_err_a = None
@@ -3482,8 +3474,10 @@ def _assemble_rocking_tile(
 
         base_croibg1 = np.asarray(croibg1_a, dtype=np.float64).copy()
         base_croibg1_err = np.asarray(croibg1_err_a, dtype=np.float64).copy()
-        pol_arm1 = np.ones_like(base_croibg1)
-        if use_polarization:
+        if arm_factors is not None:
+            pol_arm1 = arm_factors[d]
+        elif use_polarization:
+            # Third-party detector adapters may expose only the scalar API.
             # Corr1 carries the polarization of the calibrated geometry;
             # move it onto the arm position of each frame (finding F5).
             # Exactly 1 for a detector whose arm does not move.
@@ -3500,6 +3494,8 @@ def _assemble_rocking_tile(
                 fields["hsize"][d],
                 mu,
             )
+        else:
+            pol_arm1 = 1.0
 
         (
             croibg1_a,
@@ -3720,7 +3716,6 @@ def fixed_roi_geometry(self, xy, **kwargs):
     if self.fscan is None:
         raise Exception("No scan loaded!")
     mu, om = self.getMuOm()
-    # mu_cryst = HKLVlieg.crystalAngles_singleArray(mu, self.ubcalc.n)
 
     if "mask" in kwargs:
         mask = kwargs["mask"]
@@ -3741,55 +3736,77 @@ def fixed_roi_geometry(self, xy, **kwargs):
     mu_frames = mu_frames[selection]
     om = np.broadcast_to(np.asarray(om), (source_count,))[selection]
     axis = np.broadcast_to(self.fscan.axis, (source_count,))[selection]
-    count = len(om)
-    if frame_ids is None:
-        arm_groups = self.armFrameGroups(source_count)
-    else:
+    xy = np.asarray(xy)
+    result = np.empty((len(xy), len(om), 6), dtype=np.float64)
+    if not result.size:
+        return result
+    if hasattr(self, "getArmAngles") and self.getArmAngles is not None:
         gamma_arm, delta_arm = self.getArmAngles()
-        arms = np.stack(
-            (np.broadcast_to(gamma_arm, (source_count,))[selection],
-             np.broadcast_to(delta_arm, (source_count,))[selection]), axis=1,
-        )
-        positions, inverse = np.unique(arms, axis=0, return_inverse=True)
-        if len(positions) == 1:
-            arm_groups = [(slice(None), *positions[0])]
-        else:
-            order = np.argsort(inverse, kind="stable")
-            groups = np.split(order, np.cumsum(np.bincount(inverse))[:-1])
-            arm_groups = [(indices, *pair) for indices, pair in zip(groups, positions)]
+        gamma_arm = np.broadcast_to(gamma_arm, (source_count,))[selection]
+        delta_arm = np.broadcast_to(delta_arm, (source_count,))[selection]
+    else:
+        # Older callers supplied only the group-to-frame mapping.
+        gamma_arm, delta_arm = np.empty(source_count), np.empty(source_count)
+        for indices, ga, da in self.armFrameGroups(source_count):
+            gamma_arm[indices], delta_arm[indices] = ga, da
+        gamma_arm, delta_arm = gamma_arm[selection], delta_arm[selection]
+    chi, phi = self.ubcalc.chi, self.ubcalc.phi
+    if np.size(chi) > 1:
+        chi = np.broadcast_to(chi, (source_count,))[selection]
+    if np.size(phi) > 1:
+        phi = np.broadcast_to(phi, (source_count,))[selection]
+    alpha = crystalAngles_singleArray(mu_frames, self.ubcalc.n)
+    # Direct API callers can request the entire dense scan. Bound conversion
+    # temporaries independently of its output size, just as the writer tiles do.
+    tile_rows = max(1, 65536 // len(om))
+    for begin in range(0, len(xy), tile_rows):
+        part = slice(begin, begin + tile_rows)
+        _fixed_roi_geometry_tile(self.ubcalc, result[part], xy[part], mu_frames,
+                                 alpha, om, chi, phi, gamma_arm, delta_arm)
+    result[..., 5] = axis
+    return result
 
-    hkl_del_gam = np.empty((xy.shape[0], count, 6), dtype=np.float64)
-    for i, xy_i in enumerate(xy):
-        # The detector pixel and arm are fixed within each arm group. Compute
-        # its laboratory direction once; crystalAnglesPoint broadcasts that
-        # direction against the per-frame incidence/refraction calculation.
-        x = np.asarray([xy_i[0]])
-        y = np.asarray([xy_i[1]])
-        gamma = np.empty(count, dtype=np.float64)
-        delta = np.empty(count, dtype=np.float64)
-        alpha = np.empty(count, dtype=np.float64)
-        for selection, gamma_arm, delta_arm in arm_groups:
-            gamma_s, delta_s, alpha_s = self.ubcalc.detectorCal.crystalAnglesPoint(
-                y,
-                x,
-                mu_frames[selection],
-                self.ubcalc.n,
-                gamma_arm,
-                delta_arm,
+
+def _fixed_roi_geometry_tile(ubcalc, result, xy, mu, alpha, omega, chi, phi, ga, da):
+    detector = ubcalc.detectorCal
+    shape = result.shape[:2]
+    if hasattr(detector, "surfaceAnglesPointFrames"):
+        gamma, delta = detector.surfaceAnglesPointFrames(xy[:, 1], xy[:, 0], mu, ga, da)
+        gamma = crystalAngles_singleArray(gamma.T, ubcalc.n)
+        delta = delta.T
+    else:
+        # Custom detector calibrations can implement only the old API.
+        positions, inverse = np.unique(
+            np.column_stack((ga, da)), axis=0, return_inverse=True
+        )
+        gamma, delta, alpha = np.empty(shape), np.empty(shape), np.empty(shape)
+        for group, (g, d) in enumerate(positions):
+            take = inverse == group
+            g_cr, d_cr, a_cr = detector.crystalAnglesPoint(
+                xy[:, 1], xy[:, 0], mu[take, None], ubcalc.n, g, d
             )
-            gamma[selection] = gamma_s
-            delta[selection] = delta_s
-            alpha[selection] = alpha_s
+            group_frames = np.count_nonzero(take)
+            group_shape = (group_frames, len(xy))
+            gamma[:, take] = np.broadcast_to(g_cr, group_shape).T
+            delta[:, take] = np.broadcast_to(d_cr, group_shape).T
+            a_cr = np.asarray(a_cr)
+            if a_cr.shape == (group_frames,):
+                a_cr = a_cr[:, None]
+            alpha[:, take] = np.broadcast_to(a_cr, group_shape).T
 
-        # anglesToHkl uses a scalar rotation matrix for one orientation.
-        omega = om[0] if count == 1 else om
-        hkl = self.ubcalc.angles.anglesToHkl(
-            alpha, delta, gamma, omega, self.ubcalc.chi, self.ubcalc.phi
-        )
-        # for i in range(len(self.fscan)):
+    # anglesToHkl takes paired vectors. ROI-major order keeps each ROI's
+    # acquisition frame and orientation aligned, including repeated selections.
+    def frame_vector(values):
+        return np.broadcast_to(values, shape).ravel()
 
-        hkl_del_gam[i, :, :3] = np.array(hkl).T
-        hkl_del_gam[i, :, 3] = delta
-        hkl_del_gam[i, :, 4] = gamma
-        hkl_del_gam[i, :, 5] = axis
-    return hkl_del_gam
+    hkl = ubcalc.angles.anglesToHkl(
+        frame_vector(alpha),
+        delta.ravel(),
+        gamma.ravel(),
+        frame_vector(omega),
+        frame_vector(chi) if np.size(chi) > 1 else chi,
+        frame_vector(phi) if np.size(phi) > 1 else phi,
+    )
+    result[..., :3] = np.stack(hkl, axis=-1).reshape((*shape, 3))
+    result[..., 3] = delta
+    result[..., 4] = gamma

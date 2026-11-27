@@ -302,7 +302,9 @@ def _prepare_kernel(ctx, rect, schedule, budget, job_costs):
         bytes_per_curve=1280 * len(ctx.fscan),
         finalize_bytes=job_costs.finalize_bytes
         + 512 * len(ctx.fscan)
-        + (2**20 if settings["footprint"] else 0),
+        + (2**20 if settings["footprint"] else 0)
+        + (si.detector_corrections.ROCKING_POLARIZATION_WORKSPACE_BYTES
+           if settings["polarization"] else 0),
     )
     model = (
         "median_poisson_neighborhood_plugin_v1"

@@ -263,6 +263,163 @@ def roi_mean_inverse_polarization(
     return float(np.mean(1.0 / np.asarray(polarization, dtype=np.float64)))
 
 
+# Bound midpoint quadrature temporaries independently of the number of
+# curves, frames and distinct arm settings in a scan.
+_ROCKING_SAMPLE_LIMIT = 4096
+ROCKING_POLARIZATION_WORKSPACE_BYTES = 512 * _ROCKING_SAMPLE_LIMIT
+
+
+def _rocking_midpoints(rows, columns, heights, widths, samples):
+    """Pack the existing midpoint rule for differently sized ROI rectangles."""
+    ny = np.clip(np.rint(heights), 1, samples).astype(np.intp)
+    nx = np.clip(np.rint(widths), 1, samples).astype(np.intp)
+    counts = ny * nx
+    starts = np.cumsum(counts) - counts
+    roi = np.repeat(np.arange(len(rows)), counts)
+    local = np.arange(roi.size) - starts[roi]
+    y = rows[roi] + ((local // nx[roi] + 0.5) / ny[roi] - 0.5) * heights[roi]
+    x = columns[roi] + ((local % nx[roi] + 0.5) / nx[roi] - 0.5) * widths[roi]
+    return y, x, starts, counts
+
+
+def _midpoint_roi_block(heights, widths, valid, samples):
+    """Bound a batch by the largest sampled footprint on each pixel axis."""
+    ny = int(np.clip(np.rint(np.max(heights, where=valid, initial=1)), 1, samples))
+    nx = int(np.clip(np.rint(np.max(widths, where=valid, initial=1)), 1, samples))
+    return max(1, _ROCKING_SAMPLE_LIMIT // (ny * nx))
+
+
+def rocking_polarization_factors(
+    detector,
+    rows,
+    columns,
+    heights,
+    widths,
+    alpha,
+    gamma_arm,
+    delta_arm,
+    *,
+    center=False,
+    samples=17,
+):
+    """Return polarization factors for fixed ROIs crossed with selected frames.
+
+    Pixel coordinates use pyFAI row/column order. Incidence and both primary
+    beam arm angles are in radians. Pixel mode returns the actual/calibrated
+    ratio of mean inverse polarization. Center mode returns absolute inverse
+    polarization at the ROI center. Output has shape (ROI, frame).
+    The sample count caps the midpoint grid along each pixel direction.
+    """
+    alpha, gamma_arm, delta_arm = np.broadcast_arrays(
+        np.atleast_1d(alpha), gamma_arm, delta_arm
+    )
+    rows, columns, heights, widths = np.broadcast_arrays(
+        np.atleast_1d(rows), columns, heights, widths
+    )
+    if rows.ndim != 1 or alpha.ndim != 1:
+        raise ValueError("Expected one-dimensional ROI and frame vectors")
+    result = np.ones((len(rows), alpha.size))
+    frames = np.flatnonzero(
+        np.isfinite(alpha) & np.isfinite(gamma_arm) & np.isfinite(delta_arm)
+    )
+    if not center and frames.size and hasattr(detector, "armAtReference"):
+        frames = frames[~detector.armAtReference(gamma_arm[frames], delta_arm[frames])]
+    if not len(frames):
+        return result
+    valid = (
+        np.isfinite(rows)
+        & np.isfinite(columns)
+        & np.isfinite(heights)
+        & np.isfinite(widths)
+    )
+    usable = np.flatnonzero(valid)
+    states, which = np.unique(
+        np.column_stack((alpha[frames], gamma_arm[frames], delta_arm[frames])),
+        axis=0,
+        return_inverse=True,
+    )
+    incidence, at_incidence = np.unique(states[:, 0], return_inverse=True)
+    samples = 1 if center else int(samples)
+    if samples < 1:
+        raise ValueError("Expected at least one polarization sample per dimension")
+    roi_block = _midpoint_roi_block(heights, widths, valid, samples)
+    # Only tile boundaries are iterated. Every quadrature point, ROI and
+    # frame within a tile is evaluated by array operations.
+    for begin in range(0, len(usable), roi_block):
+        ids = usable[begin : begin + roi_block]
+        y, x, starts, counts = _rocking_midpoints(
+            rows[ids],
+            columns[ids],
+            np.maximum(heights[ids], 1),
+            np.maximum(widths[ids], 1),
+            samples,
+        )
+        block = max(1, _ROCKING_SAMPLE_LIMIT // len(y))
+        if not center:
+            home = np.empty((len(incidence), len(ids)))
+            for first in range(0, len(incidence), block):
+                part = slice(first, first + block)
+                values = detector.polarizationAtPoints(y, x, incidence[part, None])
+                home[part] = np.add.reduceat(1.0 / values, starts, axis=1) / counts
+        factors = np.empty((len(states), len(ids)))
+        for first in range(0, len(states), block):
+            part = slice(first, first + block)
+            values = detector.polarizationAtPointsFrames(y, x, *states[part].T)
+            factors[part] = np.add.reduceat(1.0 / values, starts, axis=1) / counts
+            if not center:
+                factors[part] /= home[at_incidence[part]]
+        result[np.ix_(ids, frames)] = factors[which].T
+    return result
+
+
+def paired_roi_arm_factors(
+    detector, row, column, height, width, alpha, gamma_arm, delta_arm
+):
+    """Actual/calibrated pixel-mode ratio for paired moving ROIs and frames.
+
+    Positions and sizes are in pixels, incidence and arm angles in radians.
+    """
+    row, column, height, width, alpha, gamma_arm, delta_arm = np.broadcast_arrays(
+        row, column, height, width, alpha, gamma_arm, delta_arm
+    )
+    result = np.ones(row.shape)
+    valid = (
+        np.isfinite(row)
+        & np.isfinite(column)
+        & np.isfinite(height)
+        & np.isfinite(width)
+        & np.isfinite(alpha)
+        & np.isfinite(gamma_arm)
+        & np.isfinite(delta_arm)
+    )
+    ga, da = gamma_arm.flat, delta_arm.flat
+    indices = np.flatnonzero(valid)
+    if indices.size and hasattr(detector, "armAtReference"):
+        indices = indices[~detector.armAtReference(ga[indices], da[indices])]
+    if not indices.size:
+        return result
+    block = _midpoint_roi_block(height, width, valid, 17)
+    for begin in range(0, len(indices), block):
+        ids = indices[begin : begin + block]
+        y, x, starts, counts = _rocking_midpoints(
+            row.flat[ids],
+            column.flat[ids],
+            height.flat[ids],
+            width.flat[ids],
+            17,
+        )
+        frame = np.repeat(ids, counts)
+        incidence = alpha.flat[frame]
+        home = detector.polarizationAtPoints(y, x, incidence)
+        actual = detector.polarizationAtPointPairs(
+            y, x, incidence, ga[frame], da[frame]
+        )
+        result.flat[ids] = np.add.reduceat(1.0 / actual, starts) / np.add.reduceat(
+            1.0 / home, starts
+        )
+    return result
+
+
 def roi_center_inverse_polarization(detector, row, column, alpha,
                                     gamma_arm, delta_arm):
     """Evaluate ``1/P`` at each ROI center and its actual detector arm position.
@@ -290,6 +447,9 @@ def roi_center_inverse_polarization(detector, row, column, alpha,
             alpha[valid], gamma_arm[valid], delta_arm[valid],
         )
         result[valid] = 1.0 / np.asarray(polarization)[:, 0]
+    elif hasattr(detector, "polarizationAtPointPairs"):
+        result[valid] = 1. / detector.polarizationAtPointPairs(
+            row[valid], column[valid], alpha[valid], gamma_arm[valid], delta_arm[valid])
     else:
         for index in zip(*np.nonzero(valid)):
             result[index] = 1.0 / float(np.asarray(detector.polarizationAtPoints(
@@ -360,6 +520,12 @@ def polarization_arm_correction(
         for value in (row, column, row_size, column_size, alpha)
     ):
         return 1.0
+    if gamma_arm is None and delta_arm is None:
+        return 1.0
+    if (gamma_arm is not None and delta_arm is not None
+            and hasattr(detector, "armAtReference")
+            and detector.armAtReference(gamma_arm, delta_arm)):
+        return 1.0
     at_home = roi_mean_inverse_polarization(
         detector, row, column, row_size, column_size, alpha, samples=samples
     )
@@ -406,8 +572,8 @@ def polarization_arm_correction_frames(
     :param float row: Region centre row, in pixels along pyFAI dimension 1.
         A single region, shared by every frame -- unlike
         :func:`polarization_arm_correction`, this does not accept a region
-        that also moves frame to frame; use that function in a loop for such
-        a scan instead.
+        that also moves frame to frame. See paired_roi_arm_factors for
+        a moving region.
     :param float column: Region centre column, in pixels along pyFAI
         dimension 2.
     :param float row_size: Region height in pixels.
@@ -431,43 +597,7 @@ def polarization_arm_correction_frames(
         np.asarray(gamma_arm, dtype=np.float64),
         np.asarray(delta_arm, dtype=np.float64),
     )
-    out = np.ones(alpha.shape, dtype=np.float64)
-    if not np.isfinite(float(row)) or not np.isfinite(float(column)):
-        return out
-
-    # Non-finite frames are skipped rather than computed and masked, so they
-    # cannot raise a spurious warning from evaluating trigonometry on a NaN
-    # or infinite arm angle; see roi_mean_inverse_solid_angle for the same
-    # pattern. They stay at the neutral 1.0 already in `out`.
-    defined = np.isfinite(alpha) & np.isfinite(gamma_arm) & np.isfinite(delta_arm)
-    if not np.any(defined):
-        return out
-
-    rows, columns = _roi_sample_grid(
-        float(row), float(column), float(row_size), float(column_size), samples
-    )
-    grid_rows, grid_columns = np.meshgrid(rows, columns, indexing="ij")
-    grid_rows = np.ascontiguousarray(grid_rows.ravel())
-    grid_columns = np.ascontiguousarray(grid_columns.ravel())
-
-    alpha_defined = alpha[defined]
-    at_home = np.mean(
-        1.0
-        / detector.polarizationAtPoints(
-            grid_rows[None, :], grid_columns[None, :], alpha_defined[:, None]
-        ),
-        axis=-1,
-    )
-    at_arm = np.mean(
-        1.0
-        / detector.polarizationAtPointsFrames(
-            grid_rows,
-            grid_columns,
-            alpha_defined,
-            gamma_arm[defined],
-            delta_arm[defined],
-        ),
-        axis=-1,
-    )
-    out[defined] = at_arm / at_home
-    return out
+    return rocking_polarization_factors(
+        detector, row, column, row_size, column_size,
+        alpha.ravel(), gamma_arm.ravel(), delta_arm.ravel(), samples=samples,
+    ).reshape(alpha.shape)

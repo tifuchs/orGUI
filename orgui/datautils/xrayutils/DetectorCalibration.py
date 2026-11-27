@@ -126,6 +126,13 @@ def azimuthRelabel(deltaChi):
     )
 
 
+def _surfaceFromPrimary(gamma_p, delta_p, alpha):
+    gamma = np.arcsin(np.cos(alpha) * np.sin(gamma_p)
+                      - np.sin(alpha) * np.cos(delta_p) * np.cos(gamma_p))
+    delta = np.arcsin(np.sin(delta_p) * np.cos(gamma_p) / np.cos(gamma))
+    return gamma, delta
+
+
 def _primBeamFromTthAzimuth(tth, azimuth):
     """Laboratory-frame ``(gamma_p, delta_p)`` from pyFAI scattering angles.
 
@@ -349,6 +356,16 @@ class Detector2D_SXRD(geometry.Geometry):
         :rtype: numpy.ndarray
         """
         return self._R_arm_reference.copy()
+
+    def armAtReference(self, gamma_arm, delta_arm):
+        """Test whether primary-beam arm angles (rad) match the calibration."""
+        gamma, delta = np.broadcast_arrays(gamma_arm, delta_arm)
+        rotation = armRotation(gamma.ravel(), delta.ravel())
+        # Compare rotations, including a calibrated nonzero arm and angle wraps.
+        return np.all(
+            np.abs(rotation - self._R_arm_reference) <= 8 * np.finfo(float).eps,
+            axis=(-2, -1),
+        ).reshape(gamma.shape)
 
     def _armRelative(self, gamma_arm, delta_arm):
         """Rotation from the calibrated arm position to the requested one.
@@ -626,6 +643,32 @@ class Detector2D_SXRD(geometry.Geometry):
         p_ver = 1.0 - rotated_vertical**2
         return fraction * p_hor + (1.0 - fraction) * p_ver
 
+    def polarizationAtPointPairs(self, rows, columns, alpha, gamma_arm, delta_arm):
+        """Pair pixels with their own incidence and primary-beam arm angles (rad)."""
+        rows, columns, alpha, gamma_arm, delta_arm = np.broadcast_arrays(
+            rows, columns, alpha, gamma_arm, delta_arm
+        )
+        try:
+            gamma, delta = self.surfaceAnglesPointPairs(
+                rows, columns, alpha, gamma_arm, delta_arm
+            )
+        except NotImplementedError:
+            # Let pyFAI handle special orientations and configured parallax.
+            positions, inverse = np.unique(
+                np.column_stack((gamma_arm.ravel(), delta_arm.ravel())),
+                axis=0,
+                return_inverse=True,
+            )
+            inverse = inverse.reshape(alpha.shape)
+            gamma = np.empty_like(alpha, dtype=float)
+            delta = np.empty_like(gamma)
+            for group, (ga, da) in enumerate(positions):
+                take = inverse == group
+                gamma[take], delta[take] = self.surfaceAnglesPoint(
+                    rows[take], columns[take], alpha[take], ga, da
+                )
+        return self._polarizationFromSurfaceAngles(alpha, gamma, delta)
+
     def polarizationAtPointsFrames(self, x, y, alpha_i, gamma_arm, delta_arm):
         r"""Polarization correction of one set of points, at many arm positions.
 
@@ -655,16 +698,53 @@ class Detector2D_SXRD(geometry.Geometry):
             ``(n_frames,) + numpy.shape(x)``.
         :rtype: numpy.ndarray
         """
-        alpha_i = np.asarray(alpha_i, dtype=np.float64)
-        tth, azimuth = self._tthAzimuthAtArms(x, y, gamma_arm, delta_arm)
-        gamma_p, delta_p = _primBeamFromTthAzimuth(tth, azimuth)
-        alpha = alpha_i.reshape(alpha_i.shape + (1,) * (gamma_p.ndim - 1))
-        gamma = np.arcsin(
-            np.cos(alpha) * np.sin(gamma_p)
-            - np.sin(alpha) * np.cos(delta_p) * np.cos(gamma_p)
+        gamma, delta = self.surfaceAnglesPointFrames(
+            x, y, alpha_i, gamma_arm, delta_arm
         )
-        delta = np.arcsin(np.sin(delta_p) * np.cos(gamma_p) / np.cos(gamma))
+        alpha = np.asarray(alpha_i).reshape((-1,) + (1,) * (gamma.ndim - 1))
         return self._polarizationFromSurfaceAngles(alpha, gamma, delta)
+
+    def surfaceAnglesPointFrames(self, x, y, alpha_i, gamma_arm, delta_arm):
+        """Return surface gamma and delta (rad) at fixed pixels for each measured frame.
+
+        Pixel rows and columns are shared by all frames. Incidence and both
+        primary-beam arm angles are frame vectors in radian. The leading
+        result dimension is the frame, followed by the pixel dimensions.
+        """
+        x, y = np.broadcast_arrays(x, y)
+        alpha_i, gamma_arm, delta_arm = np.broadcast_arrays(
+            np.atleast_1d(alpha_i), np.atleast_1d(gamma_arm), np.atleast_1d(delta_arm)
+        )
+        if alpha_i.ndim != 1:
+            raise ValueError("Expected scalar or one-dimensional frame angles")
+        shape = (len(alpha_i),) + x.shape
+        if not len(alpha_i) or not x.size:
+            return np.empty(shape), np.empty(shape)
+        x = np.ascontiguousarray(x.ravel(), dtype=float)
+        y = np.ascontiguousarray(y.ravel(), dtype=float)
+        alpha = alpha_i[:, None]
+        if np.all(gamma_arm == gamma_arm[0]) and np.all(delta_arm == delta_arm[0]):
+            gamma, delta = self.surfaceAnglesPoint(
+                x, y, alpha, gamma_arm[0], delta_arm[0]
+            )
+        elif self._parallax is not None or self.detector.orientation not in (0, 3):
+            # These geometries require pyFAI's scalar arm parameterization.
+            # Each call handles every pixel and all visits to that arm.
+            positions, inverse = np.unique(
+                np.column_stack((gamma_arm, delta_arm)), axis=0, return_inverse=True
+            )
+            gamma = np.empty((len(alpha), len(x)))
+            delta = np.empty_like(gamma)
+            for group, (ga, da) in enumerate(positions):
+                take = inverse == group
+                gamma[take], delta[take] = self.surfaceAnglesPoint(
+                    x, y, alpha[take], ga, da
+                )
+        else:
+            tth, azimuth = self._tthAzimuthAtArms(x, y, gamma_arm, delta_arm)
+            gamma_p, delta_p = _primBeamFromTthAzimuth(tth, azimuth)
+            gamma, delta = _surfaceFromPrimary(gamma_p, delta_p, alpha)
+        return gamma.reshape(shape), delta.reshape(shape)
 
     def polarizationArray(self, shape=None):
         r"""Polarization correction of every detector pixel.
@@ -853,10 +933,7 @@ class Detector2D_SXRD(geometry.Geometry):
         # angle decomposition exists only so a *scalar* param can be handed
         # back to it. Skipping that here is what makes this batchable; see
         # armAdjustedParam for the same composition with it.
-        relative = armRotation(gamma_arm, delta_arm) @ self._R_arm_reference.T
-        relabel = azimuthRelabel(self._deltaChi)
-        home = pyFAIRotationMatrix(*self.param[3:6])
-        rotation = relabel.T @ relative @ relabel @ home  # (n_frames, 3, 3)
+        rotation = self._rotationAtArms(gamma_arm, delta_arm)
 
         if pairwise:
             coord_sample = np.einsum(
@@ -950,14 +1027,7 @@ class Detector2D_SXRD(geometry.Geometry):
         :rtype: tuple
         """
         gamma_p, delta_p = self.primBeamPoints(x, y, gamma_arm, delta_arm)
-        gamma = np.arcsin(
-            np.cos(alpha_i) * np.sin(gamma_p)
-            - np.sin(alpha_i) * np.cos(delta_p) * np.cos(gamma_p)
-        )
-        delta = np.arcsin(
-            (np.sin(delta_p) * np.cos(gamma_p)) / np.cos(gamma)
-        )  # evil, revise!!!
-        return gamma, delta
+        return _surfaceFromPrimary(gamma_p, delta_p, alpha_i)
 
     def surfaceAnglesPointPairs(self, x, y, alpha_i, gamma_arm, delta_arm):
         """Surface angles pairing each detector point with its own arm.
@@ -989,12 +1059,7 @@ class Detector2D_SXRD(geometry.Geometry):
             gamma_arm, delta_arm, pairwise=True,
         )
         gamma_p, delta_p = _primBeamFromTthAzimuth(tth, azimuth)
-        gamma = np.arcsin(
-            np.cos(alpha_i) * np.sin(gamma_p)
-            - np.sin(alpha_i) * np.cos(delta_p) * np.cos(gamma_p)
-        )
-        delta = np.arcsin(np.sin(delta_p) * np.cos(gamma_p) / np.cos(gamma))
-        return gamma, delta
+        return _surfaceFromPrimary(gamma_p, delta_p, alpha_i)
 
     def surfaceAnglesPointParam(
         self, x, y, alpha_i, param, gamma_arm=None, delta_arm=None
@@ -1069,6 +1134,13 @@ class Detector2D_SXRD(geometry.Geometry):
         alpha_i_cry = crystalAngles_singleArray(alpha_i, refraction_index)
         return gamma_cry, delta, alpha_i_cry
 
+    def _rotationAtArms(self, gamma_arm, delta_arm):
+        """Compose measured arm rotations with the calibrated detector rotation."""
+        relative = armRotation(gamma_arm, delta_arm) @ self._R_arm_reference.T
+        relabel = azimuthRelabel(self._deltaChi)
+        home = pyFAIRotationMatrix(*self.param[3:6])
+        return relabel.T @ relative @ relabel @ home
+
     def pixelsTthChi(self, tth, chi, gamma_arm=None, delta_arm=None):
         """Detector coordinates of the given pyFAI scattering angles.
 
@@ -1077,12 +1149,12 @@ class Detector2D_SXRD(geometry.Geometry):
 
         :param numpy.ndarray tth: scattering angles in rad.
         :param numpy.ndarray chi: pyFAI azimuthal angles in rad.
-        :param float gamma_arm, delta_arm:
+        :param gamma_arm, delta_arm:
             Detector arm position of this frame, as true scattering angles
             ``gamma_p``/``delta_p`` in rad; ``None`` means the calibrated
-            position. A given scattering direction lands on a
-            different pixel once the arm moves, which is what lets a rocking
-            curve at fixed exit angles be extracted from a moving detector.
+            position. Arrays broadcast against the scattering angles and
+            pair each ray with its measured arm position. A given scattering
+            direction lands on a different pixel once the arm moves.
         :returns:
             Array shaped ``(*tth.shape, 2)`` holding pixel coordinates as
             ``(dim1, dim2)``, i.e. ``(slow, fast)``, using the same
@@ -1099,6 +1171,22 @@ class Detector2D_SXRD(geometry.Geometry):
         chi = np.atleast_1d(np.asarray(chi))
         shape = tth.shape
         assert tth.shape == chi.shape
+        if np.ndim(gamma_arm) or np.ndim(delta_arm):
+            if gamma_arm is None or delta_arm is None:
+                raise ValueError("Give both gamma_arm and delta_arm")
+            tth, chi, ga, da = np.broadcast_arrays(tth, chi, gamma_arm, delta_arm)
+            rotation = self._rotationAtArms(ga.ravel(), da.ravel())
+            # Express each unit scattering ray in the detector basis. Its
+            # intersection with the detector plane has local z = dist.
+            sin_tth = np.sin(tth.ravel())
+            ray = np.stack((sin_tth * np.sin(chi.ravel()),
+                            sin_tth * np.cos(chi.ravel()), np.cos(tth.ravel())), axis=1)
+            local = np.einsum("nji,nj->ni", rotation, ray)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                position = local[:, :2] * (self.dist / local[:, 2, None])
+            position += [self.poni1, self.poni2]
+            position /= [self.pixel1, self.pixel2]
+            return (position - 0.5).reshape((*tth.shape, 2))
 
         # from here everything flat
         # tanchi = np.tan(chi.flatten())
@@ -1253,6 +1341,54 @@ class Detector2D_SXRD(geometry.Geometry):
         else:
             return float(np.amin(Q)), float(np.amax(Q))
 
+    def qRangesAtArms(self, gamma_arm, delta_arm):
+        """Return detector-edge Q bounds (Angstrom^-1) at measured arm angles (rad).
+
+        The minimum is zero when the direct beam projects inside the detector,
+        as in :meth:`qRangeAtArm`. Bound the edge-by-frame working array to 8 MiB.
+        """
+        gamma, delta = np.broadcast_arrays(gamma_arm, delta_arm)
+        shape = gamma.shape
+        gamma, delta = gamma.ravel(), delta.ravel()
+        if not len(gamma):
+            return np.empty(shape), np.empty(shape)
+        if np.all(gamma == gamma[0]) and np.all(delta == delta[0]):
+            low, high = self.qRangeAtArm(gamma[0], delta[0])
+            return np.full(shape, low), np.full(shape, high)
+        if self._parallax is not None:
+            arms, frame_index = np.unique(
+                np.column_stack((gamma, delta)), axis=0, return_inverse=True
+            )
+            bounds = np.array([self.qRangeAtArm(ga, da) for ga, da in arms])
+            bounds = bounds[frame_index]
+            return bounds[:, 0].reshape(shape), bounds[:, 1].reshape(shape)
+        if not self.wavelength:
+            raise RuntimeError("Scattering vector q requires a wavelength")
+        x, y = self._edge_pixcoord()
+        p1, p2, p3 = self._calc_cartesian_positions(
+            x, y, np.float64(self.poni1), np.float64(self.poni2)
+        )
+        distance = np.full(p1.shape, self.dist) if p3 is None else self.dist + p3
+        rays = np.array([p1, p2, distance], dtype=np.float64)
+        rays /= np.linalg.norm(rays, axis=0)
+        rotation = self._rotationAtArms(gamma, delta)
+        extremes = np.empty((len(gamma), 2), dtype=np.intp)
+        block = max(1, (8 * 1024**2) // (8 * len(x)))
+        for start in range(0, len(gamma), block):
+            rows = slice(start, start + block)
+            cosine = rotation[rows, 2] @ rays
+            extremes[rows, 0] = np.argmax(cosine, axis=1)
+            extremes[rows, 1] = np.argmin(cosine, axis=1)
+        # Use atan2 even near the direct beam, where 1 - cos(2theta)
+        # loses the small transverse component. Wavelength is in metres.
+        lab = np.einsum("nij,jnk->nik", rotation, rays[:, extremes])
+        tth = np.arctan2(np.hypot(lab[:, 0], lab[:, 1]), lab[:, 2])
+        low, high = (4e-10 * np.pi / self.wavelength * np.sin(0.5 * tth)).T
+        zeros = np.zeros_like(gamma)
+        beam = self.pixelsPrimeBeam(zeros, zeros, gamma, delta)
+        low[np.all((beam >= 0) & (beam <= self.detector.shape), axis=1)] = 0
+        return low.reshape(shape), high.reshape(shape)
+
     @property
     def rangegamdel_p(self):
         """Is not identical to rangegamdel_p_full_det, where each pixel is calculated, but close within 1e-5
@@ -1359,6 +1495,22 @@ class Detector2D_SXRD(geometry.Geometry):
         gamma = vacAngles_singleArray(gamma_cry, refraction_index)
         alpha_i = vacAngles_singleArray(alpha_i_cry, refraction_index)
         return self.pixelsSurfaceAngles(gamma, delta, alpha_i, gamma_arm, delta_arm)
+
+    def pixelsCrystalAnglesAtArms(
+        self, gamma_cry, delta, alpha_i_cry, refraction_index, gamma_arm, delta_arm
+    ):
+        """Project each crystal-frame ray (rad) at its measured arm angles (rad).
+
+        Return the same (row, column) pixel coordinates as
+        :meth:`pixelsCrystalAngles`, with one rotation for a parked arm.
+        """
+        if gamma_arm is not None and delta_arm is not None:
+            ga, da = np.broadcast_arrays(gamma_arm, delta_arm)
+            if ga.size and np.all(ga == ga.flat[0]) and np.all(da == da.flat[0]):
+                gamma_arm, delta_arm = float(ga.flat[0]), float(da.flat[0])
+        return self.pixelsCrystalAngles(
+            gamma_cry, delta, alpha_i_cry, refraction_index, gamma_arm, delta_arm
+        )
 
     # for now numerical solution, only iterables!
     # in rad
