@@ -73,11 +73,16 @@ def _absolute_f2_source(roi):
         # A missing H at extraction can be supplied during rocking reduction.
         # The reduction records whether H and detector acceptance were applied.
         attrs = reduction.attrs
+        valid = reduction.get("detector_acceptance_valid")
+        has_acceptance = (
+            attrs.get("acceptance_applied") if valid is None
+            else valid.shape == roi["counters/F2_hkl"].shape and np.any(valid[()])
+        )
         if (
             attrs.get("scale_convention") in (
                 "total_flux_calibrated", "total_flux_calibrated_incomplete"
             )
-            and attrs.get("acceptance_applied")
+            and has_acceptance
             and attrs.get("illumination_convention") == "total_flux_H"
             and attrs.get("active_area_applied")
         ):
@@ -109,6 +114,8 @@ def _reflectivity_curve(roi, source):
                 calibration["polarization_axis"][()], calibration["polarization"][()],
             )
     physical = (alpha > 0) & (alpha <= np.pi / 2) & (gamma > 0) & (gamma <= np.pi / 2)
+    if source != roi and "reduction/detector_acceptance_valid" in roi:
+        physical = physical & roi["reduction/detector_acceptance_valid"][()]
     factor = measurement.reflectivity_from_structure_factor(
         1.0, profile["wavelength_angstrom"][()], profile["unitcell_area_angstrom2"][()],
         np.where(physical, alpha, np.nan), np.where(physical, gamma, np.nan),

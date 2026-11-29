@@ -415,6 +415,19 @@ detector acceptance uses the incidence measured at the nearest source motor
 position. The dataset ``rois/alpha_at_peak_deg`` stores that incidence in
 degrees. When two positions are equally close, the first acquired frame wins.
 
+For theta and mu rocking scans, orGUI evaluates the out-of-plane acceptance
+at the rod column using the edges of the extracted detector rows. If the
+detector clips one side of the ROI, those edges can lie at different distances
+from the predicted peak. The angular width is in radians and scales both the
+squared structure factor and its counting error. This estimate assumes the
+rod runs through the vertical aperture and the ROI collects the in-plane peak.
+For older files without saved edges, orGUI uses the centered-ROI rounding
+convention when the stored position, clipped size and detector dimensions
+identify a unique interval. Ambiguous intervals produce an invalid width.
+The reduction records the source of its bounds and detector-arm positions.
+For reconstructed apertures, ``reduction/detector_acceptance_bounds_ambiguous``
+identifies points for which multiple intervals fit the stored size and center.
+
 Either ``"stationary"`` or ``"rocking"`` updates both lists by default. Scripts
 can pass ``shared=False`` to update only the named mode. Line collections
 survive configuration save/reload. When only one saved mode has lines, that
@@ -735,6 +748,8 @@ action uses the calibration saved with the scan. It is available for
 stationary and integrated rocking results reduced with calibrated total flux,
 fluence normalization, footprint and the CTR structure-factor correction.
 Rocking results also require the detector acceptance correction.
+For reductions with a per-point ``reduction/detector_acceptance_valid`` mask,
+the plot includes the points with valid acceptance and leaves gaps at the others.
 
 The plot shows dimensionless :math:`R` against the saved trajectory, with
 the counting uncertainties propagated from :math:`|F_{hkl}|^2`. For a

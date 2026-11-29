@@ -533,6 +533,7 @@ class _RowOnlyDetector:
     coordinate order right.
     """
 
+    detector = SimpleNamespace(shape=(619, 487))
     PER_ROW = 1e-4
 
     def surfaceAnglesPoint(self, x, y, alpha_i, gamma_arm=None, delta_arm=None):
@@ -561,6 +562,8 @@ def test_the_acceptance_reads_the_row_from_y_and_the_column_from_x():
     detector = _RowOnlyDetector()
     vsize = np.array([10.0, 40.0, 80.0])
     cnters = {
+        "x": np.array([5.0, 300.0, 470.0]),
+        "hsize": np.full(3, 4.0),
         "vsize": vsize,
         "alpha_pk": np.zeros(3),
     }
@@ -749,6 +752,8 @@ def test_rocking_acceptance_uses_the_stored_arm_position():
     gamma_arm = np.deg2rad([[0.0, 30.0, 60.0]])
     delta_arm = np.deg2rad([[0.0, 40.0, 50.0]])
     counters = {
+        "x": column,
+        "hsize": np.array([10.0]),
         "vsize": height,
         "alpha_pk": alpha_deg,
         "theta_pk": np.array([5.1]),
@@ -760,7 +765,7 @@ def test_rocking_acceptance_uses_the_stored_arm_position():
 
     expected = acceptance.out_of_plane_acceptance(
         detector,
-        row,
+        row - 0.5,  # midpoint of the saved [470, 530) pixel aperture
         column,
         height,
         np.deg2rad(alpha_deg),
@@ -778,7 +783,8 @@ def test_rocking_acceptance_uses_the_stored_arm_position():
 def test_legacy_rocking_acceptance_reports_calibration_fallback(caplog):
     """An old database remains usable but does not hide missing arm history."""
     detector = _RowOnlyDetector()
-    counters = {"vsize": np.array([40.0]), "alpha_pk": np.zeros(1)}
+    counters = {"x": np.array([240.0]), "hsize": np.array([6.0]),
+                "vsize": np.array([40.0]), "alpha_pk": np.zeros(1)}
 
     with caplog.at_level("WARNING"):
         actual, applied = RockingPeakIntegrator._rocking_acceptance(
@@ -788,6 +794,66 @@ def test_legacy_rocking_acceptance_reports_calibration_fallback(caplog):
     assert applied is True
     np.testing.assert_allclose(actual, 40.0 * detector.PER_ROW, rtol=1e-12)
     assert "calibration position (legacy fallback)" in caplog.text
+
+
+def test_reconstructed_rocking_bounds_require_a_unique_interval():
+    """Check banker rounding at a clipped edge and an ambiguous tie."""
+    from orgui.app.rocking_geometry import rebuild_rocking_bounds
+
+    np.testing.assert_equal(
+        rebuild_rocking_bounds([13], [22], 24), ([2], [24], [False]),
+    )
+    starts, stops, ambiguous = rebuild_rocking_bounds([3.5, 3, 2], [3, 2, 8], 5)
+    np.testing.assert_equal(starts, [np.nan, 2, np.nan])
+    np.testing.assert_equal(stops, [np.nan, 4, np.nan])
+    np.testing.assert_equal(ambiguous, [True, False, False])
+
+
+def test_clipped_rocking_width_and_invalid_rows_are_independent():
+    """Trace known row-edge rays on a nonlinear detector with mixed valid arms."""
+    class Detector(_RowOnlyDetector):
+        def surfaceAnglesPoint(self, row, column, alpha_i, gamma_arm, delta_arm):
+            gamma = np.square(row) * 1e-6 + gamma_arm * row * 1e-4
+            return gamma, np.zeros_like(gamma)
+
+    x = np.full(6, 240.0)
+    y = np.array([614, 4, 250, 250, 250, 250], dtype=float)
+    geometry = {
+        "roi_x_start": x - 10, "roi_x_stop": x + 10,
+        "roi_y_start": np.array([584, 0, 220, 220, 220, 100]),
+        "roi_y_stop": np.array([619, 34, 280, 280, 280, 150]),
+    }
+    # The valid row after a bad frame or arm must retain its stored arm.
+    alpha = np.zeros((6, 2))
+    alpha[2] = np.nan
+    arm = np.tile([0.1, 0.5], (6, 1))
+    arm[3, 1] = np.nan
+    counters = dict(alpha_pk=np.zeros(6), theta_pk=np.ones(6), alpha=alpha,
+                    theta=np.tile([0, 1], (6, 1)), gamma_arm=arm, delta_arm=arm)
+    actual, applied = RockingPeakIntegrator._rocking_acceptance(
+        _stub(), Detector(), counters, x, y, geometry=geometry,
+    )
+    lo, hi = np.array([583.5, -0.5, 219.5]), np.array([618.5, 33.5, 279.5])
+    expected = (hi**2 - lo**2) * 1e-6 + 0.5 * (hi - lo) * 1e-4
+    np.testing.assert_allclose(actual[[0, 1, 4]], expected)
+    assert np.isnan(actual[[2, 3, 5]]).all()
+    assert applied is False
+
+
+def test_rocking_detector_without_shape_requires_explicit_edges():
+    detector = _RowOnlyDetector()
+    detector.detector = SimpleNamespace(shape=None)
+    x, y = np.array([5.]), np.array([4.])
+    counters = dict(x=x, y=y, hsize=np.array([2]), vsize=np.array([2]),
+                    alpha_pk=np.zeros(1))
+    args = (_stub(), detector, counters, x, y)
+    actual, applied = RockingPeakIntegrator._rocking_acceptance(*args)
+    assert not applied and np.isnan(actual[0])
+    edges = dict(roi_x_start=np.array([5]), roi_x_stop=np.array([7]),
+                 roi_y_start=np.array([4]), roi_y_stop=np.array([6]))
+    actual, applied = RockingPeakIntegrator._rocking_acceptance(*args, geometry=edges)
+    assert applied
+    np.testing.assert_allclose(actual, 2 * detector.PER_ROW)
 
 
 def test_stage2_record_explicitly_allows_the_legacy_curve(tmp_path):

@@ -119,7 +119,7 @@ def test_fixed_pixel_extraction_then_select_and_reduce(
     assert np.isnan(reduced["hkl/h"][:]).all()
     assert np.isfinite(reduced["counters/croibg"][:]).all()
     expected = out_of_plane_acceptance(
-        detector, [3], [3], [2], np.deg2rad(incidence[3]),
+        detector, [2.5], [3], [2], np.deg2rad(incidence[3]),
         gamma_arm=0.0, delta_arm=0.0,
     )
     np.testing.assert_allclose(reduced["reduction/detector_acceptance"][:], expected)
@@ -344,6 +344,76 @@ def test_sparse_api_dense_shape_and_plot_reads(tmp_path, monkeypatch):
         reader.plotRoCurve(0)
         np.testing.assert_equal(plotted["axis"], [1, 2, 3, np.nan, 6, 7, 8])
         assert np.isnan(plotted["curve"][3]) and np.isnan(plotted["errors"][3])
+
+
+@pytest.mark.parametrize(
+    "sparse,historical", [(False, False), (True, False), (False, True)],
+)
+def test_save_mixed_acceptance_across_tiles(tmp_path, monkeypatch, sparse, historical):
+    axis = np.arange(10, dtype=float)
+    with h5py.File(tmp_path / "mixed.h5", "w") as h5:
+        g = _line(h5, axis, True)
+        # Keep a valid second tile so that a final-tile status would be wrong.
+        for key in ("omega_pk", "delta_pk", "gamma_pk", "chi_pk", "phi_pk"):
+            g["rois"][key] = np.ones(2)
+        g["rois/HKL_pk"] = np.ones((2, 3))
+        for key in ("delta_arm_pk", "gamma_arm_pk"):
+            g["rois/" + key][:] = 0.0
+        # Row 1's asymmetric aperture is deliberately distinct from the
+        # centered reconstruction and from row 0's bounds.
+        g["rois/y"][:] = [20, 30]
+        g["rois/vsize"][:] = [5, 10]
+        if historical:
+            # Two distinct three-pixel intervals fit this rounded center.
+            g["rois/y"][0], g["rois/vsize"][0] = 617.5, 3
+        else:
+            edges = g[CURVE_CORRECTIONS_GROUP].require_group("geometry")
+            for key, values in dict(x_start=[0, 0], x_stop=[2, 2],
+                                    y_start=[18, 28], y_stop=[23, 38]).items():
+                edges["roi_" + key] = values
+        if sparse:
+            cv = g.create_group("coverage")
+            cv.attrs["version"] = 1
+            cv["row_offsets"], cv["frame_start"], cv["frame_stop"] = [0, 0, 1], [1], [9]
+        elif not historical:
+            g["rois/alpha_pk"][0] = np.nan
+        reader = _Reader(h5, axis)
+        reader.rocking_batch_options = scan_integration.BatchOptions(curves=1)
+        detector = _solid_angle_detector()
+        reader._stored_detector = lambda _: detector
+        reader._refreshReductionCorrectionStatus = lambda: None
+        reader.footprintAction = SimpleNamespace(currentData=lambda: "keep")
+        reader.database.add_nxdict = lambda ddict, **kw: dicttonx(ddict, h5, **kw)
+        monkeypatch.setattr(ConfigData, "from_gui", lambda _: SimpleNamespace(
+            to_nxdict=lambda **kwargs: {}
+        ))
+        monkeypatch.setattr(logger_utils, "_LOGGING_CONTEXT", "cli")
+        reader.integrate()
+        reduced = g["measurement/static_rocking_scan"]
+        reduction = reduced["reduction"]
+        if historical:
+            np.testing.assert_equal(
+                reduction["detector_acceptance_bounds_ambiguous"][:], [True, False],
+            )
+            edge_rows = [24.5, 34.5]
+        else:
+            assert reduction.attrs["detector_acceptance_bounds"] == "stored"
+            edge_rows = [27.5, 37.5]
+        angles, _ = detector.surfaceAnglesPoint(
+            np.array(edge_rows), np.ones(2), np.deg2rad(1.0), 0.0, 0.0,
+        )
+        expected_width = abs(np.diff(angles)[0])
+        assert reduction["detector_acceptance"][1] == pytest.approx(expected_width)
+        assert not reduction.attrs["acceptance_applied"]
+        np.testing.assert_equal(
+            reduction["detector_acceptance_valid"][:], [False, True],
+        )
+        for key in ("reduction/detector_acceptance", "counters/F2_hkl",
+                    "counters/F2_hkl_errors"):
+            np.testing.assert_equal(np.isfinite(reduced[key][:]), [False, True])
+        np.testing.assert_equal(
+            np.isfinite(reduced["counters/croibg"][:]), [not sparse, True],
+        )
 
 
 def test_save_incomplete_flags_and_strict_atomic_failure(tmp_path, monkeypatch):

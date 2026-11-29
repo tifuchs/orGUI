@@ -114,6 +114,15 @@ def test_plot_absolute_reflectivity_from_rocking_reduction(database, select_coun
     np.testing.assert_allclose(kwargs["yerror"], [10 * scale[0], 20 * scale[1], np.nan])
     reduction.attrs["acceptance_applied"] = False
     assert "Plot absolute reflectivity" not in actions()[1]
+    reduction["detector_acceptance_valid"] = [False, True, False]
+    menu, items = actions()
+    items["Plot absolute reflectivity"].trigger()
+    args, kwargs = db_plot.addCurve.call_args
+    np.testing.assert_allclose(args[1], [np.nan, 2e4 * scale[1], np.nan])
+    np.testing.assert_allclose(kwargs["yerror"], [np.nan, 20 * scale[1], np.nan])
+    reduction["detector_acceptance_valid"][:] = False
+    assert "Plot absolute reflectivity" not in actions()[1]
+    del reduction["detector_acceptance_valid"]
     reduction.attrs.update(
         acceptance_applied=True, scale_convention="total_flux_relative"
     )

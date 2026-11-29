@@ -7,6 +7,10 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Rocking reductions use the clipped detector ROI edges for the CTR acceptance
+  correction. They track validity per point so a missing or invalid angular
+  width leaves neighboring points usable for absolute reflectivity.
+
 - Calibrated stationary and integrated rocking results now offer **Plot
   absolute reflectivity** in the database, with propagated counting errors.
 

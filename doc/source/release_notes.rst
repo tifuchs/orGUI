@@ -9,6 +9,8 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- Rocking reductions use the clipped detector ROI edges for the CTR acceptance correction. They track validity per point so a missing or invalid angular width leaves neighboring points usable for absolute reflectivity.
+
 - Calibrated stationary and integrated rocking results now offer **Plot absolute reflectivity** in the database, with propagated counting errors.
 
 - Rocking ROI extraction can use a peak half-width in motor degrees for each predicted peak. It reads the images needed across the selected lines and stores covered samples in dense-shaped HDF5 arrays. The Config menu now includes a shared ROI integration RAM limit in MiB.

@@ -71,6 +71,39 @@ def _center_bounds(xy, size_xy, limits_xy):
     return np.clip(starts, 0, limits_xy), np.clip(stops, 0, limits_xy)
 
 
+def rebuild_rocking_bounds(center, clipped_size, limit):
+    """Infer half-open pixel bounds for a historical centered rocking ROI.
+
+    Apply the extraction rounding rule to all possible nominal pixel sizes.
+    Return (start, stop, ambiguous). Edges are NaN without a unique solution.
+    Only multiple distinct candidate intervals set the ambiguity flag.
+    """
+    center, size = np.broadcast_arrays(center, clipped_size)
+    valid = np.isfinite(center) & (size > 0) & (size <= limit)
+    start = np.full(center.shape, np.nan)
+    ambiguous = np.zeros(center.shape, dtype=bool)
+    # Increasing the nominal size by four extends *both* unclipped edges
+    # by two pixels. This preserves the writer's half-to-even tie behavior.
+    # Within each such series the intervals are nested, so binary search
+    # finds its only possible interval of the requested clipped width.
+    for first in (1, 2, 3, 4):
+        count = (2 * limit + 2 - first) // 4 + 1
+        low = np.zeros(center.shape, dtype=np.intp)
+        high = np.full(center.shape, count, dtype=np.intp)
+        while np.any(low < high):
+            mid = (low + high) // 2
+            left, right = _center_bounds(center, first + 4 * mid, limit)
+            smaller = (right - left < size) & (low < high)
+            high = np.where(smaller, high, mid)
+            low = np.where(smaller, mid + 1, low)
+        left, right = _center_bounds(center, first + 4 * low, limit)
+        match = valid & (low < count) & (right - left == size)
+        ambiguous |= match & np.isfinite(start) & (start != left)
+        start = np.where(match, left, start)
+    start[ambiguous] = np.nan
+    return start, start + size, ambiguous
+
+
 def _strip_edges(start, stop, limits_xy, strips):
     """Return the four outer edges given center bounds in detector (x, y)."""
     left, right, top, bottom = strips

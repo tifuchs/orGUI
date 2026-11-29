@@ -57,7 +57,7 @@ import traceback
 
 from . import qutils
 from .scan_integration import BatchOptions, IntegrationCancelled
-from .rocking_geometry import nearest_peak_frames
+from .rocking_geometry import nearest_peak_frames, rebuild_rocking_bounds
 from .rocking_tiles import (
     _BandAxis, _FrameRuns, _RowDataset, _RowGroup, _covered_curve_tiles, _read_roi_tile,
     _reduction_selections, _store_reduced_tile,
@@ -126,6 +126,14 @@ if hasattr(np, "trapezoid"):  # ToDo remove for orGUI release >1.5
     _trapz_impl = np.trapezoid  # numpy >= 2.0
 else:
     _trapz_impl = np.trapz  # noqa: NPY201  # numpy < 2.0
+
+
+def _saved_aperture(group):
+    geometry = group.get(f"{CURVE_CORRECTIONS_GROUP}/geometry")
+    edges = ("roi_x_start", "roi_x_stop", "roi_y_start", "roi_y_stop")
+    if geometry is not None and any(key in geometry for key in edges):
+        return geometry
+    return None
 
 
 def _compute_rocking_integration(
@@ -2112,64 +2120,76 @@ class RockingPeakIntegrator(qt.QMainWindow):
         )
         return np.asarray(mean, dtype=float), True
 
-    def _rocking_acceptance(self, detector, cnters, x, y):
-        """Out-of-plane acceptance of every region of interest, in radian.
+    def _rocking_acceptance(
+        self, detector, cnters, x, y, *, geometry=None, ambiguous_bounds=None
+    ):
+        """Return per-ROI Δγ in radians and whether every row has a valid width.
 
-        A rocking scan intercepts a slice of rod proportional to
-        :math:`\\Delta\\gamma` (Vlieg equation 20), so ``F2_hkl`` is only on
-        the same scale as a stationary measurement once it is divided by it.
-
-        The region centre and its vertical size are stored per ``s`` point.
-        Note the coordinate order: ``surfaceAnglesPoint`` takes pyFAI
-        dimension 1 first, which is the detector *row*, and orGUI's ``y`` is
-        the row while ``x`` is the column -- every call site in the
-        application passes them in that swapped order.
-
-        New extractions store the true detector-arm scattering angles for
-        every source frame. The frame nearest the calculated peak in
-        ``(alpha, theta)`` supplies the arm position used here. Old databases
-        have no such arrays; they retain the historical calibration-position
-        result, with a warning that makes that fallback visible.
-
-        :param detector: The geometry the scan was measured with, from
-            :meth:`_stored_detector`; ``None`` leaves the acceptance out.
-        :param cnters: The ``rois`` group of the rocking scan.
-        :param x: Region centre column per ``s`` point, in pixels.
-        :param y: Region centre row per ``s`` point, in pixels.
-        :returns: ``(acceptance, applied)`` -- the acceptance in radian of
-            shape ``(n_s,)``, or ``(None, False)`` when the stored geometry
-            is unavailable.
-        :rtype: tuple
+        Saved half-open bounds contain pixel indices. In pyFAI coordinates the
+        edges of [start, stop) are start - 0.5 and stop - 0.5. Evaluate the
+        two row-edge rays at the rod column (vertical-rod approximation).
+        If supplied, the output mask ``ambiguous_bounds`` records which
+        historical rows admit more than one reconstructed aperture.
         """
         if detector is None:
             return None, False
 
-        vsize = cnters["vsize"][()]
-        vsize = np.asarray(vsize, dtype=float)
-        if vsize.ndim > 1:
-            vsize = vsize[:, 0]
+        x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+        acceptance = np.full(y.shape, np.nan)
+        shape = getattr(getattr(detector, "detector", None), "shape", None)
+        if shape is None and geometry is None:
+            return acceptance, False
+        nrows, ncols = shape if shape is not None else (np.inf, np.inf)
+        valid = np.isfinite(x) & np.isfinite(y)
+        for axis, center, size_key, limit in (
+            ("x", x, "hsize", ncols), ("y", y, "vsize", nrows)
+        ):
+            if geometry is not None:
+                keys = (f"roi_{axis}_start", f"roi_{axis}_stop")
+                if not all(key in geometry for key in keys):
+                    return acceptance, False
+                start, stop = (np.asarray(geometry[key][()], dtype=float)
+                               for key in keys)
+            elif cnters["x"].ndim == 1 and size_key in cnters:
+                start, stop, ambiguous = rebuild_rocking_bounds(
+                    center, cnters[size_key][()], limit
+                )
+                if ambiguous_bounds is not None:
+                    ambiguous_bounds |= ambiguous
+            else:
+                # Early files stored whole coordinate stacks per ROI.
+                return acceptance, False
+            valid &= (
+                np.isfinite(start) & np.isfinite(stop)
+                & (0 <= start) & (start < stop) & (stop <= limit)
+                & (np.floor(start) == start) & (np.floor(stop) == stop)
+                & (center >= start - 0.5) & (center <= stop - 0.5)
+            )
+            if axis == "y":
+                row = (start + stop - 1.0) / 2.0
+                height = stop - start
         if "alpha_pk" in cnters:
             alpha_pk = np.deg2rad(cnters["alpha_pk"][()])
         elif "alpha_at_peak_deg" in cnters:
-            # A pixel-defined theta peak has no predicted incidence angle.
-            # Use the incidence measured at its nearest source motor position.
+            # Pixel-defined peaks store incidence at their nearest source frame.
             alpha_pk = np.deg2rad(cnters["alpha_at_peak_deg"][()])
         else:
-            alpha_pk = np.full(np.shape(x), np.nan)
-        gamma_arm, delta_arm = RockingPeakIntegrator._rocking_peak_arm_angles(
-            cnters
-        )
-
-        acceptance = acceptance_corrections.out_of_plane_acceptance(
-            detector,
-            np.asarray(y, dtype=float),
-            np.asarray(x, dtype=float),
-            vsize,
-            alpha_pk,
-            gamma_arm,
-            delta_arm,
-        )
-        return np.asarray(acceptance, dtype=float), True
+            return acceptance, False
+        alpha_pk = np.broadcast_to(alpha_pk, y.shape)
+        valid &= np.isfinite(alpha_pk)
+        gamma, delta = RockingPeakIntegrator._rocking_peak_arm_angles(cnters)
+        if gamma is not None:
+            gamma, delta = (np.broadcast_to(v, y.shape) for v in (gamma, delta))
+            valid &= np.isfinite(gamma) & np.isfinite(delta)
+            gamma, delta = gamma[valid], delta[valid]
+        if valid.any():
+            acceptance[valid] = acceptance_corrections.out_of_plane_acceptance(
+                detector, row[valid], x[valid], height[valid], alpha_pk[valid],
+                gamma, delta,
+            )
+        valid = np.isfinite(acceptance) & (acceptance > 0)
+        acceptance[~valid] = np.nan
+        return acceptance, bool(valid.all())
 
     @staticmethod
     def _rocking_peak_arm_angles(cnters):
@@ -2191,7 +2211,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
             # trajectory, including frames outside this row's window.
             return (np.asarray(cnters["gamma_arm_pk"][()], dtype=float),
                     np.asarray(cnters["delta_arm_pk"][()], dtype=float))
-        if "gamma_arm" not in cnters or "delta_arm" not in cnters:
+        if not any(name in cnters for name in (
+            "gamma_arm", "delta_arm", "gamma_arm_pk", "delta_arm_pk"
+        )):
             logger.warning(
                 "This rocking extraction stores no detector-arm positions; "
                 "evaluating its out-of-plane acceptance at the detector "
@@ -2225,10 +2247,10 @@ class RockingPeakIntegrator(qt.QMainWindow):
                     indices, valid = nearest_peak_frames(
                         ((alpha, alpha_pk), (theta, theta_pk))
                     )
-                    if not np.all(valid):
-                        raise ValueError("no finite frame lies near a calculated peak")
+                    indices = np.where(valid, indices, -1)
                 values = np.broadcast_to(values, expected)
-                return values[np.arange(alpha_pk.size), indices]
+                selected = values[np.arange(alpha_pk.size), indices]
+                return np.where(indices >= 0, selected, np.nan)
 
             gamma_arm = at_peak(gamma_arm)
             delta_arm = at_peak(delta_arm)
@@ -2241,23 +2263,18 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 delta_arm = np.deg2rad(delta_arm)
             elif unit != "rad":
                 raise ValueError(f"unsupported detector-arm unit {unit!r}")
-            if not np.all(np.isfinite(gamma_arm)) or not np.all(
-                np.isfinite(delta_arm)
-            ):
-                raise ValueError("detector-arm values are not finite")
             return gamma_arm, delta_arm
-        except Exception:
+        except (KeyError, ValueError, IndexError, TypeError):
             logger.warning(
                 "Cannot resolve the detector-arm position stored with this "
-                "rocking extraction; evaluating its out-of-plane acceptance "
-                "at the detector calibration position.",
+                "rocking extraction; its angular acceptance is unavailable.",
                 exc_info=True,
             )
-            return None, None
+            return np.nan, np.nan
 
     def _integrate_curve_tile(
         self, h5_obj, rows, progress, *, stored_record=None, detector=_UNSET,
-        on_incomplete="flag", sparse_selection=None,
+        on_incomplete="flag", sparse_selection=None, aperture=_UNSET,
     ):
         roi_info = (_read_roi_tile(h5_obj["integration"], rows)
                     if sparse_selection is None else sparse_selection[0])
@@ -2384,16 +2401,24 @@ class RockingPeakIntegrator(qt.QMainWindow):
 
         # Only F2_hkl is divided by these, so asking for them with the
         # Lorentz switch off would warn about a detector nothing needs.
-        detector_acceptance, acceptance_applied = None, False
+        detector_acceptance = None
+        ambiguous_bounds = None
         solid_angle_mean, solid_angle_compensated = None, False
         if self.lorentzButton.isChecked():
             if detector is _UNSET:
                 detector = self._stored_detector(scangroup)
             if frames is not None and not frames.size and detector is not None:
-                detector_acceptance, acceptance_applied = np.full(len(x), np.nan), True
+                detector_acceptance = np.full(len(x), np.nan)
             else:
-                detector_acceptance, acceptance_applied = self._rocking_acceptance(
-                    detector, cnters, x, y
+                if aperture is _UNSET:
+                    aperture = _saved_aperture(h5_obj)
+                geometry = (_RowGroup(aperture, rows, frames)
+                            if aperture is not None else None)
+                if detector is not None and geometry is None:
+                    ambiguous_bounds = np.zeros(len(x), dtype=bool)
+                detector_acceptance, _ = self._rocking_acceptance(
+                    detector, cnters, x, y, geometry=geometry,
+                    ambiguous_bounds=ambiguous_bounds,
                 )
             # New extractions carry their polarization-only CTR branch
             # directly. The separately estimated solid-angle compensation is
@@ -2440,7 +2465,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
             "apply_legacy_footprint": apply_legacy_footprint,
             "normalization_applied": normalization_applied,
             "detector_acceptance": detector_acceptance,
-            "acceptance_applied": acceptance_applied,
+            "ambiguous_bounds": ambiguous_bounds,
             "solid_angle_compensated": solid_angle_compensated,
             "mode": locals().get("mode"),
             "L": locals().get("L"),
@@ -2475,6 +2500,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
             self, count, "Integrating rocking scans"
         )
         result, detector_acceptance = {}, None
+        ambiguous_bounds = None
         try:
             _raise_if_cancelled(progress)
             # These inputs belong to this reduction, not to an individual
@@ -2483,6 +2509,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 self._stored_detector(h5_obj.parent.parent)
                 if self.lorentzButton.isChecked() else None
             )
+            aperture = _saved_aperture(h5_obj) if detector is not None else None
             for rows, selection in _reduction_selections(
                 h5_obj, count, tile_size, self._currentRoInfo["axis"]
             ):
@@ -2491,12 +2518,17 @@ class RockingPeakIntegrator(qt.QMainWindow):
                     h5_obj, rows, progress,
                     stored_record=stored_record, detector=detector,
                     on_incomplete=on_incomplete, sparse_selection=selection,
+                    aperture=aperture,
                 )
                 _store_reduced_tile(result, tile, rows, count)
                 if metadata["detector_acceptance"] is not None:
                     if detector_acceptance is None:
                         detector_acceptance = np.full(count, np.nan)
                     detector_acceptance[rows] = metadata["detector_acceptance"]
+                if metadata["ambiguous_bounds"] is not None:
+                    if ambiguous_bounds is None:
+                        ambiguous_bounds = np.zeros(count, dtype=bool)
+                    ambiguous_bounds[rows] = metadata["ambiguous_bounds"]
             _raise_if_cancelled(progress)
         finally:
             progress.finish()
@@ -2505,7 +2537,10 @@ class RockingPeakIntegrator(qt.QMainWindow):
         versioned_total_flux = metadata["versioned_total_flux"]
         apply_legacy_footprint = metadata["apply_legacy_footprint"]
         normalization_applied = metadata["normalization_applied"]
-        acceptance_applied = metadata["acceptance_applied"]
+        acceptance_valid = (
+            np.isfinite(detector_acceptance) if detector_acceptance is not None
+            else np.zeros(count, dtype=bool)
+        )
         solid_angle_compensated = metadata["solid_angle_compensated"]
         mode, L = metadata["mode"], metadata["L"]
         x, y = cnters["x"][()], cnters["y"][()]
@@ -2675,7 +2710,8 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 "@angle_unit": "rad",
                 "@angular_correction": "framewise_lorentz_rod_v1",
                 "@normalization_applied": ",".join(normalization_applied) or "none",
-                "@acceptance_applied": bool(acceptance_applied),
+                "@acceptance_applied": bool(acceptance_valid.all()),
+                "detector_acceptance_valid": acceptance_valid,
                 "@solid_angle_compensated": bool(solid_angle_compensated),
                 "@photon_curve_used": "ctr_croibg" in curves,
                 "@active_area_applied": bool(
@@ -2701,7 +2737,19 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 })
             if detector_acceptance is not None:
                 reduction["detector_acceptance"] = detector_acceptance
+                if ambiguous_bounds is not None:
+                    reduction["detector_acceptance_bounds_ambiguous"] = ambiguous_bounds
                 reduction["@detector_acceptance_unit"] = "rad"
+                reduction["@detector_acceptance_bounds"] = (
+                    "stored" if aperture is not None
+                    else "historical_centered_roi_reconstruction"
+                )
+                reduction["@detector_acceptance_method"] = "vertical_rod_at_peak_column"
+                reduction["@detector_acceptance_arm"] = (
+                    "stored" if any(k in cnters for k in (
+                        "gamma_arm_pk", "delta_arm_pk", "gamma_arm", "delta_arm"
+                    )) else "legacy_calibration_position"
+                )
             if apply_legacy_footprint:
                 reduction["sample_size"] = L
                 reduction["@sample_size_unit"] = "m"
