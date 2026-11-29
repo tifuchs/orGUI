@@ -314,10 +314,10 @@ def test_confirmation_refinement_starts_at_frame_arm_prediction(monkeypatch):
     np.testing.assert_array_equal(confirmation["hkl"], hkls[1])
     np.testing.assert_allclose(attempted[0].xy, peaks[1].xy, atol=1e-8)
     assert confirmation["pixel_error"] < 1e-8
-    assert q_limits == [max(
+    np.testing.assert_allclose(q_limits, [max(
         gui.ubcalc.detectorCal.qRangeAtArm(*gui.getArmAngles(index))[1]
         for index in range(len(gui.fscan))
-    )]
+    )], rtol=1e-14)
 
 
 def test_calculated_candidates_include_reflections_beyond_calibration(monkeypatch):

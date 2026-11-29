@@ -1090,27 +1090,30 @@ def test_the_polarization_arm_factor_broadcasts_a_constant_arm():
     np.testing.assert_allclose(looped[:3], fast[:3], rtol=1e-12)
 
 
-def test_the_polarization_arm_factor_batches_a_varying_arm_on_one_region():
-    """A moving arm on one fixed region must take one batched call, not N.
+@pytest.mark.parametrize("sample_limit, expected_batches", [
+    (4096, [14, 14, 14, 8]), (16384, [50]),
+])
+def test_the_polarization_arm_factor_batches_a_varying_arm_on_one_region(
+    monkeypatch, sample_limit, expected_batches
+):
+    """One fixed 17-by-17 sampling grid is shared across bounded frame batches."""
+    from orgui.datautils.xrayutils.corrections import detector
 
-    This is the mu-scan performance fix: a rocking or reflectivity scan
-    tracks one region across a curve with the arm different every frame,
-    which used to force a Python loop calling ``polarizationAtPoints`` once
-    per frame -- slow enough that a scan with thousands of points made the
-    reduction take minutes. The routing in ``_polarizationArmFactor`` must
-    recognise "one region, many frames" and call the batched
-    ``polarizationAtPointsFrames`` exactly once, not fall back to the loop.
-    """
-    calls = SimpleNamespace(points=0, frames=0)
+    monkeypatch.setattr(detector, "_ROCKING_SAMPLE_LIMIT", sample_limit)
+    calls = SimpleNamespace(points=0, frames=[])
 
     class CountingDetector(FakeArmPolarizationDetector):
         def polarizationAtPoints(self, *args, **kwargs):
             calls.points += 1
             return super().polarizationAtPoints(*args, **kwargs)
 
-        def polarizationAtPointsFrames(self, *args, **kwargs):
-            calls.frames += 1
-            return super().polarizationAtPointsFrames(*args, **kwargs)
+        def polarizationAtPointsFrames(
+            self, row, column, alpha_i, gamma_arm, delta_arm
+        ):
+            calls.frames.append(len(gamma_arm))
+            return super().polarizationAtPointsFrames(
+                row, column, alpha_i, gamma_arm, delta_arm
+            )
 
     arms = np.linspace(0.0, 0.3, 50)
     stub = SimpleNamespace(getArmAngles=lambda: (arms, np.zeros_like(arms)))
@@ -1120,7 +1123,7 @@ def test_the_polarization_arm_factor_batches_a_varying_arm_on_one_region():
     )
 
     np.testing.assert_allclose(got, 1.0 / (1.0 - 0.5 * arms**2), rtol=1e-12)
-    assert calls.frames == 1, "one region and 50 frames must be one batched call"
+    assert calls.frames == expected_batches
     assert calls.points == 1, "only the shared 'at home' evaluation, also batched"
 
 

@@ -1643,7 +1643,9 @@ def test_fixed_roi_geometry_reuses_pixel_direction(context, monkeypatch):
     om = -np.deg2rad(scan.axis)
     groups = [(slice(0, 3), 0., 0.), (slice(3, 7), .02, .1)]
     ctx = replace(
-        ctx, getMuOm=lambda: (mu, om), armFrameGroups=lambda count: groups,
+        ctx, getMuOm=lambda: (mu, om),
+        getArmAngles=lambda: (np.r_[np.zeros(3), np.full(4, .02)],
+                              np.r_[np.zeros(3), np.full(4, .1)]),
         ubcalc=SimpleNamespace(
             detectorCal=dc, n=1 - 1e-6, chi=0., phi=0.,
             angles=SimpleNamespace(anglesToHkl=lambda a, d, g, o, c, p: (a, d, g)),
@@ -1661,16 +1663,17 @@ def test_fixed_roi_geometry_reuses_pixel_direction(context, monkeypatch):
             expected[i, selection, :5] = np.array([alpha, delta, gamma, delta, gamma]).T
         expected[i, :, 5] = scan.axis
     calls = []
+    batch = dc.surfaceAnglesPointFrames
 
     def counted(y, x, *args):
-        """Record how many detector positions are recomputed per arm group."""
+        """Record shared pixel positions in each batched geometry call."""
         calls.append((np.size(y), np.size(x)))
-        return original(y, x, *args)
+        return batch(y, x, *args)
 
-    monkeypatch.setattr(dc, "crystalAnglesPoint", counted)
+    monkeypatch.setattr(dc, "surfaceAnglesPointFrames", counted)
     actual = integration.fixed_roi_geometry(ctx, pixels)
     np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-12)
-    assert calls == [(1, 1)] * 4
+    assert calls == [(2, 2)]
 
 
 def test_failed_final_dataset_preallocation_cleans_private_job(context, monkeypatch):
@@ -1927,20 +1930,20 @@ def test_windowed_hdf5_failure_preserves_committed_paths(context, monkeypatch, f
             assert "scan" not in saved
 
 
-def test_cancel_during_ram_writeback_stops_before_next_batch(context, monkeypatch):
+def test_cancel_during_ram_line_write_stops_before_publication(context, monkeypatch):
     """A cancelled retained-RAM job discards the current unpublished output."""
     from orgui.app.rocking_sparse_writer import _SparseRockingWriter
 
     ctx, scan, file = context
     ctx = replace(ctx, fscan=scan)
     writes = []
-    original = _SparseRockingWriter.write_packed
+    original = _SparseRockingWriter.write_derived
 
-    def write(writer, frames, values):
+    def write(writer, name, rows, frames, values, **kwargs):
         writes.append(frames.copy())
-        original(writer, frames, values)
+        original(writer, name, rows, frames, values, **kwargs)
 
-    monkeypatch.setattr(_SparseRockingWriter, "write_packed", write)
+    monkeypatch.setattr(_SparseRockingWriter, "write_derived", write)
     progress = SimpleNamespace(
         update=lambda value: None, wasCanceled=lambda: bool(writes), finish=lambda: None
     )
