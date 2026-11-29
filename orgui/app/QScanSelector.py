@@ -2779,7 +2779,9 @@ class IntegrationOptionsDialog(qt.QDialog):
         elif calibrated:
             status = (
                 "Calibrated F² scale; detector efficiency and external "
-                "transmission are currently explicit unity assumptions."
+                "transmission are currently explicit unity assumptions. "
+                "Right-click a calibrated structure-factor result in ROI "
+                "integrated data and choose Plot absolute reflectivity."
             )
         else:
             status = "Relative F² scale (arbitrary units)"

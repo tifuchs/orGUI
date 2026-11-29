@@ -7,6 +7,9 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Calibrated stationary and integrated rocking results now offer **Plot
+  absolute reflectivity** in the database, with propagated counting errors.
+
 - Rocking ROI extraction can use a peak half-width in motor degrees for each
   predicted peak. It reads the images needed across the selected lines and
   stores covered samples in dense-shaped HDF5 arrays. The Config menu now

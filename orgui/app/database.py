@@ -50,13 +50,72 @@ from collections.abc import Mapping
 import numpy as np
 
 from .. import resources
-from .config_data import ConfigData, ConfigHandler
+from ..datautils.xrayutils.corrections import detector, measurement
+from .config_data import CURVE_CORRECTIONS_GROUP, ConfigData, ConfigHandler
 from .rocking_virtual_angles import _delete_angle_node, _rename_angle_node
 
 import logging
 from silx.io.dictdump import dicttonx, nxtodict
 
 logger = logging.getLogger(__name__)
+
+
+def _absolute_f2_source(roi):
+    """Find the extraction that supplied an absolutely scaled, reduced F2."""
+    if "counters/F2_hkl" not in roi:
+        return None
+    reduction = roi.get("reduction")
+    if reduction is None:
+        scale = roi.get(f"{CURVE_CORRECTIONS_GROUP}/identity/scale_convention")
+        if scale is not None and scale.asstr()[()] == "total_flux_calibrated":
+            return roi
+    else:
+        # A missing H at extraction can be supplied during rocking reduction.
+        # The reduction records whether H and detector acceptance were applied.
+        attrs = reduction.attrs
+        if (
+            attrs.get("scale_convention") in (
+                "total_flux_calibrated", "total_flux_calibrated_incomplete"
+            )
+            and attrs.get("acceptance_applied")
+            and attrs.get("illumination_convention") == "total_flux_H"
+            and attrs.get("active_area_applied")
+        ):
+            return roi.parent.parent
+    return None
+
+
+def _reflectivity_curve(roi, source):
+    """Convert the saved F2 and its counting error to dimensionless reflectivity."""
+    profile = source[CURVE_CORRECTIONS_GROUP]["profile"]
+    angles = roi["sixc_angles"]
+    if angles.attrs["unit"] != "deg":
+        raise ValueError("Expected saved six-circle angles in degrees")
+    alpha = np.deg2rad(angles["alpha"][()])
+    gamma = np.deg2rad(angles["gamma"][()])
+    if source == roi:
+        # Undo the actual ROI-mean inverse polarization used to produce F2.
+        inverse = roi["counters/Pfactor_croi"][()]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            polarization = np.where(inverse > 0, 1.0 / inverse, np.nan)
+    else:
+        config = source["configuration"]
+        switches = config["orgui/integration_corrections/switches"]
+        polarization = 1.0
+        if switches["use_polarization"][()]:
+            calibration = config["instrument/detector_SXRD"]
+            polarization = detector.polarization_from_surface_angles(
+                alpha, gamma, np.deg2rad(angles["delta"][()]),
+                calibration["polarization_axis"][()], calibration["polarization"][()],
+            )
+    physical = (alpha > 0) & (alpha <= np.pi / 2) & (gamma > 0) & (gamma <= np.pi / 2)
+    factor = measurement.reflectivity_from_structure_factor(
+        1.0, profile["wavelength_angstrom"][()], profile["unitcell_area_angstrom2"][()],
+        np.where(physical, alpha, np.nan), np.where(physical, gamma, np.nan),
+        polarization=polarization,
+    )
+    counters = roi["counters"]
+    return counters["F2_hkl"][()] * factor, counters["F2_hkl_errors"][()] * factor
 
 
 def config_data_to_json(config):
@@ -747,6 +806,16 @@ class DataBase(qt.QMainWindow):
         action.triggered.connect(lambda: self.view_data_callback(obj))
         menu.addAction(action)
 
+        roi = obj.h5py_object
+        if obj.ntype is h5py.Dataset and roi.name.endswith("/counters/F2_hkl"):
+            roi = roi.parent.parent
+        if isinstance(roi, h5py.Group) and roi.attrs.get("orgui_meta") == "roi":
+            source = _absolute_f2_source(roi)
+            if source is not None:
+                action = qt.QAction("Plot absolute reflectivity", menu)
+                action.triggered.connect(lambda: self._plot_reflectivity(roi, source))
+                menu.addAction(action)
+
         if obj.ntype is h5py.Dataset:
             roi_node = self.get_roinode(obj.h5py_object)
             if roi_node is not None:
@@ -804,6 +873,23 @@ class DataBase(qt.QMainWindow):
                     "show_dialog": True,
                     "dialog_level": logging.WARNING,
                     "parent": self,
+                },
+            )
+
+    def _plot_reflectivity(self, roi, source):
+        try:
+            values, errors = _reflectivity_curve(roi, source)
+            axis = roi.attrs["axes"]
+            self.plot.addCurve(
+                roi[axis][()], values, yerror=errors,
+                legend=f"{roi.name} reflectivity", xlabel=axis,
+                ylabel="Reflectivity (reflected / incident photons)",
+            )
+        except Exception:
+            logger.exception(
+                "Cannot plot absolute reflectivity from the saved integration.",
+                extra={
+                    "show_dialog": True, "title": "Plot reflectivity", "parent": self
                 },
             )
 

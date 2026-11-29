@@ -57,10 +57,27 @@ import numpy as np
 
 __all__ = [
     "pixel_factors",
+    "polarization_from_surface_angles",
     "polarization_arm_correction",
     "roi_mean_inverse_polarization",
     "roi_mean_inverse_solid_angle",
 ]
+
+
+def polarization_from_surface_angles(alpha, gamma, delta, axis, fraction):
+    """Return the direct polarization factor for the outgoing z-axis ray.
+
+    Incidence, exit, in-plane scattering and polarization-axis rotation are
+    in radians. The fraction of horizontal polarization is dimensionless.
+    """
+    horizontal = (
+        np.sin(alpha) * np.cos(delta) * np.cos(gamma) + np.cos(alpha) * np.sin(gamma)
+    )
+    vertical = np.sin(delta) * np.cos(gamma)
+    cosine, sine = np.cos(axis), np.sin(axis)
+    p_hor = 1.0 - (cosine * horizontal + sine * vertical) ** 2
+    p_ver = 1.0 - (-sine * horizontal + cosine * vertical) ** 2
+    return fraction * p_hor + (1.0 - fraction) * p_ver
 
 
 def pixel_factors(detector, solid_angle=False, polarization=False, shape=None):

@@ -41,6 +41,7 @@ import warnings
 from functools import partial
 
 from ._pyfai_compat import _contiguous_equation, _ensure_pyfai_array_safety
+from .corrections.detector import polarization_from_surface_angles
 
 
 from .HKLVlieg import (
@@ -625,23 +626,9 @@ class Detector2D_SXRD(geometry.Geometry):
         evaluators disagree with :meth:`polarizationArray` for every nonzero
         configured axis.
         """
-        fraction = self._polFactor
-        horizontal_projection = (
-            np.sin(alpha_i) * np.cos(delta) * np.cos(gamma)
-            + np.cos(alpha_i) * np.sin(gamma)
+        return polarization_from_surface_angles(
+            alpha_i, gamma, delta, self._polAxis, self._polFactor
         )
-        vertical_projection = np.sin(delta) * np.cos(gamma)
-        cosine = np.cos(self._polAxis)
-        sine = np.sin(self._polAxis)
-        rotated_horizontal = (
-            cosine * horizontal_projection + sine * vertical_projection
-        )
-        rotated_vertical = (
-            -sine * horizontal_projection + cosine * vertical_projection
-        )
-        p_hor = 1.0 - rotated_horizontal**2
-        p_ver = 1.0 - rotated_vertical**2
-        return fraction * p_hor + (1.0 - fraction) * p_ver
 
     def polarizationAtPointPairs(self, rows, columns, alpha, gamma_arm, delta_arm):
         """Pair pixels with their own incidence and primary-beam arm angles (rad)."""

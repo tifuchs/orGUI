@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import h5py
+import numpy as np
 import pytest
 from silx.gui import qt
 
@@ -54,6 +55,69 @@ def database(tmp_path, monkeypatch):
 def test_temporary_database_is_open_after_creation(database):
     assert database.isOpen()
     assert os.path.isfile(database._filepath)
+
+
+@pytest.mark.parametrize("select_counter", [False, True])
+def test_plot_absolute_reflectivity_from_rocking_reduction(database, select_counter):
+    """The menu plots calibrated peak reflectivity and its one-sigma error."""
+    from orgui.datautils.xrayutils.corrections.measurement import total_flux_prefactor
+
+    source = database.nxfile.create_group("scan/measurement/rocking")
+    profile = source.create_group("ctr_curve_v3/profile")
+    profile["wavelength_angstrom"] = 1.5
+    profile["unitcell_area_angstrom2"] = 30.
+    config = source.create_group("configuration")
+    switches = config.create_group("orgui/integration_corrections/switches")
+    switches["use_polarization"] = True
+    detector = config.create_group("instrument/detector_SXRD")
+    detector["polarization_axis"] = 0.
+    detector["polarization"] = 1.
+    roi = source.create_group("measurement/rod")
+    roi.attrs["orgui_meta"] = "roi"
+    angles = roi.create_group("sixc_angles")
+    angles.attrs["unit"] = "deg"
+    angles["alpha"] = [10., 20., 0.]
+    angles["gamma"] = [10., 30., 5.]
+    angles["delta"] = [0., 0., 0.]
+    axis = "trajectory/s" if select_counter else "trajectory/point_index"
+    roi.attrs["axes"] = axis
+    roi[axis] = [1., 2., 3.]
+    roi["counters/F2_hkl"] = [1e4, 2e4, 3e4]
+    roi["counters/F2_hkl_errors"] = [10., 20., 30.]
+    reduction = roi.create_group("reduction")
+    reduction.attrs.update(
+        scale_convention="total_flux_calibrated_incomplete",
+        illumination_convention="total_flux_H", active_area_applied=True,
+        acceptance_applied=True,
+    )
+    db_plot = database.plot = Mock()
+    selected = roi["counters/F2_hkl"] if select_counter else roi
+    node = SimpleNamespace(h5py_object=selected, ntype=type(selected), name="F2_hkl")
+
+    def actions():
+        menu = qt.QMenu()
+        database._fillNexusTreeviewMenu(SimpleNamespace(
+            source=lambda: SimpleNamespace(selectedH5Nodes=lambda: [node]),
+            menu=lambda: menu,
+        ))
+        return menu, {a.text(): a for a in menu.actions()}
+
+    menu, items = actions()
+    items["Plot absolute reflectivity"].trigger()
+    args, kwargs = db_plot.addCurve.call_args
+    alpha, gamma = np.deg2rad([[10., 20.], [10., 30.]])
+    scale = (total_flux_prefactor(1.5, 30.) * np.cos(alpha + gamma) ** 2
+             / (np.sin(alpha) * np.sin(gamma)))
+    assert kwargs["xlabel"] == axis
+    np.testing.assert_array_equal(args[0], [1., 2., 3.])
+    np.testing.assert_allclose(args[1], [1e4 * scale[0], 2e4 * scale[1], np.nan])
+    np.testing.assert_allclose(kwargs["yerror"], [10 * scale[0], 20 * scale[1], np.nan])
+    reduction.attrs["acceptance_applied"] = False
+    assert "Plot absolute reflectivity" not in actions()[1]
+    reduction.attrs.update(
+        acceptance_applied=True, scale_convention="total_flux_relative"
+    )
+    assert "Plot absolute reflectivity" not in actions()[1]
 
 
 def test_close_does_not_keep_a_stale_file_handle(database):

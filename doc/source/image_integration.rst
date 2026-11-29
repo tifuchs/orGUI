@@ -726,6 +726,25 @@ forward/inverse functions and the absolute-reflectivity conversion.
 ``doc/physics/ctr_structure_factor_physics.tex`` is a typeset reference for
 every normalization and integration interval described here.
 
+Plotting absolute reflectivity
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+In **ROI integrated data**, right-click the saved integration result or its
+``counters/F2_hkl`` dataset and choose **Plot absolute reflectivity**. The
+action uses the calibration saved with the scan. It is available for
+stationary and integrated rocking results reduced with calibrated total flux,
+fluence normalization, footprint and the CTR structure-factor correction.
+Rocking results also require the detector acceptance correction.
+
+The plot shows dimensionless :math:`R` against the saved trajectory, with
+the counting uncertainties propagated from :math:`|F_{hkl}|^2`. For a
+stationary specular ROI that collects the full reflected beam, this gives
+the background-subtracted reflected photons divided by the incident photons
+that hit the sample. If only part of the beam hits, the denominator is the
+calibrated frame fluence times the intercepted fraction. For a rocking
+scan, the conversion uses the integrated peak and its incidence and exit
+angles. It restores the beam polarization factor when the reduction removed
+it. Off specular, the fraction refers to the selected diffraction rod.
 
 Exposure and Monitor Normalization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -629,6 +629,54 @@ def test_shape_policy_cache_cancellation_and_validation(context, monkeypatch):
     assert len(calls) == 2
 
 
+def test_stationary_reflectivity_matches_intercepted_photon_ratio(context):
+    """Recover net photons / intercepted photons after a calibrated F2 reduction."""
+    from orgui.app.database import _absolute_f2_source, _reflectivity_curve
+    from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
+
+    ctx, scan, file = context
+    alpha = np.deg2rad(np.linspace(0.5, 3.5, len(scan)))
+    scan.exposure_time = 1.0 + scan.axis
+    flux = 10_000.
+    ctx.config_snapshot.corrections = CorrectionState(
+        total_flux_calibrated=True, total_incident_flux=flux,
+        horizontal_interception="fraction", horizontal_intercepted_fraction=0.8,
+    )
+    profile = gaussian_profile(160e-6)
+    footprint = SimpleNamespace(beamProfile=lambda: profile, sampleLength=lambda: .01)
+    options = ctx.scanSelector.get_integration_options()
+    options.update(lorentz=True, normalization=True, footprint=True,
+                   polarization=True, polarization_mode="center")
+    ctx.ubcalc.detectorCal.polarizationAtPointsFrames = (
+        lambda row, col, alpha, *args: np.cos(2 * alpha[:, None]) ** 2
+    )
+    ray = np.zeros((len(scan), 9))
+    ray[:, 4] = alpha
+    ray[:, 5] = scan.axis
+    ray[:, 6:] = [3., 3., 1.]
+    other = ray.copy()
+    other[:, -1] = 0
+    ctx = replace(
+        ctx, getMuOm=lambda: (alpha, np.zeros_like(alpha)),
+        getROIloc=lambda: (ray, other),
+        scanSelector=integration.prepared_selector(
+            options, 0, [0, 0, 0], [0, 0, 1], [3, 3], footprint
+        ),
+    )
+    result = integration.integrate_stationary_scan(ctx)
+    assert result["status"] == "success", result
+    roi = next(iter(file["scan/measurement"].values()))
+    values, errors = _reflectivity_curve(roi, _absolute_f2_source(roi))
+    incident = flux * scan.exposure_time * .8 * profile.flux_on_sample(alpha, .01)
+    np.testing.assert_allclose(values, 4 * (95 + scan.axis) / incident)
+    # Equal-area signal and background regions each contain four pixels.
+    net_variance = 4 * (100 + scan.axis) + 4 * 5
+    np.testing.assert_allclose(errors, np.sqrt(net_variance) / incident)
+    scale = roi["ctr_curve_v3/identity/scale_convention"]
+    scale[()] = "total_flux_relative"
+    assert _absolute_f2_source(roi) is None
+
+
 def test_rocking_writer_keeps_normalization_names_as_shared_metadata(context):
     """Encoded component names must not be appended as ROI curve rows."""
     from orgui.app.database import RockingBatchWriter
