@@ -74,13 +74,13 @@ def test_shared_coincident_public_endpoints_and_batch(monkeypatch, direction):
 
     monkeypatch.setattr(ensemble.DWBAState, "_atomic_model_snapshot",
                         _shifted_snapshot)
-    coherent = model.coherent_model.dwba.evaluate(*_hkl()).reflectivity
+    coherent = model.coherent_model.dwba.evaluate(*_hkl()).field_intensity
     for fraction in (0., .20542522935100496, 1.):
         model.incoherent_fraction = fraction
         with model.dwba.batch():
             actual = model.dwba.evaluate(*_hkl(), bulk_attenuation=0.)
             again = model.dwba.evaluate(*_hkl(), bulk_attenuation=0.)
-        assert_allclose(actual.reflectivity,
+        assert_allclose(actual.field_intensity,
                         (1 - fraction) * coherent
                         + fraction * expected.incoherent_intensity,
                         rtol=2e-12, atol=1e-18)

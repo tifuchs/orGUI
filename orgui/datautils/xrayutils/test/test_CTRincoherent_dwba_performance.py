@@ -14,7 +14,11 @@ from .test_CTRincoherent_dwba import _hkl, _model
 
 
 def _old_intensity(model, hkl, **options):
-    """Reference the original complete-state algorithm, without the fast basis."""
+    """Reference the original complete-state algorithm, without the fast basis.
+
+    The states are mixed as field intensities; the returned value is the flux
+    reflectivity, as reported by ``DWBAEnsembleResult.reflectivity``.
+    """
     native = model.coherent_model.dwba.evaluate(*hkl, **options)
     candidates = model.target_surface()._profile_candidates()
     low, high, masses, *_ = model.target_surface()._height_state_selection(
@@ -44,10 +48,10 @@ def _old_intensity(model, hkl, **options):
             else result.total_amplitude * phase)
         amplitude += mass * field
         intensity += mass * abs(field)**2
-    coherent = (native.reflectivity if model.optical_reference == "shared"
+    coherent = (native.field_intensity if model.optical_reference == "shared"
                 else abs(amplitude)**2)
     kappa = model.incoherent_fraction
-    return (1 - kappa)*coherent + kappa*intensity
+    return ((1 - kappa)*coherent + kappa*intensity) * native.flux_factor
 
 
 def _work_counts(monkeypatch):

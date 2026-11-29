@@ -156,6 +156,12 @@ positive vacuum wavevector for a dry sample. The design note
 Eq. (1.33) with a minus sign because it uses the negative-root convention
 :math:`k_{z,0,f}=-\kappa_f`.  The two are identical.
 
+:math:`r_{\mathbf{h}}` is a ratio of field **amplitudes**, normalized to the
+exit wave.  It is not itself a reflectivity: off specular the flux
+reflectivity carries the additional factor
+:math:`\mathrm{Re}\,\kappa_f/\mathrm{Re}\,\kappa_i` described under
+``reflectivity`` below.
+
 The classical electron radius therefore enters **once**, inside this
 prefactor.  The separate convention, in which a bare matrix element becomes a
 cross-section kernel through :math:`r_e^2|F_{\mathbf{h}}|^2`, applies to
@@ -227,9 +233,42 @@ members are not independent.
    :math:`r_0\to4\pi r_e\overline{\rho}_f/Q_z^2` and it tends to
    :math:`F_{\mathbf{h}}+A_{\mathrm{ref}}\overline{\rho}_f/(iQ_z)`,
    the full kinematic structure factor of the actual density.
+``field_intensity``
+   *Derived.*  The squared field amplitude :math:`|r|^2=|r_0+r_{\mathbf{h}}|^2`,
+   with no flux factor.  This is the quantity that ``amplitude_prefactor``
+   converts into an effective :math:`|F|^2`; off specular it is **not** a
+   reflectivity.
+``flux_factor``
+   *Derived.*  :math:`\mathrm{Re}\,\kappa_f/\mathrm{Re}\,\kappa_i`, with both
+   normal wavevectors :math:`\kappa=k_0 n_{\mathrm{ambient}}\sin\alpha` in the
+   incident medium.  It is exactly one on specular points.
 ``reflectivity``
-   *Derived.*  The coherent specular reflectivity :math:`|r_0+r_{\mathbf{h}}|^2`.  This is the
-   primary intensity observable.  On the specular rod at small angles it is
+   *Derived.*  The flux reflectivity
+
+   .. math::
+
+      R=|r_0+r_{\mathbf{h}}|^2\,
+        \frac{\mathrm{Re}\,\kappa_f}{\mathrm{Re}\,\kappa_i},
+
+   the fraction of the incident photon flux scattered into the rod, i.e. the
+   conventional X-ray reflectivity on every rod.  The factor is the ratio of
+   the normal energy flux of the outgoing and incident plane waves through the
+   same sample area: the incident footprint grows as :math:`1/\sin\alpha_i`,
+   and the exit beam leaving it has the cross-section :math:`\sin\alpha_f`.
+   For a dry sample, :math:`R` of the scattered amplitude alone is Vlieg (1997)
+   equation (63) with :math:`P_r=1`,
+
+   .. math::
+
+      |r_{\mathbf{h}}|^2\,\frac{\kappa_f}{\kappa_i}
+      =\frac{r_e^2\lambda^2}{A_{\mathrm{ref}}^2\sin\alpha_i\sin\alpha_f}
+       \,|F_{\mathbf{h}}|^2 ,
+
+   the same relation :doc:`ctr_structure_factors` uses to convert between
+   reflectivity and structure-factor data.  :math:`R` is symmetric in the two
+   angles; ``field_intensity`` is not.
+
+   This is the primary intensity observable.  On the specular rod at small angles it is
    *exact* up to the first-order truncation in the contrast: the problem is
    genuinely one-dimensional there, so the scalar reduction involves no
    approximation and the ``s`` and ``p`` channels become degenerate, while
@@ -241,8 +280,8 @@ members are not independent.
    relative error near :math:`10^{-4}` at one tenth of the critical angle,
    rising to a few percent near :math:`\alpha_c`, and falling quadratically as
    the contrast error is reduced.  Squaring the amplitude rather than expanding
-   it also keeps the result non-negative.  ``reflectivity`` requires an
-   entirely specular, same-polarization, semi-infinite result.
+   it also keeps the result non-negative.  ``reflectivity`` and
+   ``field_intensity`` require a semi-infinite result.
 
 Quantities that are one expression away are deliberately not provided, so that
 there is exactly one way to spell each of them:
@@ -302,19 +341,26 @@ of both the crystal and the measurements. Each measured CTR must carry a
 non-``None``
 :class:`~orgui.datautils.xrayutils.CTRplotutil.PolarizationReduction`.
 The incident ``s_fraction`` and outgoing analyser setting select only the
-required one, two, or four polarization channels; their field intensities are
+required one, two, or four polarization channels; their intensities are
 summed incoherently.
 
 The prediction remains in each dataset's stored quantity. If
-:math:`R_{\mathrm{res}}` is the direct or resolution-broadened field intensity,
-:math:`c` is ``DWBAResult.amplitude_prefactor`` at the central geometry, and
-:math:`P` is the conventional polarization factor stored for F data, then
+:math:`R_{\mathrm{res}}` is the direct or resolution-broadened flux
+reflectivity (``DWBAResult.reflectivity``), :math:`I_{\mathrm{res}}` the
+corresponding field intensity (``DWBAResult.field_intensity``), :math:`c` is
+``DWBAResult.amplitude_prefactor`` at the central geometry, and :math:`P` is
+the conventional polarization factor stored for F data, then
 
 .. math::
 
    \widehat R = R_{\mathrm{res}}, \qquad
-   \widehat F = \frac{\sqrt{R_{\mathrm{res}}/P}}{|c|}.
+   \widehat F = \frac{\sqrt{I_{\mathrm{res}}/P}}{|c|}.
 
+The two differ only off specular, by the flux factor
+:math:`\sin\alpha_f/\sin\alpha_i` in a transparent ambient, so stored R on a
+non-specular rod must be the absolutely or relatively scaled flux
+reflectivity, as produced by
+:func:`orgui.datautils.xrayutils.corrections.measurement.reflectivity_from_structure_factor`.
 ``P=None`` means :math:`P=1`. Corrected reflectivity data cannot carry P:
 stored R is compared directly with :math:`\widehat R`. The optimizer never
 converts measured values or uncertainties between F and R. Signed and zero
@@ -343,8 +389,9 @@ Every record is checked against its H, K, and L coordinates; periodic rotations
 such as an omega shift by :math:`2\pi` remain equivalent. The existing
 ``chi=phi=0`` limitation of the measured-angle DWBA path still applies.
 
-Resolution always averages field intensity before the F/R representation is
-formed. Measured-grid ``calculation="convolve"`` and fixed-width
+Resolution always averages intensity before the F/R representation is
+formed: the flux reflectivity for R data, the field intensity for F data, each
+evaluated at the sampled geometry. Measured-grid ``calculation="convolve"`` and fixed-width
 ``calculation="sample"`` are supported. Fitting widths with regenerated
 sampling grids is not; use fitted-width convolution instead. Details and code
 are in :doc:`ctr_resolution`.
@@ -390,9 +437,10 @@ Every terrace state includes the semi-infinite substrate, all films, the
 surface termination and signed film replacement. Their amplitudes interfere
 within each state. Orientational domains retain their native coherent
 amplitude weights. Incident and analysed exit polarization channels are then
-summed in intensity. The result exposes ``reflectivity`` and
-``amplitude_prefactor``, with the same units as the coherent API, but has no
-mixed complex amplitude. The ``evaluate_from_glancing`` and
+summed in intensity. The result exposes ``reflectivity``, ``field_intensity``,
+``flux_factor`` and ``amplitude_prefactor``, with the same meaning and units as
+the coherent API, but has no mixed complex amplitude. States are mixed as
+field intensities; ``reflectivity`` applies the common flux factor afterwards. The ``evaluate_from_glancing`` and
 ``evaluate_from_vlieg`` variants accept angles in radians.
 
 Two optical-reference policies describe different physical assumptions:
@@ -415,7 +463,8 @@ Two optical-reference policies describe different physical assumptions:
 For both policies the fully incoherent endpoint is
 :math:`\sum_n p_n |r_n|^2`, and intermediate fractions interpolate between
 the two intensity endpoints. ``coherent_intensity`` and
-``incoherent_intensity`` expose those endpoints; the latter is ``None`` on
+``incoherent_intensity`` expose those endpoints as field intensities; the
+latter is ``None`` on
 the shared, zero-fraction fast path. Native retained terrace probabilities
 are normalized once using the same ``exact_layer_count`` and tail policy as
 kinematic height domains. A single height reproduces native coherent DWBA
@@ -423,7 +472,8 @@ under either policy. For a Born comparison, match the polarization vector
 contractions and pass the kinematic empirical attenuation explicitly as
 ``bulk_attenuation``; the DWBA default remains zero.
 
-Resolution convolution and sampling act on the mixed field intensity, before
+Resolution convolution and sampling act on the mixed intensity (flux
+reflectivity for R data, field intensity for F data), before
 polarization-reduction factors, the central-point amplitude prefactor, and
 the square root used for structure-factor data. Independent components above
 the target stay at their mean stacked positions, as in the kinematic wrapper;
@@ -597,10 +647,11 @@ models unless ``angles_in_ambient=True`` explicitly identifies local angles;
 entrance-interface propagation cannot be inferred from external angles alone.
 Fitting from ``CTRScanGeometry`` without measured angle records generates local
 angles automatically. Measured external records still require cell optics.
-Reflectivity is the local squared field-amplitude ratio at a
-finite reference plane in water. Cell windows, remote air/water refraction and
+Reflectivity is the local normal-flux ratio,
+:math:`|r|^2\,\mathrm{Re}\,\kappa_f/\mathrm{Re}\,\kappa_i`, at a finite
+reference plane in water. Cell windows, remote air/water refraction and
 macroscopic absorption paths must be applied separately. In absorbing incident
-media this ratio is not a globally conserved reflected-flux fraction.
+media this local ratio is not a globally conserved reflected-flux fraction.
 
 ``WaterModel`` has two physical families, ``step`` and ``layered``.
 The fitting path uses an onset-only optical reference and analytic molecular

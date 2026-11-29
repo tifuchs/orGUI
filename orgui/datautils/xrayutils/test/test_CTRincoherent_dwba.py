@@ -50,7 +50,7 @@ def test_shared_coherent_endpoint_and_probability_weighted_states(profile):
     model.incoherent_fraction = .205
     partial = model.dwba.evaluate(*_hkl())
     assert_allclose(partial.reflectivity, .795 * expected + .205 * large.reflectivity)
-    assert_allclose(large.reflectivity, large.incoherent_intensity)
+    assert_allclose(large.field_intensity, large.incoherent_intensity)
     assert np.all(np.isfinite(partial.reflectivity))
 
 
@@ -87,7 +87,7 @@ def test_state_specific_against_independent_flat_films(channels):
     assert_allclose(result.incoherent_intensity, intensity, rtol=3e-9, atol=1e-17)
     assert_allclose(result.coherent_intensity, abs(amplitude)**2,
                     rtol=3e-9, atol=1e-17)
-    assert_allclose(result.reflectivity, .795 * abs(amplitude)**2 + .205 * intensity,
+    assert_allclose(result.field_intensity, .795 * abs(amplitude)**2 + .205 * intensity,
                     rtol=3e-9, atol=1e-17)
 
 
@@ -110,7 +110,7 @@ def test_shared_fields_against_independent_flat_films():
         amplitude += probability * field
         intensity += probability * abs(field)**2
     assert_allclose(amplitude, native.total_amplitude, rtol=2e-9, atol=1e-12)
-    assert_allclose(model.dwba.evaluate(*_hkl()).reflectivity,
+    assert_allclose(model.dwba.evaluate(*_hkl()).field_intensity,
                     intensity, rtol=2e-9, atol=1e-17)
 
 
@@ -141,7 +141,7 @@ def test_weak_optics_born_limit_matches_kinematic_ensemble(policy, channels):
         ("p", "p"): np.cos(ai)*np.cos(af) - np.sin(ai)*np.sin(af)*ca,
     }[channels]
     expected = model.F2(h, k, ell) * contraction**2
-    actual = result.reflectivity / abs(result.amplitude_prefactor)**2
+    actual = result.field_intensity / abs(result.amplitude_prefactor)**2
     assert_allclose(actual, expected, rtol=2e-6, atol=1e-24)
 
 
@@ -224,11 +224,15 @@ def test_optimizer_convolves_mixed_field_intensity_before_conversion(
     angles = _generated_angles(optimizer.xtal, ctr)
 
     def field_at(h, k, ell):
-        """Evaluate field intensity at the resolution quadrature points."""
+        """Evaluate R, or field intensity for F, at the quadrature points."""
         local = _generated_angles(optimizer.xtal, ctr, h=h, k=k, l_values=ell)
-        return optimizer.model.dwba.polarization_reflectivity_from_vlieg(
-            *(local[name] for name in local.dtype.names), s_fraction=.6,
-            outgoing="unanalysed")
+        local = tuple(local[name] for name in local.dtype.names)
+        value = optimizer.model.dwba.polarization_reflectivity_from_vlieg(
+            *local, s_fraction=.6, outgoing="unanalysed")
+        if quantity == "reflectivity":
+            return value
+        # Structure-factor data reduce |r|^2, without the normal-flux factor.
+        return value / optimizer.xtal.dwba.evaluate_from_vlieg(*local).flux_factor
 
     if calculation == "sample":
         field = CTRresolution.sample_intensity(

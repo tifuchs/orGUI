@@ -776,9 +776,20 @@ class CTROptimizer:
             )
 
     def _dwba_intensity_and_prefactor(self, ctr, angles):
-        """Evaluate requested polarization pairs and return R and c."""
+        """Evaluate requested polarization pairs and return intensity and c.
+
+        Reflectivity data get the flux reflectivity R (``reflectivity``,
+        including the normal-flux factor off specular). Structure-factor data
+        get the field intensity ``|r|^2``, which converts to an effective
+        ``|F|`` through the amplitude prefactor c.
+        """
         reduction = ctr.reduction.polarization
         state = self.model.dwba
+        observable = (
+            "reflectivity"
+            if ctr.reduction.quantity == "reflectivity"
+            else "field_intensity"
+        )
         intensity = None
         prefactor = None
         pairs = self.xtal.dwba._polarization_pairs(
@@ -793,7 +804,7 @@ class CTROptimizer:
                 bulk_mode="semi_infinite",
                 bulk_attenuation=self._dwba_bulk_attenuation,
             )
-            contribution = weight * np.asarray(result.reflectivity)
+            contribution = weight * np.asarray(getattr(result, observable))
             intensity = (
                 contribution if intensity is None else intensity + contribution
             )
@@ -802,7 +813,7 @@ class CTROptimizer:
         intensity = np.asarray(intensity, dtype=np.float64)
         if not np.all(np.isfinite(intensity)) or np.any(intensity < 0.0):
             raise ValueError(
-                f"{ctr!r}: DWBA field intensity is not nonnegative finite"
+                f"{ctr!r}: DWBA {observable} is not nonnegative finite"
             )
         return intensity, prefactor
 

@@ -87,7 +87,13 @@ def _ctr(
     return ctr
 
 
-def _direct_intensity_and_prefactor(state, ctr, angles):
+def _direct_intensity_and_prefactor(state, ctr, angles, observable=None):
+    if observable is None:
+        observable = (
+            "reflectivity"
+            if ctr.reduction.quantity == "reflectivity"
+            else "field_intensity"
+        )
     polarization = ctr.reduction.polarization
     intensity = None
     prefactor = None
@@ -100,7 +106,7 @@ def _direct_intensity_and_prefactor(state, ctr, angles):
                 polarization_i=polarization_i,
                 polarization_f=polarization_f,
             )
-            contribution = weight * result.reflectivity
+            contribution = weight * getattr(result, observable)
             intensity = contribution if intensity is None else intensity + contribution
             if prefactor is None:
                 prefactor = result.amplitude_prefactor
@@ -186,6 +192,53 @@ def test_mixed_f_and_r_predictions_keep_observations_in_stored_quantities():
         ),
     )
     assert all(ctr.err is None for ctr in optimizer.calculated_CTRs)
+
+
+def test_off_specular_reflectivity_prediction_is_flux_reflectivity():
+    """Stored R off specular is compared with |r|^2 * sin(alpha_f)/sin(alpha_i).
+
+    Structure-factor data on the same rod keep the field-intensity reduction,
+    so only the reflectivity prediction carries the normal-flux factor.
+    """
+    crystal = _crystal()
+    geometry = CTRplotutil.CTRScanGeometry("in", np.deg2rad(0.4))
+    l_values = np.array([0.3, 0.6, 0.9])
+    rods = CTRplotutil.CTRCollection(
+        [
+            _ctr(crystal, hk=(1.0, 0.0), geometry=geometry, l_values=l_values),
+            _ctr(
+                crystal,
+                hk=(1.0, 0.0),
+                quantity="structure_factor",
+                geometry=geometry,
+                l_values=l_values,
+            ),
+        ]
+    )
+    optimizer = CTRopt.CTROptimizer(
+        crystal, rods, scale_policy={"F": "fixed", "R": "fixed"}
+    )
+    optimizer.set_dwba()
+    optimizer.prepareFit()
+
+    reflectivity_rod, structure_rod = optimizer.CTRs
+    angles = reflectivity_rod.angles
+    field, prefactor = _direct_intensity_and_prefactor(
+        optimizer.xtal.dwba, reflectivity_rod, angles, "field_intensity"
+    )
+    result = optimizer.xtal.dwba.evaluate_from_vlieg(
+        *(angles[name] for name in angles.dtype.names)
+    )
+    alpha_i, alpha_f = result.prepared.alpha_i, result.prepared.alpha_f
+    assert not np.any(result.prepared.is_specular)
+    assert not np.allclose(alpha_i, alpha_f)
+    flux = np.sin(alpha_f) / np.sin(alpha_i)
+
+    np.testing.assert_allclose(
+        optimizer.flat_prediction(),
+        np.concatenate([field * flux, np.sqrt(field) / np.abs(prefactor)]),
+        rtol=1e-12,
+    )
 
 
 def test_global_reflectivity_scale_multiplies_live_predictions():

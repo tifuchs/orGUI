@@ -14,7 +14,8 @@ import numpy as np
 
 from .CTRdistributions import PoissonProfile
 from .CTRdwba import (
-    _amplitude_prefactor, DWBAState, _PreparedGeometry, _hash_arrays, _readonly_result,
+    _amplitude_prefactor, _flux_factor, DWBAState, _PreparedGeometry, _hash_arrays,
+    _readonly_result,
 )
 from .CTRoptics import StratifiedProfile
 from .CTRuc import WaterModel
@@ -225,22 +226,36 @@ class _SharedTerraceBasis:
 class DWBAEnsembleResult:
     """One polarization channel's mixed field intensity, without an amplitude.
 
-    ``reflectivity`` is dimensionless ``|r|^2`` (no normal-flux correction), as
+    ``field_intensity`` is dimensionless ``|r|^2`` (no normal-flux factor), as
     in DWBAResult. ``amplitude_prefactor`` converts field intensity to an
     effective squared structure factor by dividing by its squared modulus.
-    Convolve ``reflectivity`` before that conversion or taking a square root.
-    ``coherent_intensity`` and ``incoherent_intensity`` are the endpoints;
-    the latter is None when the shared coherent fast path skips the states.
-    ``prepared`` describes the common geometry and averaged optical reference;
+    Convolve ``field_intensity`` before that conversion or taking a square
+    root. ``reflectivity`` is the flux reflectivity, ``field_intensity``
+    times ``flux_factor``, as in DWBAResult. ``coherent_intensity`` and
+    ``incoherent_intensity`` are the field-intensity endpoints; the latter is
+    None when the shared coherent fast path skips the states. ``prepared``
+    describes the common geometry and averaged optical reference;
     state-specific optical fields are evaluation-local.
     """
 
     prepared: object
-    reflectivity: object
+    field_intensity: object
     amplitude_prefactor: object
     coherent_intensity: object
     incoherent_intensity: object
     optical_reference: str
+
+    @property
+    def flux_factor(self):
+        """Return ``Re(kappa_f) / Re(kappa_i)``, exactly one on specular points."""
+        return _flux_factor(self.prepared)
+
+    @property
+    def reflectivity(self):
+        """Return the flux reflectivity, ``field_intensity * flux_factor``."""
+        return _readonly_result(
+            np.asarray(self.field_intensity) * self.flux_factor,
+            self.prepared.shape, self.prepared.scalar)
 
 
 class SurfaceHeightDWBA:
@@ -380,7 +395,7 @@ class SurfaceHeightDWBA:
         if model.optical_reference == "shared":
             basis = self._shared_basis(prepared, heights)
             if basis is not None:
-                return coherent.reflectivity, basis._intensity(
+                return coherent.field_intensity, basis._intensity(
                     coherent, heights, probabilities, attenuation)
         states = self._states(heights)
         if model.optical_reference == "shared":
@@ -405,7 +420,7 @@ class SurfaceHeightDWBA:
                 amplitude = result.total_amplitude * phase
             amplitude_sum += probability * amplitude
             incoherent += probability * np.abs(amplitude)**2
-        coherent_intensity = (coherent.reflectivity
+        coherent_intensity = (coherent.field_intensity
                               if model.optical_reference == "shared"
                               else np.abs(amplitude_sum)**2)
         return coherent_intensity, incoherent
@@ -440,7 +455,7 @@ class SurfaceHeightDWBA:
         native = model.coherent_model.dwba
         prepared = getattr(native, method)(*args, **kwargs)
         coherent = native.evaluate_prepared(prepared, bulk_attenuation=attenuation)
-        coherent_intensity = coherent.reflectivity
+        coherent_intensity = coherent.field_intensity
         incoherent = None
         if fraction != 0 or model.optical_reference == "state_specific":
             coherent_intensity, incoherent = self._state_intensities(
@@ -605,7 +620,7 @@ class SurfaceHeightDWBA:
                      if shared else result.total_amplitude*phase)
             amplitude_sum += probability*field
             incoherent += probability*np.abs(field)**2
-        coherent_intensity = (coherent.reflectivity if shared
+        coherent_intensity = (coherent.field_intensity if shared
                               else np.abs(amplitude_sum)**2)
         fraction = self._model._validated_fraction()
         intensity = (1-fraction)*coherent_intensity + fraction*incoherent

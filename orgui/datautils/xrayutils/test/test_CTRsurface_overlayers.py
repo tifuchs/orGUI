@@ -141,7 +141,8 @@ def test_overlayer_dwba_complete_states(kind, profile, optical_reference, cap_ki
             first = model.dwba.evaluate(*_hkl())
             second = model.dwba.evaluate(*_hkl())
         assert_array_equal(first.reflectivity, second.reflectivity)
-        assert_allclose(first.reflectivity, (1-fraction)*coherent + fraction*incoherent,
+        assert_allclose(first.field_intensity,
+                        (1-fraction)*coherent + fraction*incoherent,
                         rtol=1e-10, atol=1e-28)
         if optical_reference == "shared" and fraction == 0:
             assert_allclose(first.reflectivity, common.reflectivity, rtol=1e-10)

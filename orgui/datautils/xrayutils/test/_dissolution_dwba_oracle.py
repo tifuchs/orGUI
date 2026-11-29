@@ -85,7 +85,7 @@ def _complete_dwba_oracle(self, method, args, kwargs):
                  if shared else result.total_amplitude*phase)
         amplitude_sum += probability*field
         incoherent += probability*np.abs(field)**2
-    coherent_intensity = (coherent.reflectivity if shared
+    coherent_intensity = (coherent.field_intensity if shared
                           else np.abs(amplitude_sum)**2)
     fraction = self._model._validated_fraction()
     intensity = (1-fraction)*coherent_intensity + fraction*incoherent

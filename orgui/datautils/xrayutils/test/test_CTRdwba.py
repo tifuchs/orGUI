@@ -569,9 +569,12 @@ def test_global_mixed_geometry_groups_specular_and_offspecular_points():
     result = crystal.dwba.evaluate_prepared(prepared)
     assert result.unperturbed_amplitude[0] != 0.0
     assert result.unperturbed_amplitude[1] == 0.0
-    np.testing.assert_allclose(
-        result.reflectivity, np.abs(result.total_amplitude) ** 2
+    field = np.abs(result.total_amplitude) ** 2
+    np.testing.assert_allclose(result.field_intensity, field)
+    flux = np.array(
+        [1.0, np.sin(prepared.alpha_f[1]) / np.sin(prepared.alpha_i[1])]
     )
+    np.testing.assert_allclose(result.reflectivity, field * flux, rtol=1e-12)
 
 
 def test_glancing_inversion_and_vlieg_round_trip_with_orientation():
@@ -896,7 +899,8 @@ def test_F_effective_inverts_the_documented_prefactor():
     )
 
 
-def test_off_specular_cross_polarization_reflectivity_is_field_intensity():
+def test_off_specular_reflectivity_is_flux_reflectivity():
+    """Off specular, R is the photon-flux ratio, not the field intensity."""
     cell = _one_atom_cell()
     crystal = CTRcalc.SXRDCrystal(cell)
     alpha_i, alpha_f, azimuth = 0.021, 0.067, 0.31
@@ -913,14 +917,71 @@ def test_off_specular_cross_polarization_reflectivity_is_field_intensity():
     assert not result.prepared.is_specular
     assert result.unperturbed_amplitude == 0.0j
     np.testing.assert_allclose(
-        result.reflectivity,
+        result.field_intensity,
         np.abs(result.total_amplitude) ** 2,
         rtol=0.0,
         atol=0.0,
     )
-    # In particular, asymmetric angles do not add a kappa_f / kappa_i factor.
-    flux_weighted = result.reflectivity * np.sin(alpha_f) / np.sin(alpha_i)
-    assert result.reflectivity != pytest.approx(flux_weighted)
+    # The dry ambient is vacuum, so Re(kappa_f) / Re(kappa_i) is the sine ratio.
+    np.testing.assert_allclose(
+        result.flux_factor, np.sin(alpha_f) / np.sin(alpha_i), rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        result.reflectivity,
+        result.field_intensity * np.sin(alpha_f) / np.sin(alpha_i),
+        rtol=1e-12,
+    )
+
+
+def test_off_specular_reflectivity_reproduces_vlieg_equation_63():
+    """The DWBA flux reflectivity of F_h is Vlieg eq. 63 with P = 1.
+
+    ``|2 pi r_e F / (A kappa_f)|**2 * kappa_f / kappa_i`` equals
+    ``r_e**2 lambda**2 |F|**2 / (A**2 sin(alpha_i) sin(alpha_f))`` identically
+    in vacuum, which ties ``DWBAResult.reflectivity`` to
+    ``corrections.measurement.reflectivity_from_structure_factor``.
+    """
+    from ..corrections import measurement
+
+    cell = _one_atom_cell()
+    crystal = CTRcalc.SXRDCrystal(cell)
+    alpha_i = np.array([0.021, 0.08, 0.15])
+    alpha_f = np.array([0.067, 0.03, 0.15])
+    h, _ = _kinematics(cell, alpha_i, alpha_f, 0.31)
+    result = crystal.dwba.evaluate_from_glancing(
+        h, np.zeros_like(h), alpha_i, alpha_f
+    )
+
+    assert not np.any(result.prepared.is_specular)
+    wavelength = 2.0 * np.pi / result.prepared.k0
+    expected = measurement.reflectivity_from_structure_factor(
+        np.abs(result.F_h) ** 2,
+        wavelength,
+        result.prepared.reference_area,
+        alpha_i,
+        alpha_f,
+    )
+    np.testing.assert_allclose(result.reflectivity, expected, rtol=1e-10)
+    # Swapping the angles leaves the flux reflectivity of the same |F_h| fixed.
+    swapped = measurement.reflectivity_from_structure_factor(
+        np.abs(result.F_h) ** 2,
+        wavelength,
+        result.prepared.reference_area,
+        alpha_f,
+        alpha_i,
+    )
+    np.testing.assert_allclose(expected, swapped, rtol=1e-12)
+
+
+def test_specular_reflectivity_has_unit_flux_factor():
+    """The flux conversion leaves every specular point unchanged."""
+    crystal = CTRcalc.SXRDCrystal(_one_atom_cell())
+    angles = np.array([0.004, 0.02, 0.05])
+    result = crystal.dwba.evaluate_from_glancing(0.0, 0.0, angles, angles)
+
+    assert np.all(result.prepared.is_specular)
+    np.testing.assert_array_equal(result.flux_factor, np.ones(3))
+    np.testing.assert_array_equal(result.reflectivity, result.field_intensity)
 
 
 def test_F_effective_degenerates_to_F_h_off_specular():
