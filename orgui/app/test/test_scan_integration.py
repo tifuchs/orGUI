@@ -178,6 +178,23 @@ def _prepared_line(ctx, x=3, identifier="first"):
     }
 
 
+@pytest.mark.parametrize("auto_plot", [True, False])
+def test_rocking_auto_plot_preserves_saved_curve(context, auto_plot):
+    """Extraction saves the same curve with automatic plotting on or off."""
+    ctx, scan, file = context
+    plotted = []
+    ctx.integrdataPlot.addCurve = lambda x, y, **kwargs: plotted.append(y.copy())
+    result = integration.integrate_rocking_scan(
+        replace(ctx, auto_plot_rocking=auto_plot), lines=[_prepared_line(ctx)]
+    )
+    assert result["status"] == "success", result
+    saved = file["scan/measurement/first/rois/croibg"][0]
+    np.testing.assert_allclose(saved, 4 * (95 + scan.axis))
+    assert len(plotted) == int(auto_plot)
+    if auto_plot:
+        np.testing.assert_array_equal(plotted[0], saved)
+
+
 @pytest.mark.parametrize("total_flux", [False, True])
 @pytest.mark.parametrize("angle_mode", ["counter", "auto", "fixed_incidence"])
 def test_shape_extraction_and_bounded_curve_replacement(

@@ -98,6 +98,7 @@ class IntegrationContext:
     _frame_policy_cache: dict | None = None
     _interception_required_frames: object = None
     _roi_uncertainty_model: str | None = None
+    auto_plot_rocking: bool = True
 
     def intkey(self, coordinates):
         """Return clipped center ROI bounds in pixel (x, y) order."""
@@ -3464,7 +3465,7 @@ def _assemble_rocking_tile(
                 if key not in fields:
                     fields[key] = np.zeros((roi_count, frame_count))
                 fields[key][d] = values
-        if len(self.integrdataPlot.getAllCurves()) < 30:
+        if self.auto_plot_rocking and len(self.integrdataPlot.getAllCurves()) < 30:
             valid = np.isfinite(croibg1_a)
             if np.any(valid) and np.ptp(croibg1_a[valid]) > 0:
                 self.integrdataPlot.addCurve(

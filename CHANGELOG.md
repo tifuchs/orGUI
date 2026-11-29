@@ -7,6 +7,9 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- The View menu now lets you turn off **Automatically plot rocking scans**.
+  Extracted curves are still saved to the database.
+
 - CIF import for surface terminations and symmetry models now reads
   anisotropic displacements given as dimensionless `_atom_site_aniso_beta_ij`,
   the form exported by ICSD, converting with

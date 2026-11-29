@@ -9,6 +9,8 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- The View menu now lets you turn off **Automatically plot rocking scans**. Extracted curves are still saved to the database.
+
 - CIF import for surface terminations and symmetry models now reads anisotropic displacements given as dimensionless ``_atom_site_aniso_beta_ij``, the form exported by ICSD, converting with ``U_ij = beta_ij / (2 pi^2 a*_i a*_j)``. Such files previously reported missing displacement data. When several forms of one tensor are published, U, B and beta must agree.
 
 - ROI integration now collects polarization factors during image extraction, reusing mask-repair acceptance instead of repeating repair for every frame after the progress bar closes. An optional ROI-center polarization method provides a faster approximation; per-pixel averaging remains the default.
