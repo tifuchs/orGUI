@@ -34,6 +34,7 @@ __all__ = [
     "CorrectionFactors",
     "roi_mean_correction",
     "roi_difference_variance",
+    "reduce_roi_counters",
 ]
 
 
@@ -118,3 +119,68 @@ def roi_difference_variance(signal_variance, background_variance,
         1.0, np.abs(total) + np.abs(cross)
     )
     return np.where(variance >= -tolerance, np.maximum(variance, 0.0), np.nan)
+
+
+def reduce_roi_counters(signal, signal_pixels, background, background_pixels,
+                        nominal_pixels, *, background_image=None, moments=None):
+    """Reduce one ROI's frame counters to intensities and one-sigma count errors.
+
+    The four frame vectors hold center and background-strip sums (counts)
+    and their valid pixel counts. The clipped nominal center area in pixels
+    may be a scalar or one value per frame. Strip and reference-image
+    availability are evaluated over this curve. Missing pixels within a
+    curve with available strips retain the original division semantics.
+
+    :param background_image: Optional tuple of the same four counters from
+        the reference background image. Its counting error is neglected.
+    :param moments: Optional center variance, strip variance and covariance
+        (counts squared) from fitted-background or repaired-pixel extraction.
+    :returns: Ordinary intensity and error, followed by alternate intensity
+        and error using a strip-scaled reference image. The two alternate
+        values are None when that estimate is unavailable.
+    """
+    signal = np.asarray(signal, dtype=np.float64)
+    signal_pixels = np.asarray(signal_pixels, dtype=np.float64)
+    background = np.asarray(background, dtype=np.float64)
+    background_pixels = np.asarray(background_pixels, dtype=np.float64)
+    if signal.ndim != 1:
+        raise ValueError("Expected frame counters from a single ROI")
+
+    area_scale = nominal_pixels / signal_pixels
+    has_strips = np.any(background_pixels)
+    has_image = background_image is not None and np.any(background_image[1])
+    net_signal = signal
+    net_background = background
+    alternate = alternate_error = None
+    if has_image:
+        image_signal, image_pixels, image_background, image_bg_pixels = background_image
+        reference_center = image_signal * (signal_pixels / image_pixels)
+        net_signal = signal - reference_center
+        if has_strips:
+            reference_strips = image_background * (background_pixels / image_bg_pixels)
+            net_background = background - reference_strips
+            reference_scale = background / reference_strips
+            alternate = (signal - reference_scale * reference_center) * area_scale
+
+    if has_strips:
+        strip_scale = signal_pixels / background_pixels
+        net_signal = net_signal - strip_scale * net_background
+    intensity = net_signal * area_scale
+
+    if moments is None:
+        variance = signal + strip_scale**2 * background if has_strips else signal
+        error = np.sqrt(variance) * area_scale
+        if alternate is not None:
+            # Historical Poisson estimate also used for scaled reference
+            # images; its reference_scale uncertainty is not propagated.
+            alternate_error = error.copy()
+    else:
+        scale = roi_mean_correction(signal_pixels, background_pixels)
+        variance = roi_difference_variance(*moments, scale)
+        valid_area_scale = np.where(signal_pixels > 0, area_scale, np.nan)
+        error = np.sqrt(variance) * valid_area_scale
+        if alternate is not None:
+            scale = roi_mean_correction(reference_center, reference_strips)
+            variance = roi_difference_variance(*moments, scale)
+            alternate_error = np.sqrt(variance) * valid_area_scale
+    return intensity, error, alternate, alternate_error

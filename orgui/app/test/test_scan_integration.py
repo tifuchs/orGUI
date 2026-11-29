@@ -497,7 +497,7 @@ def test_interception_only_for_frames_with_roi_data(
 
     monkeypatch.setattr(sample_interception_config, "overlap", counted)
     if mode == "rocking":
-        prepare = integration._prepare_rocking_worker
+        prepare = integration._prepare_roi_worker
 
         def prepare_sparse(*args, **kwargs):
             """Emulate per-frame masked detector ROIs at the worker boundary."""
@@ -517,7 +517,7 @@ def test_interception_only_for_frames_with_roi_data(
 
             return read, *factors
 
-        monkeypatch.setattr(integration, "_prepare_rocking_worker", prepare_sparse)
+        monkeypatch.setattr(integration, "_prepare_roi_worker", prepare_sparse)
         result = integration.integrate_rocking_scan(
             ctx, lines=[_prepared_line(ctx), _prepared_line(ctx, 8, "second")],
             batch_options=integration.BatchOptions(frames=2, curves=1),

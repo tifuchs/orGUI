@@ -6,6 +6,7 @@ import numpy as np
 
 from . import scan_integration as science
 from .config_data import CURVE_CORRECTIONS_GROUP
+from .rocking_geometry import nearest_peak_frames
 
 logger = logging.getLogger(__name__)
 
@@ -24,19 +25,15 @@ def _peak_frame_geometry(context, alpha_pk, theta_pk, *, include_incidence=False
         axes.append((np.broadcast_to(-np.rad2deg(om), (size,)), theta_pk))
     # A fixed-pixel request can supply only its scan motor. In this case
     # there is no prediction for the other coordinate to contribute a term.
-    finite = np.ones(len(axes[0][1]), dtype=bool)
-    trace = np.ones(size, dtype=bool)
-    for axis, peak in axes:
-        finite &= np.isfinite(peak)
-        trace &= np.isfinite(axis)
-    if np.any(trace) and all(np.all(value == value[0]) for value in outputs):
-        return tuple(np.where(finite, value[0], np.nan) for value in outputs)
-    distance = np.zeros((len(finite), size))
-    for axis, peak in axes:
-        distance += ((axis - peak[:, None] + 180) % 360 - 180) ** 2
-    distance[:, ~trace] = np.inf
-    nearest = np.argmin(distance, axis=1)
-    ok = finite & np.any(trace)
+    if all(np.all(value == value[0]) for value in outputs):
+        finite = np.ones(len(axes[0][1]), dtype=bool)
+        trace = np.ones(size, dtype=bool)
+        for axis, peak in axes:
+            finite &= np.isfinite(peak)
+            trace &= np.isfinite(axis)
+        ok = finite & np.any(trace)
+        return tuple(np.where(ok, value[0], np.nan) for value in outputs)
+    nearest, ok = nearest_peak_frames(axes)
     return tuple(np.where(ok, value[nearest], np.nan) for value in outputs)
 
 

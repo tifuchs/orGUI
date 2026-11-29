@@ -192,8 +192,6 @@ def test_peak_window_round_trip(selector, tmp_path, half_width):
     selector.set_integration_options({"rocking_scan": {key: half_width}})
     selector.set_integration_options({"rocking_scan": {"delta_s": 0.002}})
     assert selector.peak_window_half_width_deg() == half_width
-    assert selector.peak_half_width.isEnabled()
-    assert selector.peak_half_width.hasAcceptableInput()
     path = tmp_path / "window.h5"
     state = ROIState(rocking_scan=selector.get_integration_options()["rocking_scan"])
     dicttonx({"roi": roi_to_nxdict(state)}, path)
@@ -202,11 +200,47 @@ def test_peak_window_round_trip(selector, tmp_path, half_width):
     assert stored["rocking_scan"]["@unit"] == "rlu"
     selector.set_integration_options({"rocking_scan": {key: None}})
     assert selector.peak_window_half_width_deg() is None
-    assert not selector.peak_half_width.isEnabled()
     selector.set_integration_options({
         "rocking_scan": roi_from_nxdict(stored).rocking_scan,
     })
     assert selector.peak_window_half_width_deg() == half_width
+
+
+def test_edit_shared_rocking_window(selector, monkeypatch):
+    key = "peak_window_half_width_deg"
+
+    def edit(dialog):
+        enabled = dialog.findChild(qt.QCheckBox, "angle_window_toggle")
+        width = dialog.findChild(qt.QLineEdit)
+        ok = dialog.findChild(qt.QDialogButtonBox).button(qt.QDialogButtonBox.Ok)
+        assert not enabled.isChecked() and not width.isEnabled()
+        enabled.click()
+        assert enabled.isChecked()
+        assert width.isEnabled() and float(width.text()) == 5.0
+        width.clear()
+        assert not ok.isEnabled()
+        width.setText("1.234567891234e-11")
+        assert ok.isEnabled()
+        return qt.QDialog.Accepted
+
+    monkeypatch.setattr(qt.QDialog, "exec", edit)
+    selector.edit_rocking_window()
+    assert selector.get_integration_options()["rocking_scan"][key] == 1.234567891234e-11
+
+    def disable(dialog):
+        enabled = dialog.findChild(qt.QCheckBox, "angle_window_toggle")
+        assert enabled.isChecked()
+        enabled.click()
+        assert not dialog.findChild(qt.QLineEdit).isEnabled()
+        return result
+
+    monkeypatch.setattr(qt.QDialog, "exec", disable)
+    result = qt.QDialog.Rejected
+    selector.edit_rocking_window()
+    assert selector.peak_window_half_width_deg() == 1.234567891234e-11
+    result = qt.QDialog.Accepted
+    selector.edit_rocking_window()
+    assert key not in selector.get_integration_options()["rocking_scan"]
 
 
 @pytest.mark.parametrize("value", [-1.0, np.nan, np.inf])

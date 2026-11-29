@@ -85,6 +85,8 @@ class QScanSelector(qt.QMainWindow):
     def __init__(self, parentmainwindow, parent=None):
         qt.QMainWindow.__init__(self, parent=None)
         self.parentmainwindow = parentmainwindow
+        self._peak_window_enabled = False
+        self._peak_half_width_deg = 5.0
 
         self.mainwidget = qt.QWidget()
         self.mainLayout = qt.QVBoxLayout()
@@ -646,27 +648,6 @@ class QScanSelector(qt.QMainWindow):
         ro_panel_layout.addWidget(self.autoROIHsize, 5, 2)
         ro_panel_layout.addWidget(self.autoROIVsize, 5, 3)
 
-        self.use_peak_window = qt.QCheckBox("Limit to &predicted peak")
-        self.peak_half_width = qt.QLineEdit("5")
-        self.peak_half_width.setAccessibleName("Peak window half-width in degrees")
-        self.peak_half_width.setToolTip(
-            "Include frames within this angular distance of each ROI's predicted "
-            "peak. Both boundaries are included. Zero selects exact matches."
-        )
-        validator = qt.QDoubleValidator(self.peak_half_width)
-        validator.setBottom(0.0)
-        locale = qt.QLocale.c()
-        locale.setNumberOptions(qt.QLocale.RejectGroupSeparator)
-        validator.setLocale(locale)
-        self.peak_half_width.setValidator(validator)
-        self.peak_half_width.setEnabled(False)
-        self.use_peak_window.toggled.connect(self.peak_half_width.setEnabled)
-        width_label = qt.QLabel("Half-&width (°)")
-        width_label.setBuddy(self.peak_half_width)
-        ro_panel_layout.addWidget(self.use_peak_window, 6, 0, 1, 2)
-        ro_panel_layout.addWidget(width_label, 6, 2)
-        ro_panel_layout.addWidget(self.peak_half_width, 6, 3)
-
         rocking_integration_group.setLayout(ro_panel_layout)
 
         self.ro_H_0_dialog = HKLDialog(
@@ -1085,9 +1066,57 @@ class QScanSelector(qt.QMainWindow):
 
     def peak_window_half_width_deg(self):
         """Return the inclusive half-width in motor degrees, or None for all frames."""
-        if self.use_peak_window.isChecked():
-            return self._validated_peak_width(self.peak_half_width.text())
-        return None
+        return self._peak_half_width_deg if self._peak_window_enabled else None
+
+    def edit_rocking_window(self):
+        """Edit the angular window shared by rocking HKL and Bragg extractions."""
+        # GUI-only: opened from the Config menu.
+        dialog = qt.QDialog(self.parentmainwindow)
+        dialog.setWindowTitle("Rocking integration window")
+        layout = qt.QFormLayout(dialog)
+        layout.addRow(qt.QLabel("Applies to rocking HKL and Bragg extractions."))
+        enabled = qt.QCheckBox("Limit to &predicted peak")
+        enabled.setObjectName("angle_window_toggle")
+        enabled.setToolTip(
+            "Toggle between the full scan and each ROI's predicted peak window."
+        )
+        enabled.setChecked(self._peak_window_enabled)
+        layout.addRow(enabled)
+        width = qt.QLineEdit(str(self._peak_half_width_deg))
+        width.setAccessibleName("Peak window half-width in degrees")
+        width.setToolTip(
+            "Include frames within this angular distance of each ROI's predicted "
+            "peak. Both boundaries are included. Zero selects exact matches."
+        )
+        validator = qt.QDoubleValidator(width)
+        validator.setBottom(0.0)
+        locale = qt.QLocale.c()
+        locale.setNumberOptions(qt.QLocale.RejectGroupSeparator)
+        validator.setLocale(locale)
+        width.setValidator(validator)
+        layout.addRow("Half-&width (°)", width)
+        buttons = qt.QDialogButtonBox(
+            qt.QDialogButtonBox.Ok | qt.QDialogButtonBox.Cancel
+        )
+        layout.addRow(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        def update_ok():
+            buttons.button(qt.QDialogButtonBox.Ok).setEnabled(
+                not enabled.isChecked() or width.hasAcceptableInput()
+            )
+
+        width.setEnabled(enabled.isChecked())
+        enabled.toggled.connect(width.setEnabled)
+        enabled.toggled.connect(update_ok)
+        width.textChanged.connect(update_ok)
+        update_ok()
+        if dialog.exec() == qt.QDialog.Accepted:
+            if width.hasAcceptableInput():
+                self._peak_half_width_deg = self._validated_peak_width(width.text())
+            self._peak_window_enabled = enabled.isChecked()
+        dialog.deleteLater()
 
     @staticmethod
     def _validated_peak_width(value):
@@ -1155,8 +1184,8 @@ class QScanSelector(qt.QMainWindow):
         if "peak_window_half_width_deg" in ddict:
             width = ddict["peak_window_half_width_deg"]
             if width is not None:
-                self.peak_half_width.setText(str(self._validated_peak_width(width)))
-            self.use_peak_window.setChecked(width is not None)
+                self._peak_half_width_deg = self._validated_peak_width(width)
+            self._peak_window_enabled = width is not None
         for key, value in ddict.items():
             control = controls.get(key)
             if control is not None:

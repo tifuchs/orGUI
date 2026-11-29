@@ -135,33 +135,21 @@ def _rectangle_sums(image, rectangles):
 
 
 def _polarization(rect, mask, factors, repair):
-    valid = ~mask
+    enabled, options, row_gaps, col_gaps = repair
+    center_valid, valid = si._polarization_pixel_masks(
+        factors, mask, options if enabled else None, row_gaps, col_gaps
+    )
     if factors is None:
         if mask.any():
             counts = _rectangle_sums(valid, rect)
         else:
             counts = np.prod(rect[..., 1] - rect[..., 0], axis=-1)
         return (counts[0] > 0).astype(float), (counts[1:].sum(axis=0) > 0).astype(float)
-    valid &= np.isfinite(factors)
     counts = _rectangle_sums(valid, rect)
     sums = _rectangle_sums(np.where(valid, factors, 0.0), rect)
-    if repair[0]:
-        _, opts, row_gaps, col_gaps = repair
-        repaired = np.zeros_like(mask)
-        accel.repair_masked_pixels_inplace(
-            np.ones(mask.shape),
-            mask,
-            row_gaps,
-            col_gaps,
-            repaired,
-            opts.max_component_pixels,
-            opts.max_span,
-            opts.radius,
-            opts.min_valid_neighbors,
-        )
-        valid |= repaired & np.isfinite(factors)
-        counts[0] = _rectangle_sums(valid, rect[0])
-        sums[0] = _rectangle_sums(np.where(valid, factors, 0.0), rect[0])
+    if enabled:
+        counts[0] = _rectangle_sums(center_valid, rect[0])
+        sums[0] = _rectangle_sums(np.where(center_valid, factors, 0.0), rect[0])
     mean = integration_corrections.roi_mean_correction
     return mean(sums[0], counts[0]), mean(sums[1:].sum(axis=0), counts[1:].sum(axis=0))
 

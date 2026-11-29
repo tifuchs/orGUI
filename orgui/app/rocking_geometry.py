@@ -1,8 +1,30 @@
-"""Pixel rectangles for shared multi-line rocking extraction."""
+"""Detector ROI and scan-frame geometry for rocking curves."""
 
 from operator import index
 
 import numpy as np
+
+
+def nearest_peak_frames(axes_deg):
+    """Return the earliest nearest frame and a validity flag for each peak.
+
+    Each pair contains measured motor angles (frames or curves by frames) and
+    one predicted angle per curve, in degrees. Sum squared circular distances
+    across the supplied motors. A frame must be finite on all supplied axes.
+    """
+    distance = None
+    for measured, peak in axes_deg:
+        delta = (measured - peak[:, None] + 180.0) % 360.0 - 180.0
+        np.square(delta, out=delta)
+        if distance is None:
+            distance = delta
+        else:
+            distance += delta
+    # Map NaN distances to infinity in place. argmin prefers the earliest
+    # source frame on a tie, including repeated visits to the same angle.
+    np.fmin(distance, np.inf, out=distance)
+    nearest = np.argmin(distance, axis=1)
+    return nearest, np.isfinite(distance[np.arange(nearest.size), nearest])
 
 
 def rocking_geometry_prepare_bytes(roi_count, detector_shape, *, repair=False):
@@ -49,10 +71,46 @@ def _center_bounds(xy, size_xy, limits_xy):
     return np.clip(starts, 0, limits_xy), np.clip(stops, 0, limits_xy)
 
 
+def _strip_edges(start, stop, limits_xy, strips):
+    """Return the four outer edges given center bounds in detector (x, y)."""
+    left, right, top, bottom = strips
+    width, height = limits_xy
+    return (
+        np.clip(start[..., 0] - left, 0, width),
+        np.clip(stop[..., 0] + right, 0, width),
+        np.clip(start[..., 1] - top, 0, height),
+        np.clip(stop[..., 1] + bottom, 0, height),
+    )
+
+
+def _background_slice_keys(centers, detector_shape, strips):
+    """Adapt shared numeric strip edges to the legacy four lists of slice pairs."""
+    if len(centers) == 0:
+        return [], [], [], []
+    start = np.array([(x.start, y.start) for x, y in centers], dtype=np.float64)
+    stop = np.array([(x.stop, y.stop) for x, y in centers], dtype=np.float64)
+    left, right, top, bottom = _strip_edges(start, stop, detector_shape[::-1], strips)
+    # Keep the transverse slice supplied by the center callback, including its step.
+    return (
+        [(slice(int(edge), x.start), y) for (x, y), edge in zip(centers, left)],
+        [(slice(x.stop, int(edge)), y) for (x, y), edge in zip(centers, right)],
+        [(x, slice(int(edge), y.start)) for (x, y), edge in zip(centers, top)],
+        [(x, slice(y.stop, int(edge))) for (x, y), edge in zip(centers, bottom)],
+    )
+
+
+def _line_spacing_size(xy):
+    """Return the automatic ROI size along each supplied detector axis in pixels."""
+    return np.ceil(np.median(np.abs(np.diff(xy, axis=0)), axis=0))
+
+
 def _auto_sizes(xy, line_index, sizes, automatic):
     """Apply ceil(median(abs(diff))) separately within each non-singleton line."""
     same_line = line_index[1:] == line_index[:-1]
     if not same_line.any():
+        return
+    if same_line.all():
+        sizes[:, automatic] = _line_spacing_size(xy[:, automatic])
         return
     group = np.empty(len(xy), dtype=np.intp)
     group[0] = 0
@@ -134,15 +192,15 @@ def prepare_rocking_rectangles(
     rectangles[0, :, :, 0] = start
     rectangles[0, :, :, 1] = stop
     rectangles[1:] = rectangles[0]
-    left, right, top, bottom = background
-    rectangles[1, :, 0, 0] = np.maximum(0, start[:, 0] - left)
+    left, right, top, bottom = _strip_edges(start, stop, limits, background)
+    rectangles[1, :, 0, 0] = left
     rectangles[1, :, 0, 1] = start[:, 0]
     rectangles[2, :, 0, 0] = stop[:, 0]
-    rectangles[2, :, 0, 1] = np.minimum(limits[0], stop[:, 0] + right)
-    rectangles[3, :, 1, 0] = np.maximum(0, start[:, 1] - top)
+    rectangles[2, :, 0, 1] = right
+    rectangles[3, :, 1, 0] = top
     rectangles[3, :, 1, 1] = start[:, 1]
     rectangles[4, :, 1, 0] = stop[:, 1]
-    rectangles[4, :, 1, 1] = np.minimum(limits[1], stop[:, 1] + bottom)
+    rectangles[4, :, 1, 1] = bottom
     return rectangles
 
 

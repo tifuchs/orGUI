@@ -360,7 +360,9 @@ def rocking_polarization_factors(
             for first in range(0, len(incidence), block):
                 part = slice(first, first + block)
                 values = detector.polarizationAtPoints(y, x, incidence[part, None])
-                home[part] = np.add.reduceat(1.0 / values, starts, axis=1) / counts
+                # The last axis is the sampled pixels. An incidence-independent
+                # adapter can return one vector shared by the whole frame block.
+                home[part] = np.add.reduceat(1.0 / values, starts, axis=-1) / counts
         factors = np.empty((len(states), len(ids)))
         for first in range(0, len(states), block):
             part = slice(first, first + block)

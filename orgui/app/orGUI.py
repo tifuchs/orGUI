@@ -64,7 +64,7 @@ import traceback
 from . import qutils, ROIutils, autoBraggWorkflow
 from .QScanSelector import QScanSelector
 from . import scan_integration
-from .rocking_geometry import _center_bounds
+from .rocking_geometry import _background_slice_keys, _center_bounds, _line_spacing_size
 from .scan_integration import (
     _rocking_arm_snapshot as _rocking_arm_snapshot,
     _correction_region_counters as _correction_region_counters,
@@ -489,6 +489,8 @@ class orGUI(qt.QMainWindow):
         config_menu.addSeparator()
         config_menu.addAction(cpucountAct)
         install_roi_memory_action(config_menu, self)
+        window_action = config_menu.addAction("Rocking integration &window…")
+        window_action.triggered.connect(self.scanSelector.edit_rocking_window)
         config_menu.addAction(self.dbCompressionAct)
         config_menu.addAction(self.maskConfigAct)
         config_menu.addAction(self.autoLoadAct)
@@ -1092,38 +1094,25 @@ ub : gui for UB matrix and angle calculations
         step_nr = xy.shape[0]
         if step_nr == 0:
             return {"center": [], "vsize": vsize, "hsize": hsize}
-        if step_nr > 1:
-            if autoROIVsize:
-                # dist_in_pixels = np.abs(xy[0][1] - xy[-1][1])
-                dist_in_pixels = np.median(np.abs(np.diff(xy[:, 1])))
-                # roi_vlength = np.ceil(dist_in_pixels/step_nr)
-                vsize = int(np.ceil(dist_in_pixels))
-                if size_exact is not None:
-                    size_exact[:, 1] = vsize
-
+        if step_nr > 1 and (autoROIHsize or autoROIVsize):
+            automatic = np.array([autoROIHsize, autoROIVsize], dtype=bool)
+            spacing = _line_spacing_size(xy[:, automatic])
             if autoROIHsize:
-                # dist_in_pixels = np.abs(xy[0][1] - xy[-1][1])
-                dist_in_pixels = np.median(np.abs(np.diff(xy[:, 0])))
-                # roi_vlength = np.ceil(dist_in_pixels/step_nr)
-                hsize = int(np.ceil(dist_in_pixels))
-                if size_exact is not None:
-                    size_exact[:, 0] = hsize
+                hsize = int(spacing[0])
+            if autoROIVsize:
+                vsize = int(spacing[-1])
+            if size_exact is not None:
+                size_exact[:, automatic] = spacing
 
         detvsize, dethsize = self.ubcalc.detectorCal.detector.shape
 
         sizes = np.array([hsize, vsize]) if size_exact is None else size_exact
         fromcoords, tocoords = _center_bounds(xy, sizes, [dethsize, detvsize])
 
-        locations = []
-        for roifrom, toroi in zip(
-            fromcoords, tocoords
-        ):  # any way to do this with ndarray operations?
-            locations.append(
-                tuple(
-                    slice(int(fromcoord), int(tocoord))
-                    for fromcoord, tocoord in zip(roifrom, toroi)
-                )
-            )
+        locations = [
+            (slice(int(x0), int(x1)), slice(int(y0), int(y1)))
+            for (x0, y0), (x1, y1) in zip(fromcoords, tocoords)
+        ]
         roi_dict = {"center": locations, "vsize": vsize, "hsize": hsize}
 
         if size_exact is not None:
@@ -1176,52 +1165,12 @@ ub : gui for UB matrix and angle calculations
         top = kwargs.get("top", int(self.scanSelector.top.value()))
         bottom = kwargs.get("bottom", int(self.scanSelector.bottom.value()))
 
-        detvsize, dethsize = self.ubcalc.detectorCal.detector.shape
-
         roi_dict = self.intkeys_rocking(refldict, **kwargs)
-        crois = roi_dict["center"]
-        leftrois = []
-        rightrois = []
-        toprois = []
-        bottomrois = []
-
-        for croi in crois:
-            leftrois.append(
-                (
-                    slice(
-                        int(np.clip(croi[0].start - left, 0, dethsize)), croi[0].start
-                    ),
-                    croi[1],
-                )
-            )
-            rightrois.append(
-                (
-                    slice(
-                        croi[0].stop, int(np.clip(croi[0].stop + right, 0, dethsize))
-                    ),
-                    croi[1],
-                )
-            )
-            toprois.append(
-                (
-                    croi[0],
-                    slice(
-                        int(np.clip(croi[1].start - top, 0, detvsize)), croi[1].start
-                    ),
-                )
-            )
-            bottomrois.append(
-                (
-                    croi[0],
-                    slice(
-                        croi[1].stop, int(np.clip(croi[1].stop + bottom, 0, detvsize))
-                    ),
-                )
-            )
-        roi_dict["left"] = leftrois
-        roi_dict["right"] = rightrois
-        roi_dict["top"] = toprois
-        roi_dict["bottom"] = bottomrois
+        shape = self.ubcalc.detectorCal.detector.shape
+        backgrounds = _background_slice_keys(
+            roi_dict["center"], shape, (left, right, top, bottom)
+        )
+        roi_dict.update(zip(("left", "right", "top", "bottom"), backgrounds))
         return roi_dict
 
     def _integration_context(self, *, probe_image=True):
@@ -1572,67 +1521,23 @@ ub : gui for UB matrix and angle calculations
             )
             return self._integrate_windowed_entries(entries, width)
 
-        try:
-            refldict = self.get_rocking_coordinates()
-        except Exception:
-            logger.exception(
-                "Rocking scan extraction not implemented for scan axis "
-                + str(self.fscan.axisname),
-                extra={
-                    "title": "Cannot integrate scan",
-                    "description": "Rocking scan extraction not implemented for scan axis "  # noqa: E501
-                    + str(self.fscan.axisname),
-                    "show_dialog": True,
-                    "dialog_level": logging.WARNING,
-                    "parent": self,
-                },
-            )
-            return {
-                "status": "error",
-                "message": "Rocking scan extraction not implemented for scan axis "
-                + str(self.fscan.axisname),
-                "traceback": traceback.format_exc(),
-            }
-
-        if self.scanSelector.intersS1Act.isChecked():
-            intersect = 1
-        elif self.scanSelector.intersS2Act.isChecked():
+        intersect = 1
+        if (
+            not self.scanSelector.intersS1Act.isChecked()
+            and self.scanSelector.intersS2Act.isChecked()
+        ):
             intersect = 2
-        else:
-            intersect = 1  # default
-        mask = refldict[f"mask_{intersect}"]
-        xy = refldict[f"xy_{intersect}"][mask]
-
-        refldict["angles"] = refldict[f"angles_{intersect}"][mask]
-        refldict["s_masked"] = refldict["s"][mask]
-        refldict["hkl_masked"] = refldict["hkl"][mask]
-
-        roi_keys = self.intbkgkeys_rocking(refldict)
-
-        ro_name = "rocking_[{:.2f} {:.2f} {:.2f}]_H0_[{:.2f} {:.2f} {:.2f}]_H1".format(
-            *refldict["H_0"], *refldict["H_1"]
-        )
-
-        logger.info(f"Start rocking integration of scan {ro_name}")
         lines = self.scanSelector.get_integration_lines("rocking")
-        if not lines:
-            return self._integrate_prepared_rocking(xy, roi_keys, refldict, ro_name)
         prepared = []
-        for line in lines:
-            reflections = self._prepare_rocking_line(
-                line["H_0"],
-                line["H_1"],
-                intersect,
-            )
-            valid = reflections[f"mask_{intersect}"]
-            for key, source in (
-                ("angles", f"angles_{intersect}"),
-                ("s_masked", "s"),
-                ("hkl_masked", "hkl"),
-            ):
-                reflections[key] = reflections[source][valid]
-            prepared.append(
-                {
+        try:
+            if not lines:
+                refldict = self.get_rocking_coordinates()
+            for line in lines:
+                reflections = self._prepare_rocking_line(
+                    line["H_0"], line["H_1"], intersect
+                )
+                valid = reflections[f"mask_{intersect}"]
+                prepared.append({
                     "id": line["id"],
                     "xy": reflections[f"xy_{intersect}"][valid],
                     "rois": self.intbkgkeys_rocking(reflections, intersect=intersect),
@@ -1643,11 +1548,38 @@ ub : gui for UB matrix and angle calculations
                     "name": (
                         "rocking_[{:.2f} {:.2f} {:.2f}]_H0_"
                         "[{:.2f} {:.2f} {:.2f}]_H1"
-                    ).format(
-                        *line["H_0"], *line["H_1"]
-                    ),
-                }
+                    ).format(*line["H_0"], *line["H_1"]),
+                })
+        except Exception as error:
+            message = f"Cannot prepare rocking ROIs for {self.fscan.axisname}: {error}"
+            logger.exception(
+                message,
+                extra={
+                    "title": "Cannot integrate scan",
+                    "description": message,
+                    "show_dialog": True,
+                    "dialog_level": logging.WARNING,
+                    "parent": self,
+                },
             )
+            return {
+                "status": "error",
+                "message": message,
+                "traceback": traceback.format_exc(),
+            }
+
+        if not lines:
+            mask = refldict[f"mask_{intersect}"]
+            xy = refldict[f"xy_{intersect}"][mask]
+            refldict["angles"] = refldict[f"angles_{intersect}"][mask]
+            refldict["s_masked"] = refldict["s"][mask]
+            refldict["hkl_masked"] = refldict["hkl"][mask]
+            roi_keys = self.intbkgkeys_rocking(refldict)
+            ro_name = (
+                "rocking_[{:.2f} {:.2f} {:.2f}]_H0_[{:.2f} {:.2f} {:.2f}]_H1"
+            ).format(*refldict["H_0"], *refldict["H_1"])
+            logger.info("Start rocking integration of scan %s", ro_name)
+            return self._integrate_prepared_rocking(xy, roi_keys, refldict, ro_name)
         return self._run_scan_integration(
             lambda context: scan_integration.integrate_rocking_scan(
                 context,
@@ -5161,68 +5093,7 @@ ub : gui for UB matrix and angle calculations
            CLI-capable. ROI dimensions are read from GUI controls.
         """
 
-        vsize = int(self.scanSelector.vsize.value())
-        hsize = int(self.scanSelector.hsize.value())
-
-        detvsize, dethsize = self.ubcalc.detectorCal.detector.shape
-
-        coord_restr = np.clip(np.asarray(coords), [0, 0], [dethsize, detvsize])
-
-        roioptions = self.scanSelector.roioptions.get_parameters()
-        current_mode = self.scanSelector.scanstab.currentIndex()
-        if (
-            roioptions["detector_inclination"] or roioptions["project_sample_size"]
-        ) and current_mode != 1:
-            if roioptions["project_sample_size"]:
-                size_exact = ROIutils.calc_corrections(
-                    coord_restr,
-                    self.ubcalc.detectorCal,
-                    np.array([hsize, vsize]),
-                    roioptions,
-                    roioptions["detector_inclination"],
-                    roioptions["factor"],
-                )
-            else:
-                size_exact = ROIutils.calc_corrections(
-                    coord_restr,
-                    self.ubcalc.detectorCal,
-                    np.array([hsize, vsize]),
-                    None,
-                    roioptions["detector_inclination"],
-                    roioptions["factor"],
-                )
-            hsize = size_exact[0][0]
-            vsize = size_exact[0][1]
-
-        vhalfsize = vsize // 2
-        hhalfsize = hsize // 2
-        fromcoords = np.round(
-            np.asarray(coord_restr) - np.array([hhalfsize, vhalfsize])
-        )
-        tocoords = np.round(np.asarray(coord_restr) + np.array([hhalfsize, vhalfsize]))
-
-        if hsize % 2:
-            if coord_restr[0] % 1 < 0.5:
-                tocoords[0] += 1
-            else:
-                fromcoords[0] -= 1
-        if vsize % 2:
-            if coord_restr[1] % 1 < 0.5:
-                tocoords[1] += 1
-            else:
-                fromcoords[1] -= 1
-
-        fromcoords = np.clip(np.asarray(fromcoords), [0, 0], [dethsize, detvsize])
-        tocoords = np.clip(np.asarray(tocoords), [0, 0], [dethsize, detvsize])
-
-        loc = tuple(
-            slice(int(fromcoord), int(tocoord))
-            for fromcoord, tocoord in zip(fromcoords, tocoords)
-        )
-
-        # from IPython import embed; embed()
-
-        return loc
+        return scan_integration._intkey(self, coords)
 
     def bkgkeys(self, coords):
         """Create background ROI keys around a center ROI.
@@ -5247,35 +5118,7 @@ ub : gui for UB matrix and angle calculations
            CLI-capable. Background sizes are read from GUI controls.
         """  # noqa: E501
 
-        left = int(self.scanSelector.left.value())
-        right = int(self.scanSelector.right.value())
-        top = int(self.scanSelector.top.value())
-        bottom = int(self.scanSelector.bottom.value())
-
-        detvsize, dethsize = self.ubcalc.detectorCal.detector.shape
-
-        croi = self.intkey(coords)
-        croi[0]
-        croi[1]
-
-        leftkey = (
-            slice(int(np.clip(croi[0].start - left, 0, dethsize)), croi[0].start),
-            croi[1],
-        )
-        rightkey = (
-            slice(croi[0].stop, int(np.clip(croi[0].stop + right, 0, dethsize))),
-            croi[1],
-        )
-
-        topkey = (
-            croi[0],
-            slice(int(np.clip(croi[1].start - top, 0, detvsize)), croi[1].start),
-        )
-        bottomkey = (
-            croi[0],
-            slice(croi[1].stop, int(np.clip(croi[1].stop + bottom, 0, detvsize))),
-        )
-        return leftkey, rightkey, topkey, bottomkey
+        return scan_integration._bkgkeys(self, coords)
 
     def _onCenterGraph(self, xy):
         """GUI/CLI hint: recenter the plot axes on detector pixel coordinates."""

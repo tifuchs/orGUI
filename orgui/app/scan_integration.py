@@ -20,6 +20,7 @@ from silx.gui import qt
 
 from .. import logger_utils
 from . import ROIutils, integration_corrections
+from .rocking_geometry import _background_slice_keys, _center_bounds
 from .config_data import (
     CURVE_CORRECTIONS_GROUP,
     CurveCorrectionRecord,
@@ -27,7 +28,7 @@ from .config_data import (
 )
 from ..datautils.xrayutils.HKLVlieg import crystalAngles_singleArray
 from ..datautils.xrayutils.corrections import detector as detector_corrections
-from ..datautils.xrayutils.corrections.roi import roi_difference_variance
+from ..datautils.xrayutils.corrections.roi import reduce_roi_counters
 
 logger = logging.getLogger(__name__)
 try:
@@ -546,7 +547,8 @@ def _stationary_rectangles(context, trajectories):
     xy[~valid.ravel() & ~np.all(np.isfinite(xy), axis=1)] = 0
     sizes = np.array([selector.hsize.value(), selector.vsize.value()], dtype=int)
     strips = [
-        getattr(selector, key).value() for key in ("left", "right", "top", "bottom")
+        int(getattr(selector, key).value())
+        for key in ("left", "right", "top", "bottom")
     ]
     options = selector.roioptions.get_parameters()
     exact = None
@@ -585,16 +587,11 @@ def _integrate_stationary_job(context, lines, geometry_provider):
     rectangles, centers = _stationary_rectangles(
         context, [trajectory for pair in trajectories for trajectory in pair],
     )
-    first = rectangles[0]
-    regions = {
-        name: [_rectangle_key(rectangle) for rectangle in first[i]]
-        for i, name in enumerate(("center", "left", "right", "top", "bottom"))
-    }
-    prepared = _prepare_rocking_worker(
-        context,
-        np.zeros((slots, 2)),
-        regions,
-        frame_rois=rectangles,
+    active_frames = np.logical_or.reduce([
+        trajectory[:, -1] for pair in trajectories for trajectory in pair
+    ])
+    prepared = _prepare_roi_worker(
+        context, frame_rois=rectangles, active_frames=active_frames
     )
     if isinstance(prepared, dict):
         return prepared
@@ -865,7 +862,7 @@ def integrate_rocking_scan(
     try:
         context = replace(_resolve_mask(context), _frame_policy_cache={},
                           _interception_required_frames=None)
-        prepared = _prepare_rocking_worker(context, xy, regions)
+        prepared = _prepare_roi_worker(context, xy, regions)
         if isinstance(prepared, dict):
             return prepared
         worker, polarization, background_polarization = prepared
@@ -1086,29 +1083,34 @@ def _polarization_mode(context):
     return mode
 
 
+def _polarization_pixel_masks(correction, mask, repair, row_gaps, col_gaps):
+    """Return accepted center and background pixels for the polarization mean."""
+    background = ~mask
+    if correction is None:
+        return background, background
+    finite = np.isfinite(correction)
+    background &= finite
+    if repair is None:
+        return background, background
+    # Repairability depends on detector geometry alone. Native counting
+    # admits repaired pixels in the signal rectangle only.
+    center = np.zeros_like(mask)
+    _roi_sum_accel.repair_masked_pixels_inplace(
+        np.ones(mask.shape, dtype=np.float64), mask, row_gaps, col_gaps,
+        center, repair.max_component_pixels, repair.max_span,
+        repair.radius, repair.min_valid_neighbors,
+    )
+    center &= finite
+    center |= background
+    return center, background
+
+
 def _prepare_polarization_counter(correction, mask, repair=None,
                                   row_gaps=None, col_gaps=None):
-    """Capture fixed correction validity once, then sum only ROI slices.
-
-    The historical polarization pass repaired an all-ones image for every
-    frame. Its acceptance therefore depends only on mask/repair geometry,
-    not measured counts. Compute that same acceptance once per job. Repaired
-    pixels contribute to the center only; background pixels remain masked.
-    """
-    valid = ~mask
-    center_valid = valid
-    if correction is not None and repair is not None:
-        repaired = np.zeros(mask.shape, dtype=bool)
-        _roi_sum_accel.repair_masked_pixels_inplace(
-            np.ones(mask.shape, dtype=np.float64), mask, row_gaps, col_gaps,
-            repaired, repair.max_component_pixels, repair.max_span,
-            repair.radius, repair.min_valid_neighbors,
-        )
-        center_valid = valid | repaired
-    if correction is not None:
-        finite = np.isfinite(correction)
-        valid = valid & finite
-        center_valid = center_valid & finite
+    """Capture fixed correction validity once, then sum only ROI slices."""
+    center_valid, valid = _polarization_pixel_masks(
+        correction, mask, repair, row_gaps, col_gaps
+    )
 
     def region_sum(region, available):
         """Sum a correction over the accepted pixels of one ROI."""
@@ -1138,25 +1140,8 @@ def _correction_region_counters(correction, mask, center, backgrounds):
     contract: center sum/count and combined-background sum/count.
     """
     correction = np.asarray(correction, dtype=np.float64)
-    valid = ~np.asarray(mask, dtype=bool)
-
-    def region_values(region):
-        """Return correction sum and valid pixel count for one rectangle."""
-        values = correction[region[::-1]]
-        region_valid = valid[region[::-1]] & np.isfinite(values)
-        return float(np.sum(values[region_valid])), float(np.sum(region_valid))
-
-    center_sum, center_pixels = region_values(center)
-    background_sum = 0.0
-    background_pixels = 0.0
-    for region in backgrounds:
-        summed, pixels = region_values(region)
-        background_sum += summed
-        background_pixels += pixels
-    return np.array(
-        [center_sum, center_pixels, background_sum, background_pixels],
-        dtype=np.float64,
-    )
+    count = _prepare_polarization_counter(correction, np.asarray(mask, dtype=bool))
+    return count(center, backgrounds)
 
 
 def _warn_masked_peak_scaling(valid_pixels, nominal_pixels, context):
@@ -1255,33 +1240,10 @@ def _intkey(self, coords):
         hsize = size_exact[0][0]
         vsize = size_exact[0][1]
 
-    vhalfsize = vsize // 2
-    hhalfsize = hsize // 2
-    fromcoords = np.round(np.asarray(coord_restr) - np.array([hhalfsize, vhalfsize]))
-    tocoords = np.round(np.asarray(coord_restr) + np.array([hhalfsize, vhalfsize]))
-
-    if hsize % 2:
-        if coord_restr[0] % 1 < 0.5:
-            tocoords[0] += 1
-        else:
-            fromcoords[0] -= 1
-    if vsize % 2:
-        if coord_restr[1] % 1 < 0.5:
-            tocoords[1] += 1
-        else:
-            fromcoords[1] -= 1
-
-    fromcoords = np.clip(np.asarray(fromcoords), [0, 0], [dethsize, detvsize])
-    tocoords = np.clip(np.asarray(tocoords), [0, 0], [dethsize, detvsize])
-
-    loc = tuple(
-        slice(int(fromcoord), int(tocoord))
-        for fromcoord, tocoord in zip(fromcoords, tocoords)
+    start, stop = _center_bounds(
+        coord_restr, np.array([hsize, vsize]), [dethsize, detvsize]
     )
-
-    # from IPython import embed; embed()
-
-    return loc
+    return tuple(slice(int(lo), int(hi)) for lo, hi in zip(start, stop))
 
 
 def _bkgkeys(self, coords):
@@ -1312,30 +1274,11 @@ def _bkgkeys(self, coords):
     top = int(self.scanSelector.top.value())
     bottom = int(self.scanSelector.bottom.value())
 
-    detvsize, dethsize = self.ubcalc.detectorCal.detector.shape
-
-    croi = self.intkey(coords)
-    croi[0]
-    croi[1]
-
-    leftkey = (
-        slice(int(np.clip(croi[0].start - left, 0, dethsize)), croi[0].start),
-        croi[1],
+    shape = self.ubcalc.detectorCal.detector.shape
+    backgrounds = _background_slice_keys(
+        [self.intkey(coords)], shape, (left, right, top, bottom)
     )
-    rightkey = (
-        slice(croi[0].stop, int(np.clip(croi[0].stop + right, 0, dethsize))),
-        croi[1],
-    )
-
-    topkey = (
-        croi[0],
-        slice(int(np.clip(croi[1].start - top, 0, detvsize)), croi[1].start),
-    )
-    bottomkey = (
-        croi[0],
-        slice(croi[1].stop, int(np.clip(croi[1].stop + bottom, 0, detvsize))),
-    )
-    return leftkey, rightkey, topkey, bottomkey
+    return tuple(regions[0] for regions in backgrounds)
 
 
 def _polarization_arm_factor(self, dc, row, column, row_size, column_size, alpha,
@@ -1552,39 +1495,8 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     vsize = int(self.scanSelector.vsize.value())
     hsize = int(self.scanSelector.hsize.value())
 
-    imgmask = None
-
-    if counters is None and self.scanSelector.useMaskBox.isChecked():
-        imgmask = self.get_detector_mask(frame_shape)
-        if imgmask is None:
-            # GUI-only: compatibility path for direct private helper calls.
-            if logger_utils.get_logging_context() == "gui":
-                btn = qt.QMessageBox.question(
-                    self.owner,
-                    "No mask available",
-                    """No mask was selected with the masking tool.
-    Do you want to continue without mask?""",
-                )
-                if btn != qt.QMessageBox.Yes:
-                    return {
-                        "status": "cancelled",
-                        "message": "Reason: no mask selected",
-                    }
-            logger.warn(
-                "No mask was selected with the masking tool. Continue without mask."
-            )
-
-    use_solid_angle = self.scanSelector.useSolidAngleBox.isChecked()
     use_polarization = self.scanSelector.usePolarizationBox.isChecked()
-    pixel_polarization = use_polarization and _polarization_mode(self) == "pixel"
-    corr = use_solid_angle or use_polarization
-
-    # The shared multi-line worker has already accumulated both factor maps.
-    if counters is None:
-        C_arr = detector_corrections.pixel_factors(
-            dc, solid_angle=use_solid_angle, polarization=pixel_polarization
-        )
-        P_arr = detector_corrections.pixel_factors(dc, polarization=pixel_polarization)
+    corr = self.scanSelector.useSolidAngleBox.isChecked() or use_polarization
 
     hkl_del_gam_s1, hkl_del_gam_s2 = (
         geometry if geometry is not None else self.getROIloc()
@@ -1650,37 +1562,8 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         self.background_image is not None
         and self.background_image.shape == frame_shape
     )
-    roioptions = self.scanSelector.roioptions.get_parameters()
-    use_fitted_background = bool(roioptions.get("fitted_background", False))
-    fitted_background_order = int(roioptions.get("fitted_background_order", 1))
-    if use_fitted_background and not HAS_ACCEL:
-        logger.warning(
-            "Fitted local background requires the compiled ROI accelerator; "
-            "using summed background ROIs instead."
-        )
-    repair_enabled, repair, row_gaps, col_gaps = self._repair_config_for_image(
-        frame_shape
-    )
-    use_roi_moments = HAS_ACCEL and (
-        repair_enabled or (use_fitted_background and not has_bg_img)
-    )
-    roi_moments = (
-        np.zeros((len(self.fscan), 2, 4), dtype=np.float64)
-        if use_roi_moments else None
-    )
-
-    repair_plan = None
-    if counters is None:
-        if imgmask is not None:
-            mask = np.array(imgmask, dtype=bool, order="C", copy=True)
-        else:
-            mask = np.zeros(frame_shape, dtype=bool)
-        if C_arr is None:
-            C_arr = np.ones(frame_shape, dtype=np.float64)
-        else:
-            C_arr = np.array(C_arr, dtype=np.float64, order="C", copy=True)
-        if not repair_enabled:
-            C_arr[mask] = 0.0
+    roi_moments = None
+    uncertainty_model = getattr(self, "_roi_uncertainty_model", None)
 
     if center_bounds is None:
         roi_lists_accel, center_bounds = _stationary_rectangles(
@@ -1694,305 +1577,24 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     roi_vsize1_a = roi_y_stop1_a - roi_y_start1_a
     roi_hsize2_a = roi_x_stop2_a - roi_x_start2_a
     roi_vsize2_a = roi_y_stop2_a - roi_y_start2_a
-    if HAS_ACCEL and repair_enabled and counters is None:
-        repair_plan = _repair_moment_plan(
-            mask, row_gaps, col_gaps, repair, roi_lists_accel[:, 0]
-        )
-
     if counters is None:
-        if HAS_ACCEL:
-            if (
-                self.background_image is not None
-                and self.background_image.shape == frame_shape
-            ):
-                if use_fitted_background:
-                    logger.warning(
-                        "Fitted local background is ignored when a background "
-                        "image is selected."
-                    )
-                has_bg_img = True
-                background_image = self.background_image.astype(
-                    np.float64, order="C", copy=True
-                )
-                background_image[mask] = 0.0
-
-                def sumImage(i):
-                    """CLI-safe worker: integrate one stationary image with background."""  # noqa: E501
-                    all_counters = np.zeros(
-                        (roi_lists_accel[i][0].shape[0],) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    Carr_counters = np.zeros(
-                        (roi_lists_accel[i][0].shape[0],) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    BgImg_counters = np.zeros(
-                        (roi_lists_accel[i][0].shape[0],) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    moment_counters = (
-                        np.zeros_like(all_counters) if repair_enabled else None
-                    )
-                    if not dataavail[i]:
-                        if repair_enabled:
-                            return (all_counters, Carr_counters, BgImg_counters,
-                                    moment_counters)
-                        return all_counters, Carr_counters, BgImg_counters
-                    image = self.fscan.get_raw_img(i).img.astype(
-                        np.float64, order="C", copy=True
-                    )  # unlocks gil during file read
-                    if repair_enabled:
-                        _roi_sum_accel.processImage_repair_bg_Carr(
-                            image,
-                            background_image,
-                            mask,
-                            C_arr,
-                            *roi_lists_accel[i],
-                            row_gaps,
-                            col_gaps,
-                            all_counters,
-                            Carr_counters,
-                            BgImg_counters,
-                            repair.max_component_pixels,
-                            repair.max_span,
-                            repair.radius,
-                            repair.min_valid_neighbors,
-                            moments=moment_counters,
-                            plan=repair_plan,
-                        )  # compiled accelerator releases the GIL
-                    else:
-                        _roi_sum_accel.processImage_bg_Carr(
-                            image,
-                            background_image,
-                            mask,
-                            C_arr,
-                            *roi_lists_accel[i],
-                            all_counters,
-                            Carr_counters,
-                            BgImg_counters,
-                        )  # compiled accelerator releases the GIL
-                    if repair_enabled:
-                        return (all_counters, Carr_counters, BgImg_counters,
-                                moment_counters)
-                    return all_counters, Carr_counters, BgImg_counters
-            else:
-
-                def sumImage(i):
-                    """CLI-safe worker: integrate one stationary image."""
-                    all_counters = np.zeros(
-                        (roi_lists_accel[i][0].shape[0],) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    Carr_counters = np.zeros(
-                        (roi_lists_accel[i][0].shape[0],) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    moment_counters = (
-                        np.zeros_like(all_counters) if use_roi_moments else None
-                    )
-                    if not dataavail[i]:
-                        if use_roi_moments:
-                            return (all_counters, Carr_counters,
-                                    np.zeros_like(all_counters), moment_counters)
-                        return all_counters, Carr_counters
-                    image = self.fscan.get_raw_img(i).img.astype(
-                        np.float64, order="C", copy=True
-                    )  # unlocks gil during file read
-                    if use_fitted_background:
-                        _roi_sum_accel.processImage_polybg_Carr(
-                            image,
-                            mask,
-                            C_arr,
-                            *roi_lists_accel[i],
-                            all_counters,
-                            Carr_counters,
-                            fitted_background_order,
-                            moments=moment_counters,
-                            repair_plan=repair_plan,
-                        )  # compiled accelerator releases the GIL
-                    elif repair_enabled:
-                        _roi_sum_accel.processImage_repair_Carr(
-                            image,
-                            mask,
-                            C_arr,
-                            *roi_lists_accel[i],
-                            row_gaps,
-                            col_gaps,
-                            all_counters,
-                            Carr_counters,
-                            repair.max_component_pixels,
-                            repair.max_span,
-                            repair.radius,
-                            repair.min_valid_neighbors,
-                            moments=moment_counters,
-                            plan=repair_plan,
-                        )  # compiled accelerator releases the GIL
-                    else:
-                        _roi_sum_accel.processImage_Carr(
-                            image,
-                            mask,
-                            C_arr,
-                            *roi_lists_accel[i],
-                            all_counters,
-                            Carr_counters,
-                        )  # compiled accelerator releases the GIL
-                    if use_roi_moments:
-                        return (all_counters, Carr_counters,
-                                np.zeros_like(all_counters), moment_counters)
-                    return all_counters, Carr_counters
-
-        else:  # not HAS_ACCEL
-            if (
-                self.background_image is not None
-                and self.background_image.shape == frame_shape
-            ):
-                has_bg_img = True
-                background_image = self.background_image.astype(
-                    np.float64, order="C", copy=True
-                )
-                background_image[mask] = 0.0
-
-                def sumImage(i):
-                    """CLI-safe worker: integrate one image with background."""
-                    all_counters = np.zeros(
-                        (2,) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    Carr_counters = np.zeros(
-                        (2,) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    BgImg_counters = np.zeros(
-                        (2,) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    if not dataavail[i]:
-                        return all_counters, Carr_counters, BgImg_counters
-                    else:
-                        image = self.fscan.get_raw_img(i).img.astype(
-                            np.float64, order="C", copy=True
-                        )
-                        if imgmask is not None:
-                            image[imgmask] = np.nan
-                            pixelavail = (~imgmask).astype(np.float64)
-                        else:
-                            pixelavail = np.ones_like(image)
-
-                        for intersect, hkl_del_gam_current in zip(
-                            range(2), [hkl_del_gam_1, hkl_del_gam_2]
-                        ):
-                            if hkl_del_gam_current[i, -1]:
-                                key = _rectangle_key(roi_lists_accel[i, 0, intersect])
-                                bkgkey = [
-                                    _rectangle_key(r[intersect])
-                                    for r in roi_lists_accel[i, 1:]
-                                ]
-
-                                all_counters[intersect, 0] = np.nansum(image[key[::-1]])
-                                Carr_counters[intersect, 0] = np.nansum(
-                                    C_arr[key[::-1]]
-                                )
-                                BgImg_counters[intersect, 0] = np.nansum(
-                                    background_image[key[::-1]]
-                                )
-
-                                cpixel1 = np.nansum(pixelavail[key[::-1]])
-                                all_counters[intersect, 1] = cpixel1
-                                Carr_counters[intersect, 1] = cpixel1
-                                BgImg_counters[intersect, 1] = cpixel1
-
-                                bgpixel1 = 0.0
-                                for bg in bkgkey:
-                                    image[bg[::-1]]
-                                    all_counters[intersect, 2] += np.nansum(
-                                        image[bg[::-1]]
-                                    )
-                                    Carr_counters[intersect, 2] += np.nansum(
-                                        C_arr[bg[::-1]]
-                                    )
-                                    BgImg_counters[intersect, 2] += np.nansum(
-                                        background_image[bg[::-1]]
-                                    )
-                                    bgpixel1 += np.nansum(pixelavail[bg[::-1]])
-
-                                all_counters[intersect, 3] = bgpixel1
-                                Carr_counters[intersect, 3] = bgpixel1
-                                BgImg_counters[intersect, 3] = bgpixel1
-                        return all_counters, Carr_counters, BgImg_counters
-            else:
-
-                def sumImage(i):
-                    """CLI-safe worker: integrate one image without acceleration."""
-                    all_counters = np.zeros(
-                        (2,) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    Carr_counters = np.zeros(
-                        (2,) + (4,), dtype=np.float64
-                    )  # need gil for python object creation
-                    if not dataavail[i]:
-                        return all_counters, Carr_counters
-                    else:
-                        image = self.fscan.get_raw_img(i).img.astype(
-                            np.float64, order="C", copy=True
-                        )
-                        if imgmask is not None:
-                            image[imgmask] = np.nan
-                            pixelavail = (~imgmask).astype(np.float64)
-                        else:
-                            pixelavail = np.ones_like(image)
-
-                        for intersect, hkl_del_gam_current in zip(
-                            range(2), [hkl_del_gam_1, hkl_del_gam_2]
-                        ):
-                            if hkl_del_gam_current[i, -1]:
-                                key = _rectangle_key(roi_lists_accel[i, 0, intersect])
-                                bkgkey = [
-                                    _rectangle_key(r[intersect])
-                                    for r in roi_lists_accel[i, 1:]
-                                ]
-
-                                all_counters[intersect, 0] = np.nansum(image[key[::-1]])
-                                Carr_counters[intersect, 0] = np.nansum(
-                                    C_arr[key[::-1]]
-                                )
-
-                                cpixel1 = np.nansum(pixelavail[key[::-1]])
-                                all_counters[intersect, 1] = cpixel1
-                                Carr_counters[intersect, 1] = cpixel1
-
-                                bgpixel1 = 0.0
-                                for bg in bkgkey:
-                                    image[bg[::-1]]
-                                    all_counters[intersect, 2] += np.nansum(
-                                        image[bg[::-1]]
-                                    )
-                                    Carr_counters[intersect, 2] += np.nansum(
-                                        C_arr[bg[::-1]]
-                                    )
-                                    bgpixel1 += np.nansum(pixelavail[bg[::-1]])
-
-                                all_counters[intersect, 3] = bgpixel1
-                                Carr_counters[intersect, 3] = bgpixel1
-                        return all_counters, Carr_counters
-
-    if polarization_counters is None:
-        polarization_counters = np.zeros((nodatapoints, 2, 4), dtype=np.float64)
-        polarization_count = _prepare_polarization_counter(
-            P_arr, mask, repair if HAS_ACCEL and repair_enabled else None,
-            row_gaps, col_gaps,
+        prepared = _prepare_roi_worker(
+            self, frame_rois=roi_lists_accel, active_frames=dataavail,
+            frame_shape=frame_shape,
         )
-        image_worker = sumImage
-
-        def sumImage(i):
-            """Collect image and polarization counters in the same worker pass."""
-            result = image_worker(i)
-            for intersect, trajectory in enumerate((hkl_del_gam_1, hkl_del_gam_2)):
-                if trajectory[i, -1]:
-                    polarization_counters[i, intersect] = polarization_count(
-                        _rectangle_key(roi_lists_accel[i, 0, intersect]),
-                        [_rectangle_key(r[intersect]) for r in roi_lists_accel[i, 1:]],
-                    )
-            return result
-
+        if isinstance(prepared, dict):
+            progress.finish()
+            return prepared
+        sum_image = prepared[0]
+        uncertainty_model = sum_image.roi_uncertainty_model
+        polarization_counters = np.zeros((nodatapoints, 2, 4), dtype=np.float64)
     cancelled = False
     try:
         results = (
             ((slice(None), counters),)
             if counters is not None
             else _bounded_results(
-                sumImage,
+                sum_image,
                 range(len(self.fscan)),
                 max(1, self.numberthreads)
                 if getattr(self.fscan, "supports_concurrent_read", True)
@@ -2001,6 +1603,9 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         )
         for i, result in results:
             try:
+                if counters is None:
+                    polarization_counters[i] = result[-1]
+                    result = result[:-1]
                 if len(result) == 4:
                     if roi_moments is None:
                         roi_moments = np.zeros((len(self.fscan), 2, 4))
@@ -2095,137 +1700,24 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     # scaled two measurements of one rod differently.
     Corr1 = integration_corrections.roi_mean_correction(Corr_croi1_a, Corr_cpixel1_a)
     Corr2 = integration_corrections.roi_mean_correction(Corr_croi2_a, Corr_cpixel2_a)
-    croibg1_bgimg_a = None
-    croibg1_bgimg_err_a = None
-
-    if np.any(
-        bgimg_cpixel1_a
-    ):  # assume the background image has no errors (would need a separate error image for that)  # noqa: E501
-        bgimg_croi1_norm = bgimg_croi1_a * (cpixel1_a / bgimg_cpixel1_a)
-        if np.any(bgpixel1_a):
-            bgimg_bgroi1_norm = bgimg_bgroi1_a * (bgpixel1_a / bgimg_bgpixel1_a)
-
-            # method 1: simply subtract bg image from data and then subtract the remaining background  # noqa: E501
-            croibg1_a = (
-                (croi1_a - bgimg_croi1_norm)
-                - (cpixel1_a / bgpixel1_a) * (bgroi1_a - bgimg_bgroi1_norm)
-            ) * (roi_size1 / cpixel1_a)
-            croibg1_err_a = np.sqrt(
-                croi1_a + ((cpixel1_a / bgpixel1_a) ** 2) * bgroi1_a
-            ) * (roi_size1 / cpixel1_a)
-
-            # method 2: scale bg image croi and subtract scaled bg image croi. Use ratio of bgroi of image and bg image as scale factor.  # noqa: E501
-            factor = bgroi1_a / bgimg_bgroi1_norm
-            croibg1_bgimg_a = (croi1_a - factor * bgimg_croi1_norm) * (
-                roi_size1 / cpixel1_a
-            )
-            # NOTE: this error term reuses the unscaled method-1 formula and
-            # does not propagate `factor`. It is only exact when the
-            # background image is spatially flat across both the center and
-            # background ROI footprints; for a structured background image it
-            # underestimates or overestimates the true error.
-            croibg1_bgimg_err_a = np.sqrt(
-                croi1_a + ((cpixel1_a / bgpixel1_a) ** 2) * bgroi1_a
-            ) * (roi_size1 / cpixel1_a)
-
-        else:  # not possible if no bgroi is set.
-            croibg1_a = (croi1_a - bgimg_croi1_norm) * (roi_size1 / cpixel1_a)
-            croibg1_err_a = np.sqrt(croi1_a) * (roi_size1 / cpixel1_a)
-
-    else:  # no background image
-        if np.any(bgpixel1_a):
-            croibg1_a = (croi1_a - (cpixel1_a / bgpixel1_a) * bgroi1_a) * (
-                roi_size1 / cpixel1_a
-            )
-            croibg1_err_a = np.sqrt(
-                croi1_a + ((cpixel1_a / bgpixel1_a) ** 2) * bgroi1_a
-            ) * (roi_size1 / cpixel1_a)
-        else:
-            croibg1_a = croi1_a * (roi_size1 / cpixel1_a)
-            croibg1_err_a = np.sqrt(croi1_a) * (roi_size1 / cpixel1_a)
-
-    croibg2_bgimg_a = None
-    croibg2_bgimg_err_a = None
-    if np.any(
-        bgimg_cpixel2_a
-    ):  # assume the background image has no errors (would need a separate error image for that)  # noqa: E501
-        bgimg_croi2_norm = bgimg_croi2_a * (cpixel2_a / bgimg_cpixel2_a)
-        if np.any(bgpixel2_a):
-            bgimg_bgroi2_norm = bgimg_bgroi2_a * (bgpixel2_a / bgimg_bgpixel2_a)
-
-            # method 1: simply subtract bg image from data and then subtract the remaining background  # noqa: E501
-            croibg2_a = (
-                (croi2_a - bgimg_croi2_norm)
-                - (cpixel2_a / bgpixel2_a) * (bgroi2_a - bgimg_bgroi2_norm)
-            ) * (roi_size2 / cpixel2_a)
-            croibg2_err_a = np.sqrt(
-                croi2_a + ((cpixel2_a / bgpixel2_a) ** 2) * bgroi2_a
-            ) * (roi_size2 / cpixel2_a)
-
-            # method 2: scale bg image croi and subtract scaled bg image croi. Use ratio of bgroi of image and bg image as scale factor.  # noqa: E501
-            factor = bgroi2_a / bgimg_bgroi2_norm
-            croibg2_bgimg_a = (croi2_a - factor * bgimg_croi2_norm) * (
-                roi_size2 / cpixel2_a
-            )
-            croibg2_bgimg_err_a = np.sqrt(
-                croi2_a + ((cpixel2_a / bgpixel2_a) ** 2) * bgroi2_a
-            ) * (roi_size2 / cpixel2_a)
-
-        else:  # not possible if no bgroi is set.
-            croibg2_a = (croi2_a - bgimg_croi2_norm) * (roi_size2 / cpixel2_a)
-            croibg2_err_a = np.sqrt(croi2_a) * (roi_size2 / cpixel2_a)
-
-    else:  # no background image
-        if np.any(bgpixel2_a):
-            croibg2_a = (croi2_a - (cpixel2_a / bgpixel2_a) * bgroi2_a) * (
-                roi_size2 / cpixel2_a
-            )
-            croibg2_err_a = np.sqrt(
-                croi2_a + ((cpixel2_a / bgpixel2_a) ** 2) * bgroi2_a
-            ) * (roi_size2 / cpixel2_a)
-        else:
-            croibg2_a = croi2_a * (roi_size2 / cpixel2_a)
-            croibg2_err_a = np.sqrt(croi2_a) * (roi_size2 / cpixel2_a)
-
-    if roi_moments is not None:
-        errors = []
-        for index, pixels, background_pixels, size in (
-            (0, cpixel1_a, bgpixel1_a, roi_size1),
-            (1, cpixel2_a, bgpixel2_a, roi_size2),
-        ):
-            ratio = integration_corrections.roi_mean_correction(
-                pixels, background_pixels
-            )
-            variance = roi_difference_variance(
-                roi_moments[:, index, 0], roi_moments[:, index, 1],
-                roi_moments[:, index, 2], ratio,
-            )
-            area_scale = np.divide(
-                size, pixels, out=np.full_like(pixels, np.nan), where=pixels > 0
-            )
-            errors.append(np.sqrt(variance) * area_scale)
-        croibg1_err_a, croibg2_err_a = errors
-        if croibg1_bgimg_err_a is not None:
-            ratio = integration_corrections.roi_mean_correction(
-                bgimg_croi1_norm, bgimg_bgroi1_norm
-            )
-            croibg1_bgimg_err_a = np.sqrt(roi_difference_variance(
-                roi_moments[:, 0, 0], roi_moments[:, 0, 1],
-                roi_moments[:, 0, 2], ratio,
-            )) * (roi_size1 / cpixel1_a)
-        if croibg2_bgimg_err_a is not None:
-            ratio = integration_corrections.roi_mean_correction(
-                bgimg_croi2_norm, bgimg_bgroi2_norm
-            )
-            croibg2_bgimg_err_a = np.sqrt(roi_difference_variance(
-                roi_moments[:, 1, 0], roi_moments[:, 1, 1],
-                roi_moments[:, 1, 2], ratio,
-            )) * (roi_size2 / cpixel2_a)
-
-    base_signal1 = np.asarray(croibg1_a, dtype=np.float64).copy()
-    base_error1 = np.asarray(croibg1_err_a, dtype=np.float64).copy()
-    base_signal2 = np.asarray(croibg2_a, dtype=np.float64).copy()
-    base_error2 = np.asarray(croibg2_err_a, dtype=np.float64).copy()
+    (
+        base_signal1, base_error1, croibg1_bgimg_a, croibg1_bgimg_err_a,
+    ) = reduce_roi_counters(
+        croi1_a, cpixel1_a, bgroi1_a, bgpixel1_a, roi_size1,
+        background_image=(
+            bgimg_croi1_a, bgimg_cpixel1_a, bgimg_bgroi1_a, bgimg_bgpixel1_a,
+        ),
+        moments=roi_moments[:, 0, :3].T if roi_moments is not None else None,
+    )
+    (
+        base_signal2, base_error2, croibg2_bgimg_a, croibg2_bgimg_err_a,
+    ) = reduce_roi_counters(
+        croi2_a, cpixel2_a, bgroi2_a, bgpixel2_a, roi_size2,
+        background_image=(
+            bgimg_croi2_a, bgimg_cpixel2_a, bgimg_bgroi2_a, bgimg_bgpixel2_a,
+        ),
+        moments=roi_moments[:, 1, :3].T if roi_moments is not None else None,
+    )
 
     # Geometrical, footprint and normalization corrections. The numerical
     # active area and normalization are intensity divisors. The
@@ -2730,11 +2222,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             base_bgroi=bgroi,
             base_bgroi_variance=bgroi if moments is None else moments[:, 1],
             base_croi_bgroi_covariance=None if moments is None else moments[:, 2],
-            roi_uncertainty_model=(
-                ("median_poisson_neighborhood_plugin_v1" if repair_enabled
-                 else "linear_poisson_covariance_v1")
-                if moments is not None else None
-            ),
+            roi_uncertainty_model=uncertainty_model if moments is not None else None,
             base_croibg=base_croibg,
             base_croibg_variance=base_croibg_variance,
             combined_croi_factor=combined_croi,
@@ -2883,25 +2371,28 @@ def _repair_moment_plan(mask, row_gaps, col_gaps, repair, center_groups):
     return plan
 
 
-def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
-    try:
-        image = self.fscan.get_raw_img(0)
-    except Exception:
-        logger.exception(
-            "No image found in current scan.",
-            extra={
-                "title": "No image found in current scan",
-                "description": "Cannot integrate scan: No image found in current scan.",  # noqa: E501
-                "show_dialog": True,
-                "dialog_level": logging.WARNING,
-                "parent": self.owner,
-            },
-        )
-        return {
-            "status": "error",
-            "message": "No image found in current scan",
-            "traceback": traceback.format_exc(),
-        }
+def _prepare_roi_worker(self, xylist=None, rois=None, *, frame_rois=None,
+                            active_frames=None, frame_shape=None):
+    """Prepare shared kernels for fixed rocking or moving stationary rectangles."""
+    if frame_shape is None:
+        try:
+            frame_shape = self.fscan.get_raw_img(0).img.shape
+        except Exception:
+            logger.exception(
+                "No image found in current scan.",
+                extra={
+                    "title": "No image found in current scan",
+                    "description": "Cannot integrate scan: No image found in current scan.",  # noqa: E501
+                    "show_dialog": True,
+                    "dialog_level": logging.WARNING,
+                    "parent": self.owner,
+                },
+            )
+            return {
+                "status": "error",
+                "message": "No image found in current scan",
+                "traceback": traceback.format_exc(),
+            }
     if not self.database.isOpen():
         logger.error(
             "Cannot integrate scan: No database available.",
@@ -2915,11 +2406,12 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
         )
         raise ValueError("No database available")
     dc = self.ubcalc.detectorCal
+    slots = len(xylist) if frame_rois is None else frame_rois.shape[2]
 
     imgmask = None
 
     if self.scanSelector.useMaskBox.isChecked():
-        imgmask = self.get_detector_mask(image.img.shape)
+        imgmask = self.get_detector_mask(frame_shape)
         if imgmask is None:
             # GUI-only: compatibility path for direct private helper calls.
             if logger_utils.get_logging_context() == "gui":
@@ -2943,7 +2435,7 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
     mask = (
         np.array(imgmask, dtype=bool, order="C", copy=True)
         if imgmask is not None
-        else np.zeros(image.img.shape, dtype=bool)
+        else np.zeros(frame_shape, dtype=bool)
     )
 
     # One definition of the per-pixel factors, shared with the rocking
@@ -2958,7 +2450,7 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
         polarization=pixel_polarization,
     )
     if C_arr is None:
-        C_arr = np.ones(dc.detector.shape, dtype=np.float64)
+        C_arr = np.ones(frame_shape, dtype=np.float64)
     P_arr = detector_corrections.pixel_factors(dc, polarization=pixel_polarization)
 
     def fill_counters(image, pixelavail, key, bkgkey):
@@ -2966,7 +2458,6 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
 
         cimg = image[key[::-1]]
 
-        # !!!!!!!!!! add mask here  !!!!!!!!!
         croi = np.nansum(cimg)
         cpixel = np.nansum(pixelavail[key[::-1]])
         bgroi = 0.0
@@ -2992,32 +2483,33 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
     roi_lists_accel = None
     if HAS_ACCEL:
         repair_enabled, repair, row_gaps, col_gaps = self._repair_config_for_image(
-            image.img.shape
+            frame_shape
         )
         repair_plan = None
         if corr:
             C_arr = np.ascontiguousarray(C_arr, dtype=np.float64)
         else:
-            C_arr = np.ones(image.img.shape, dtype=np.float64)
+            C_arr = np.ones(frame_shape, dtype=np.float64)
         if not repair_enabled:
             C_arr[mask] = np.nan
 
-        roi_lists_accel = []
-        for roiname in ["center", "left", "right", "top", "bottom"]:
-            roi_list = []
-            for r in rois[roiname]:
-                roi_list.append(
-                    np.array([[r[0].start, r[0].stop], [r[1].start, r[1].stop]])
-                )
-            roi_list = np.ascontiguousarray(np.stack(roi_list), dtype=np.int64)
-            roi_lists_accel.append(roi_list)
+        if frame_rois is None:
+            roi_lists_accel = []
+            for roiname in ["center", "left", "right", "top", "bottom"]:
+                roi_list = []
+                for r in rois[roiname]:
+                    roi_list.append(
+                        np.array([[r[0].start, r[0].stop], [r[1].start, r[1].stop]])
+                    )
+                roi_list = np.ascontiguousarray(np.stack(roi_list), dtype=np.int64)
+                roi_lists_accel.append(roi_list)
         if repair_enabled:
             repair_plan = _repair_moment_plan(
                 mask, row_gaps, col_gaps, repair,
-                (frame[0] for frame in frame_rois) if frame_rois is not None
+                frame_rois[:, 0] if frame_rois is not None
                 else [roi_lists_accel[0]],
             )
-        if background_image is not None and background_image.shape == image.img.shape:
+        if background_image is not None and background_image.shape == frame_shape:
             if use_fitted_background:
                 logger.warning(
                     "Fitted local background is ignored when a background "
@@ -3034,13 +2526,13 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
                 )  # unlocks gil during file read
 
                 all_counters = np.zeros(
-                    (roi_lists_accel[0].shape[0],) + (4,), dtype=np.float64
+                    (slots, 4), dtype=np.float64
                 )  # need gil for python object creation
                 Carr_counters = np.zeros(
-                    (roi_lists_accel[0].shape[0],) + (4,), dtype=np.float64
+                    (slots, 4), dtype=np.float64
                 )  # need gil for python object creation
                 BgImg_counters = np.zeros(
-                    (roi_lists_accel[0].shape[0],) + (4,), dtype=np.float64
+                    (slots, 4), dtype=np.float64
                 )  # need gil for python object creation
                 moment_counters = (
                     np.zeros_like(all_counters) if repair_enabled else None
@@ -3095,10 +2587,10 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
                 )  # unlocks gil during file read
 
                 Carr_counters = np.zeros(
-                    (roi_lists_accel[0].shape[0],) + (4,), dtype=np.float64
+                    (slots, 4), dtype=np.float64
                 )  # need gil for python object creation
                 all_counters = np.zeros(
-                    (roi_lists_accel[0].shape[0],) + (4,), dtype=np.float64
+                    (slots, 4), dtype=np.float64
                 )  # need gil for python object creation
                 moment_counters = (
                     np.empty_like(all_counters)
@@ -3153,8 +2645,15 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
 
     else:
         has_bg_img = (
-            background_image is not None and background_image.shape == image.img.shape
+            background_image is not None and background_image.shape == frame_shape
         )
+
+        pixelavail = ~mask
+        correction_image = np.array(C_arr, dtype=np.float64, order="C", copy=True)
+        correction_image[mask] = np.nan
+        if has_bg_img:
+            background = background_image.astype(np.float64, order="C", copy=True)
+            background[mask] = np.nan
 
         def sumImage(i):
             """CLI-safe worker: read and integrate one image without acceleration."""  # noqa: E501
@@ -3162,44 +2661,25 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
                 np.float64, order="C", copy=True
             )
             if imgmask is not None:
-                image[imgmask] = np.nan
-                pixelavail = (~imgmask).astype(np.float64)
-            else:
-                pixelavail = np.ones_like(image)
+                image[mask] = np.nan
 
             # Keep raw counts and correction factors separate, matching
             # the accelerated path.  Applying C_arr to image here would
             # corrupt the Poisson counts used for error propagation.
-            all_counters = np.zeros((xylist.shape[0], 4), dtype=np.float64)
+            all_counters = np.zeros((slots, 4), dtype=np.float64)
             Carr_counters = np.zeros_like(all_counters)
-            correction_image = C_arr.copy()
-            if imgmask is not None:
-                correction_image[imgmask] = np.nan
-
             if has_bg_img:
-                background = background_image.astype(np.float64, order="C", copy=True)
-                if imgmask is not None:
-                    background[imgmask] = np.nan
                 BgImg_counters = np.zeros_like(all_counters)
 
-            for crnr in range(xylist.shape[0]):
-                # set ROI (moved to rocking-function)
-
-                # get roi
-                key = (
-                    rois["center"][crnr]
-                    if frame_rois is None
-                    else _rectangle_key(frame_rois[i][0][crnr])
-                )
-                bgkey = [
-                    rois["left"][crnr],
-                    rois["right"][crnr],
-                    rois["top"][crnr],
-                    rois["bottom"][crnr],
-                ]
-                if frame_rois is not None:
-                    bgkey = [_rectangle_key(array[crnr]) for array in frame_rois[i][1:]]
-                # fill counters
+            for crnr in range(slots):
+                if frame_rois is None:
+                    key = rois["center"][crnr]
+                    bgkey = [
+                        rois[name][crnr] for name in ("left", "right", "top", "bottom")
+                    ]
+                else:
+                    key = _rectangle_key(frame_rois[i, 0, crnr])
+                    bgkey = [_rectangle_key(rect) for rect in frame_rois[i, 1:, crnr]]
                 all_counters[crnr] = fill_counters(image, pixelavail, key, bgkey)
                 Carr_counters[crnr] = fill_counters(
                     correction_image, pixelavail, key, bgkey
@@ -3219,25 +2699,38 @@ def _prepare_rocking_worker(self, xylist, rois, *, frame_rois=None):
     )
     if frame_rois is not None:
         image_worker = sumImage
+        has_moments = HAS_ACCEL and (
+            repair_enabled or (use_fitted_background and not has_bg_img)
+        )
+        # Inactive frames keep zero counts in every group and do no image I/O.
+        empty = np.zeros((slots, 4), dtype=np.float64)
+        empty.flags.writeable = False
+        empty_groups = (empty,) * (5 if has_moments else 3 + int(has_bg_img))
 
         def sumImage(i):
             """Integrate all stationary lines and their polarization together."""
+            if active_frames is not None and not active_frames[i]:
+                return empty_groups
             result = image_worker(i)
             polarization = np.zeros_like(result[0])
-            for crnr in range(xylist.shape[0]):
+            for crnr in range(slots):
                 polarization[crnr] = polarization_count(
                     _rectangle_key(frame_rois[i][0][crnr]),
                     [_rectangle_key(array[crnr]) for array in frame_rois[i][1:]],
                 )
             return (*result, polarization)
 
-        sumImage.frame_shape = image.img.shape
+        sumImage.roi_uncertainty_model = (
+            "median_poisson_neighborhood_plugin_v1" if repair_enabled
+            else "linear_poisson_covariance_v1" if has_moments else None
+        )
+        sumImage.frame_shape = frame_shape
         return sumImage, None, None
     # Fixed rocking ROIs share these factors across all frames.
     polarization_counters = np.array([
         polarization_count(rois["center"][crnr], [
             rois[name][crnr] for name in ("left", "right", "top", "bottom")
-        ]) for crnr in range(xylist.shape[0])
+        ]) for crnr in range(slots)
     ])
     P_croi = integration_corrections.roi_mean_correction(
         polarization_counters[:, 0], polarization_counters[:, 1]
@@ -3306,27 +2799,18 @@ def _assemble_rocking_tile(
     corr = options["solid_angle"] or use_polarization
     center = _rocking_center_array(rois)
     rocking_roi_edges = _rocking_roi_edges(center)
-    croi1_all = counters[0]
-    cpixel1_all = counters[1]
-    bgroi1_all = counters[2]
-    bgpixel1_all = counters[3]
-    Corr_croi1_all = counters[4]
-    Corr_cpixel1_all = counters[5]
-    Corr_bgroi1_all = counters[6]
-    Corr_bgpixel1_all = counters[7]
-    bgimg_croi1_all = counters[8]
-    bgimg_cpixel1_all = counters[9]
-    bgimg_bgroi1_all = counters[10]
-    bgimg_bgpixel1_all = counters[11]
-    roi_moments = counters[12:16] if len(counters) >= 16 else None
-    nominal_rocking_pixels = np.prod(center[:, :, 1] - center[:, :, 0], axis=1)
+    # Extraction counters arrive as (frame, ROI). All tile calculations and
+    # exported curve fields below use (ROI, frame).
+    signal, signal_pixels, background, background_pixels = (v.T for v in counters[:4])
+    center_sum, center_pixels, strip_sum, strip_pixels = (v.T for v in counters[4:8])
+    image_counters = tuple(v.T for v in counters[8:12])
+    roi_moments = tuple(v.T for v in counters[12:16]) if len(counters) >= 16 else None
+    nominal_pixels = np.prod(center[:, :, 1] - center[:, :, 0], axis=1)
     _warn_masked_peak_scaling(
-        cpixel1_all,
-        np.broadcast_to(nominal_rocking_pixels, cpixel1_all.shape),
-        "Rocking extraction",
+        signal_pixels, nominal_pixels[:, None], "Rocking extraction"
     )
 
-    frame_count, roi_count = croi1_all.shape
+    roi_count, frame_count = signal.shape
     mu, om = self.getMuOm()
     gamma_arm, delta_arm = self.getArmAngles()
     full_count = len(self.fscan) if frame_ids is not None else frame_count
@@ -3348,206 +2832,93 @@ def _assemble_rocking_tile(
         "gamma": np.rad2deg(hkl_del_gam[:, :, 4]),
         "h": hkl_del_gam[:, :, 0], "k": hkl_del_gam[:, :, 1],
         "l": hkl_del_gam[:, :, 2], "axis": hkl_del_gam[:, :, 5],
-        "croi": croi1_all.T, "croi_pix": cpixel1_all.T,
-        "bgroi": bgroi1_all.T, "bgroi_pix": bgpixel1_all.T,
-        "Cfactors_croi": Corr_croi1_all.T, "Cfactors_bgroi": Corr_bgroi1_all.T,
-        "bgimg_croi": bgimg_croi1_all.T, "bgimg_bgroi": bgimg_bgroi1_all.T,
+        "croi": signal, "croi_pix": signal_pixels,
+        "bgroi": background, "bgroi_pix": background_pixels,
+        "Cfactors_croi": center_sum, "Cfactors_bgroi": strip_sum,
+        "bgimg_croi": image_counters[0], "bgimg_bgroi": image_counters[2],
         "x": np.asarray(xylist)[:, 0], "y": np.asarray(xylist)[:, 1],
         "vsize": rocking_roi_edges["y_stop"] - rocking_roi_edges["y_start"],
         "hsize": rocking_roi_edges["x_stop"] - rocking_roi_edges["x_start"],
         **_rocking_arm_snapshot(gamma_arm, delta_arm, (roi_count, frame_count)),
     }
-    for key in ("croibg", "croibg_errors", "ctr_croibg", "ctr_croibg_errors",
-                "Cfactor_croi", "Cfactor_bgroi", "Pfactor_croi", "Pfactor_bgroi"):
-        fields[key] = np.empty((roi_count, frame_count))
     if roi_moments is not None:
         for key, values in zip(
             ("croi_variance", "bgroi_variance", "croi_bgroi_covariance",
              "raw_croibg_variance"), roi_moments
         ):
-            fields[key] = values.T
+            fields[key] = values
     fields.update(_rocking_peak_fields(refldict, roi_count))
-    croibg1_bgimg_a = croibg1_bgimg_err_a = None
-    arm_factors = None
-    if use_polarization and hasattr(dc, "armAtReference"):
-        arm_factors = detector_corrections.rocking_polarization_factors(
+
+    if not use_polarization:
+        arm = np.ones(frame_count)
+    elif hasattr(dc, "armAtReference"):
+        arm = detector_corrections.rocking_polarization_factors(
             dc, fields["y"], fields["x"], fields["vsize"], fields["hsize"],
             mu, gamma_arm, delta_arm, center=_polarization_mode(self) == "center",
         )
-    for d in range(croi1_all.shape[1]):
-        if frame_ids is not None:
-            croibg1_bgimg_a = croibg1_bgimg_err_a = None
-        roi_size = nominal_rocking_pixels[d]
-
-        hkl_del_gam_1 = hkl_del_gam[d]
-
-        croi1_a = croi1_all[..., d]
-        cpixel1_a = cpixel1_all[..., d]
-        bgroi1_a = bgroi1_all[..., d]
-        bgpixel1_a = bgpixel1_all[..., d]
-
-        Corr_croi1_a = Corr_croi1_all[..., d]
-        Corr_cpixel1_a = Corr_cpixel1_all[..., d]
-        # NOTE: Corr_bgroi1_a is stored as Cfactors_bgroi but is not applied.
-        # The background is corrected with the center ROI's mean factor; see
-        # the audit note in the changelog.
-        Corr_bgroi1_a = Corr_bgroi1_all[..., d]
-
-        bgimg_croi1_a = bgimg_croi1_all[..., d]
-        bgimg_cpixel1_a = bgimg_cpixel1_all[..., d]
-        bgimg_bgroi1_a = bgimg_bgroi1_all[..., d]
-        bgimg_bgpixel1_a = bgimg_bgpixel1_all[..., d]
-
-        # Mean correction over the valid pixels of the center ROI; see
-        # the stationary path for why the ROI area must not appear here.
-        Corr1 = integration_corrections.roi_mean_correction(
-            Corr_croi1_a, Corr_cpixel1_a
-        )
-
-        if np.any(
-            bgimg_cpixel1_a
-        ):  # assume the background image has no errors (would need a separate error image for that)  # noqa: E501
-            bgimg_croi1_norm = bgimg_croi1_a * (cpixel1_a / bgimg_cpixel1_a)
-            if np.any(bgpixel1_a):
-                bgimg_bgroi1_norm = bgimg_bgroi1_a * (bgpixel1_a / bgimg_bgpixel1_a)
-
-                # method 1: simply subtract bg image from data and then subtract the remaining background  # noqa: E501
-                croibg1_a = (
-                    (croi1_a - bgimg_croi1_norm)
-                    - (cpixel1_a / bgpixel1_a) * (bgroi1_a - bgimg_bgroi1_norm)
-                ) * (roi_size / cpixel1_a)
-                croibg1_err_a = np.sqrt(
-                    croi1_a + ((cpixel1_a / bgpixel1_a) ** 2) * bgroi1_a
-                ) * (roi_size / cpixel1_a)
-
-                # method 2: scale bg image croi and subtract scaled bg image croi. Use ratio of bgroi of image and bg image as scale factor.  # noqa: E501
-                factor = bgroi1_a / bgimg_bgroi1_norm
-                croibg1_bgimg_a = (croi1_a - factor * bgimg_croi1_norm) * (
-                    roi_size / cpixel1_a
-                )
-                # NOTE: this error term reuses the unscaled method-1 formula and
-                # does not propagate `factor`. It is only exact when the
-                # background image is spatially flat across both the center and
-                # background ROI footprints; for a structured background image it
-                # underestimates or overestimates the true error.
-                croibg1_bgimg_err_a = np.sqrt(
-                    croi1_a + ((cpixel1_a / bgpixel1_a) ** 2) * bgroi1_a
-                ) * (roi_size / cpixel1_a)
-
-            else:  # not possible if no bgroi is set.
-                croibg1_a = (croi1_a - bgimg_croi1_norm) * (roi_size / cpixel1_a)
-                croibg1_err_a = np.sqrt(croi1_a) * (roi_size / cpixel1_a)
-
-        else:  # no background image
-            if np.any(bgpixel1_a):
-                croibg1_a = (croi1_a - (cpixel1_a / bgpixel1_a) * bgroi1_a) * (
-                    roi_size / cpixel1_a
-                )
-                croibg1_err_a = np.sqrt(
-                    croi1_a + ((cpixel1_a / bgpixel1_a) ** 2) * bgroi1_a
-                ) * (roi_size / cpixel1_a)
+    else:
+        # Third-party detector adapters may expose only the scalar ROI API.
+        arm = np.empty(signal.shape)
+        for row in range(roi_count):
+            args = (dc, fields["y"][row], fields["x"][row],
+                    fields["vsize"][row], fields["hsize"][row], mu)
+            if frame_ids is None:
+                arm[row] = self._polarizationArmFactor(*args)
             else:
-                croibg1_a = croi1_a * (roi_size / cpixel1_a)
-                croibg1_err_a = np.sqrt(croi1_a) * (roi_size / cpixel1_a)
-
-        if roi_moments is not None:
-            ratio = integration_corrections.roi_mean_correction(
-                cpixel1_a, bgpixel1_a
-            )
-            variance = roi_difference_variance(
-                roi_moments[0][:, d], roi_moments[1][:, d],
-                roi_moments[2][:, d], ratio,
-            )
-            area_scale = np.divide(
-                roi_size, cpixel1_a, out=np.full_like(cpixel1_a, np.nan),
-                where=cpixel1_a > 0,
-            )
-            croibg1_err_a = np.sqrt(variance) * area_scale
-            if croibg1_bgimg_err_a is not None:
-                ratio = integration_corrections.roi_mean_correction(
-                    bgimg_croi1_norm, bgimg_bgroi1_norm
-                )
-                croibg1_bgimg_err_a = np.sqrt(roi_difference_variance(
-                    roi_moments[0][:, d], roi_moments[1][:, d],
-                    roi_moments[2][:, d], ratio,
-                )) * area_scale
-
-        base_croibg1 = np.asarray(croibg1_a, dtype=np.float64).copy()
-        base_croibg1_err = np.asarray(croibg1_err_a, dtype=np.float64).copy()
-        if arm_factors is not None:
-            pol_arm1 = arm_factors[d]
-        elif use_polarization:
-            # Third-party detector adapters may expose only the scalar API.
-            # Corr1 carries the polarization of the calibrated geometry;
-            # move it onto the arm position of each frame (finding F5).
-            # Exactly 1 for a detector whose arm does not move.
-            arm_factor = self._polarizationArmFactor if frame_ids is None else (
-                lambda *args: _polarization_arm_factor(
+                arm[row] = _polarization_arm_factor(
                     self, *args, arm_angles=(gamma_arm, delta_arm)
                 )
-            )
-            pol_arm1 = arm_factor(
-                dc,
-                xylist[d][1],
-                xylist[d][0],
-                fields["vsize"][d],
-                fields["hsize"][d],
-                mu,
-            )
-        else:
-            pol_arm1 = 1.0
 
+    # The center mean corrects the net intensity. The strip mean is diagnostic.
+    center_mean = integration_corrections.roi_mean_correction(center_sum, center_pixels)
+    fields["Cfactor_croi"] = center_mean * arm
+    fields["Cfactor_bgroi"] = integration_corrections.roi_mean_correction(
+        strip_sum, strip_pixels
+    ) * arm
+    center_polarization = np.asarray(P_croi)[:, None]
+    fields["Pfactor_croi"] = center_polarization * arm
+    fields["Pfactor_bgroi"] = np.asarray(P_bgroi)[:, None] * arm
+
+    base_intensity = np.empty(signal.shape)
+    base_error = np.empty(signal.shape)
+    for row, area in enumerate(nominal_pixels):
+        # Background availability and the uncertainty model apply to one curve.
         (
-            croibg1_a,
-            croibg1_err_a,
-            ctr_croibg1_a,
-            ctr_croibg1_err_a,
-        ) = integration_corrections.pixel_correction_branches(
-            base_croibg1,
-            base_croibg1_err,
-            Corr1,
-            P_croi[d],
-            pol_arm1,
+            base_intensity[row], base_error[row], alternate, alternate_error,
+        ) = reduce_roi_counters(
+            signal[row], signal_pixels[row], background[row], background_pixels[row],
+            area,
+            background_image=tuple(v[row] for v in image_counters),
+            moments=tuple(v[row] for v in roi_moments[:3]) if roi_moments else None,
         )
-        combined_croi_factor = Corr1 * pol_arm1
-        combined_bgroi_factor = (
-            integration_corrections.roi_mean_correction(
-                Corr_bgroi1_a, Corr_bgpixel1_all[..., d]
-            )
-            * pol_arm1
-        )
-        polarization_croi_factor = P_croi[d] * pol_arm1
-        polarization_bgroi_factor = P_bgroi[d] * pol_arm1
-        if croibg1_bgimg_a is not None:
-            croibg1_bgimg_a = croibg1_bgimg_a * combined_croi_factor
-            croibg1_bgimg_err_a = croibg1_bgimg_err_a * combined_croi_factor
+        if alternate is not None:
+            if "croibg_bgimg" not in fields:
+                fields["croibg_bgimg"] = np.zeros(signal.shape)
+                fields["croibg_bgimg_errors"] = np.zeros(signal.shape)
+            factor = fields["Cfactor_croi"][row]
+            fields["croibg_bgimg"][row] = alternate * factor
+            fields["croibg_bgimg_errors"][row] = alternate_error * factor
 
-        for key, values in (
-            ("croibg", croibg1_a), ("croibg_errors", croibg1_err_a),
-            ("ctr_croibg", ctr_croibg1_a), ("ctr_croibg_errors", ctr_croibg1_err_a),
-            ("Cfactor_croi", combined_croi_factor),
-            ("Cfactor_bgroi", combined_bgroi_factor),
-            ("Pfactor_croi", polarization_croi_factor),
-            ("Pfactor_bgroi", polarization_bgroi_factor),
-        ):
-            fields[key][d] = values
-        if croibg1_bgimg_a is not None:
-            for key, values in (("croibg_bgimg", croibg1_bgimg_a),
-                                ("croibg_bgimg_errors", croibg1_bgimg_err_a)):
-                if key not in fields:
-                    fields[key] = np.zeros((roi_count, frame_count))
-                fields[key][d] = values
-        if frame_ids is None and len(self.integrdataPlot.getAllCurves()) < 30:
-            valid = np.isfinite(croibg1_a)
-            if np.any(valid) and np.ptp(croibg1_a[valid]) > 0:
-                self.integrdataPlot.addCurve(
-                    hkl_del_gam_1[:, 5][valid], croibg1_a[valid],
-                    legend=f"{self.activescanname}_rocking_{row_offset + d}",
-                    xlabel=f"trajectory/{self.fscan.axisname}",
-                    ylabel="counters/croibg", yerror=croibg1_err_a[valid],
-                )
+    (
+        fields["croibg"], fields["croibg_errors"],
+        fields["ctr_croibg"], fields["ctr_croibg_errors"],
+    ) = integration_corrections.pixel_correction_branches(
+        base_intensity, base_error, center_mean, center_polarization, arm
+    )
     if frame_ids is not None:
         return fields
+
+    for row, intensity in enumerate(fields["croibg"]):
+        if len(self.integrdataPlot.getAllCurves()) >= 30:
+            break
+        valid = np.isfinite(intensity)
+        if np.any(valid) and np.ptp(intensity[valid]) > 0:
+            self.integrdataPlot.addCurve(
+                fields["axis"][row, valid], intensity[valid],
+                legend=f"{self.activescanname}_rocking_{row_offset + row}",
+                xlabel=f"trajectory/{self.fscan.axisname}",
+                ylabel="counters/croibg", yerror=fields["croibg_errors"][row, valid],
+            )
     rois = fields
     config_snapshot = self.config_snapshot
     result = {

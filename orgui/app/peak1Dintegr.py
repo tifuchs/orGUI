@@ -57,6 +57,7 @@ import traceback
 
 from . import qutils
 from .scan_integration import BatchOptions, IntegrationCancelled
+from .rocking_geometry import nearest_peak_frames
 from .rocking_tiles import (
     _BandAxis, _FrameRuns, _RowDataset, _RowGroup, _covered_curve_tiles, _read_roi_tile,
     _reduction_selections, _store_reduced_tile,
@@ -2221,14 +2222,11 @@ class RockingPeakIntegrator(qt.QMainWindow):
                     alpha = np.broadcast_to(alpha, expected)
                     theta = np.broadcast_to(theta, expected)
 
-                    def angular_difference(actual, target):
-                        return (actual - target[:, None] + 180.0) % 360.0 - 180.0
-
-                    distance = angular_difference(alpha, alpha_pk) ** 2
-                    distance += angular_difference(theta, theta_pk) ** 2
-                    if np.any(~np.isfinite(distance).any(axis=1)):
+                    indices, valid = nearest_peak_frames(
+                        ((alpha, alpha_pk), (theta, theta_pk))
+                    )
+                    if not np.all(valid):
                         raise ValueError("no finite frame lies near a calculated peak")
-                    indices = np.nanargmin(distance, axis=1)
                 values = np.broadcast_to(values, expected)
                 return values[np.arange(alpha_pk.size), indices]
 
