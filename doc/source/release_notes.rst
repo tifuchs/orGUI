@@ -210,6 +210,8 @@ Reciprocal-space reconstruction cannot map a moving arm yet -- the detector geom
 
 Scientific correctness and performance fixes:
 
+- DWBA ``reflectivity`` is now the flux reflectivity on every rod: the fraction of the incident photon flux, ``|r|^2 Re(kappa_f) / Re(kappa_i)``. It equals Vlieg (1997) eq. (63), and so matches reflectivity converted with ``corrections.measurement``. Off specular, earlier versions returned the field intensity ``|r|^2`` instead, which for a dry sample is ``R sin(alpha_i)/sin(alpha_f)``. DWBA fits to off-specular reflectivity data were biased by that factor; refit them. Specular reflectivity and fits to structure-factor data are unchanged. The old value is available as ``field_intensity``, and the conversion as ``flux_factor``, on DWBA results and terrace/dissolution ensemble results.
+
 A ***critical bug*** was fixed that affects rocking-scan ROI integration:
 
 - Versions up to and including v1.5.0 under-subtracted background when more than one background ROI was used, including the default ``Add All`` configuration; they could therefore overstate saved ``croibg`` and ``F2_hkl`` intensities and report incorrect errors. The correction also aligns integration endpoint handling and propagated uncertainties. Regenerate affected measurements by repeating the final rocking integration with this version. The saved source rocking ROI curves and ROI definitions are sufficient when they remain in the Nexus database; re-integrating the original detector images is not required.

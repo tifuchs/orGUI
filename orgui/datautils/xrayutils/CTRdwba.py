@@ -66,6 +66,25 @@ def _amplitude_prefactor(prepared):
     return np.asarray(value).reshape(prepared.shape)
 
 
+def _flux_factor(prepared):
+    """Convert field intensity ``|r|**2`` to flux reflectivity (dimensionless).
+
+    The factor is ``Re(kappa_f) / Re(kappa_i)`` with
+    ``kappa = k0 * n_ambient * sin(alpha)``: the ratio of the normal energy
+    flux of the outgoing and the incident plane wave through the same sample
+    area. Specular points are exactly one, so the specular reflectivity is
+    unchanged by this conversion.
+    """
+    n_ambient = prepared.reference.n[0]
+    kappa_i = prepared.k0 * n_ambient * np.sin(prepared.alpha_i)
+    kappa_f = prepared.k0 * n_ambient * np.sin(prepared.alpha_f)
+    value = np.real(kappa_f) / np.real(kappa_i)
+    value = np.where(prepared.is_specular, 1.0, value)
+    if prepared.scalar:
+        return float(np.asarray(value).reshape(-1)[0])
+    return np.asarray(value, dtype=np.float64).reshape(prepared.shape)
+
+
 def _hash_arrays(*values):
     digest = hashlib.blake2b(digest_size=20)
     for value in values:
@@ -514,7 +533,13 @@ class DWBAResult:
     ``total_amplitude``          derived.  :math:`r = r_0 + r_{\\mathbf{h}}`.
     ``F_effective``              derived.  ``total_amplitude`` with the
                                  prefactor inverted.
-    ``reflectivity``             derived.  :math:`|r|^2`.
+    ``field_intensity``          derived.  :math:`|r|^2`.
+    ``flux_factor``              derived.  :math:`\\mathrm{Re}\\,\\kappa_f /
+                                 \\mathrm{Re}\\,\\kappa_i`; exactly one on
+                                 specular points.
+    ``reflectivity``             derived.  The flux reflectivity
+                                 :math:`R = |r|^2\\,\\mathrm{Re}\\,\\kappa_f /
+                                 \\mathrm{Re}\\,\\kappa_i`.
     ===========================  ==============================================
 
     So ``F_h`` -> ``scattered_amplitude`` -> ``total_amplitude`` ->
@@ -613,27 +638,63 @@ class DWBAResult:
             raise ValueError("Reflectivity requires a semi-infinite bulk result.")
 
     @property
-    def reflectivity(self):
+    def field_intensity(self):
         """Return one polarization channel's field intensity :math:`|r|^2`.
 
-        On the specular rod at small angles this is *exact* up to the
-        first-order truncation in the contrast: the problem is genuinely
-        one-dimensional there and :math:`r_0` carries the reference's Fresnel
-        and refraction response to all orders, so the only error is second
-        order in the density contrast and shrinks as the angle decreases.
-        Squaring the amplitude rather than expanding it also keeps the result
-        non-negative.  ``doc/source/dwba.rst`` gives the argument, the
-        measured accuracy, and the strictly linearised variant used as a
-        regime diagnostic.
+        This is the squared modulus of the dimensionless amplitude, with no
+        incident-to-exit normal-flux factor.  It is the quantity that converts
+        to an effective structure factor through ``amplitude_prefactor``;
+        off specular it is **not** a reflectivity, see :attr:`reflectivity`.
 
         Off specular and for cross-polarization channels, the unperturbed
-        amplitude is zero and this is ``abs(scattered_amplitude) ** 2``. No
-        incident-to-exit normal-flux factor is applied. A physical observable
-        requires a semi-infinite bulk result; ``bulk_mode="unit_cell"`` remains
-        a matrix-element diagnostic.
+        amplitude is zero and this is ``abs(scattered_amplitude) ** 2``. A
+        physical observable requires a semi-infinite bulk result;
+        ``bulk_mode="unit_cell"`` remains a matrix-element diagnostic.
         """
         self._require_reflection()
         return np.abs(self.total_amplitude) ** 2
+
+    @property
+    def flux_factor(self):
+        """Return :math:`\\mathrm{Re}\\,\\kappa_f / \\mathrm{Re}\\,\\kappa_i`.
+
+        Both normal wavevectors are taken in the incident (ambient) medium,
+        :math:`\\kappa = k_0 n_{\\mathrm{ambient}} \\sin\\alpha`.  The factor
+        is the ratio of the outgoing and incident normal energy flux per unit
+        field intensity through the same sample area: the incident footprint
+        grows as :math:`1/\\sin\\alpha_i`, the exit beam leaving it has the
+        cross-section :math:`\\sin\\alpha_f`.  It is exactly one on specular
+        points.  Absorption along the path through the ambient to the
+        detector is a separate transmission correction and is not included.
+        """
+        return _flux_factor(self.prepared)
+
+    @property
+    def reflectivity(self):
+        """Return one polarization channel's flux reflectivity :math:`R`.
+
+        .. math::
+
+            R = |r|^2\\,\\frac{\\mathrm{Re}\\,\\kappa_f}{\\mathrm{Re}\\,\\kappa_i},
+
+        the fraction of the incident photon flux scattered into this rod,
+        i.e. the conventional X-ray reflectivity, also off specular.  For a
+        dry sample and :attr:`F_h` alone it reduces to the kinematical
+        Vlieg (1997) equation (63),
+        :math:`R = r_e^2\\lambda^2|F|^2/(A^2\\sin\\alpha_i\\sin\\alpha_f)`,
+        which is symmetric in the two angles; :attr:`field_intensity` is not.
+
+        On the specular rod :attr:`flux_factor` is one and at small angles
+        this is *exact* up to the first-order truncation in the contrast: the
+        problem is genuinely one-dimensional there and :math:`r_0` carries
+        the reference's Fresnel and refraction response to all orders, so the
+        only error is second order in the density contrast and shrinks as the
+        angle decreases.  Squaring the amplitude rather than expanding it also
+        keeps the result non-negative.  ``doc/source/dwba.rst`` gives the
+        argument, the measured accuracy, and the strictly linearised variant
+        used as a regime diagnostic.
+        """
+        return self.field_intensity * self.flux_factor
 
 @dataclass(frozen=True)
 class _GeometryRule:
@@ -2476,8 +2537,10 @@ class DWBAState:
         polarization="s",
         **kwargs,
     ):
-        """Return a same-polarization channel's field intensity.
+        """Return a same-polarization channel's flux reflectivity.
 
+        See :attr:`DWBAResult.reflectivity`; off specular this includes the
+        normal-flux factor :attr:`DWBAResult.flux_factor`.
         hkl coordinates are reference-cell r.l.u. ``"unpolarized"`` averages
         independently evaluated ``s->s`` and ``p->p`` intensities
         incoherently. It does not include cross-polarization exit channels;
@@ -2579,9 +2642,9 @@ class DWBAState:
         ``s_fraction`` is the incident s fraction in the local Renaud basis.
         ``outgoing`` is ``"s"``, ``"p"``, or ``"unanalysed"``. Only
         nonzero-weight channel pairs are evaluated. The return value is the
-        field-intensity reflectivity before any conventional polarization
-        factor P is applied; P belongs only to later structure-factor
-        reduction.
+        flux reflectivity (:attr:`DWBAResult.reflectivity`) before any
+        conventional polarization factor P is applied; P belongs only to later
+        structure-factor reduction.
         """
         return self._polarization_reflectivity(
             self.evaluate,

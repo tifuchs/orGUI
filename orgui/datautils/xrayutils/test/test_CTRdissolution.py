@@ -208,7 +208,7 @@ def test_state_specific_dwba_independent_states(channels):
         intensity += probability*abs(field)**2
     assert_allclose(result.coherent_intensity, abs(amplitude)**2,
                     rtol=2e-10, atol=1e-18)
-    assert_allclose(result.reflectivity, .7*abs(amplitude)**2+.3*intensity,
+    assert_allclose(result.field_intensity, .7*abs(amplitude)**2+.3*intensity,
                     rtol=2e-10, atol=1e-18)
 
 
@@ -386,7 +386,7 @@ def test_shared_dwba_independent_state_fields():
         amplitude += probability*field
         intensity += probability*abs(field)**2
     assert_allclose(amplitude, common.total_amplitude, rtol=1e-10, atol=1e-14)
-    assert_allclose(result.reflectivity,
+    assert_allclose(result.field_intensity,
                     .7*abs(amplitude)**2+.3*intensity, rtol=1e-10, atol=1e-18)
 
 

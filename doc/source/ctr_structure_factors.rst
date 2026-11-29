@@ -60,8 +60,11 @@ sole definition of what ``CTR.sfI`` and ``CTR.err`` contain:
 
 * ``"structure_factor"`` stores F and its uncertainty in the existing
   arbitrary structure-factor units;
-* ``"reflectivity"`` stores the corrected dimensionless field-intensity ratio
-  R and its absolute uncertainty.
+* ``"reflectivity"`` stores the corrected dimensionless flux reflectivity R,
+  the fraction of the incident photon flux scattered into the rod, and its
+  absolute uncertainty. This is the conventional X-ray reflectivity on every
+  rod, specular or not; it is not the squared field amplitude :math:`|r|^2`,
+  which differs from it off specular by :math:`\sin\alpha/\sin\beta_\mathrm{out}`.
 
 Legacy constructors and files without this metadata default to structure
 factor with unknown polarization provenance. New measurements can record the
@@ -370,9 +373,9 @@ models that can predict reflectivity.
 
 Call ``optimizer.set_dwba()`` to opt into live DWBA predictions. In that mode,
 each rod's polarization reduction and measured six-circle records or z-mode
-scan rule determine the field-intensity calculation. Structure-factor rods
+scan rule determine the intensity calculation. Structure-factor rods
 receive an effective F prediction using their conventional pointwise P;
-corrected-reflectivity rods receive direct R. Stored observations and errors
+corrected-reflectivity rods receive the flux reflectivity R directly. Stored observations and errors
 are never converted between these representations. The complete geometry,
 polarization, bulk, and limitation contract is documented in
 :ref:`the DWBA fitting section <dwba-fitting>`.
@@ -1460,8 +1463,8 @@ and displacement constraints keep receiving an ``SXRDCrystal``, while
 also support native DWBA through ``domains.dwba.evaluate(...)`` and
 ``CTROptimizer(domains, ctrs).set_dwba()``. Their kinematic ``F2`` retains its
 existing meaning. DWBA mixes complete reflection amplitudes, including the
-substrate and film, and convolves field intensity before converting to the
-measured quantity. The persisted ``optical_reference`` policy selects shared
+substrate and film, and convolves intensity (flux reflectivity for R data,
+field intensity for F data) before converting to the measured quantity. The persisted ``optical_reference`` policy selects shared
 averaged fields (default) or fields specific to each terrace; see
 :ref:`dwba-height-domains` for the physical assumptions and endpoint definitions.
 

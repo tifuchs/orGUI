@@ -118,7 +118,8 @@ class MeasurementReduction:
 
     :param str quantity:
         ``"structure_factor"`` for stored F or ``"reflectivity"`` for
-        corrected field-intensity ratio R.
+        the corrected flux reflectivity R (fraction of the incident photon
+        flux, also off specular).
     :param PolarizationReduction polarization:
         Polarization provenance, or ``None`` when it is unknown.
 

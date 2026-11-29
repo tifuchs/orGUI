@@ -111,20 +111,22 @@ resolution.
 DWBA resolution during fitting
 ------------------------------
 
-DWBA fitting broadens the polarization-reduced field intensity, not an
-effective structure-factor amplitude. For direct values or either supported
-resolution mode, representation conversion happens afterwards:
+DWBA fitting broadens a polarization-reduced intensity, not an effective
+structure-factor amplitude: the flux reflectivity :math:`R` for R data and the
+field intensity :math:`I=|r|^2` for F data, each evaluated at the sampled
+geometry. For direct values or either supported resolution mode,
+representation conversion happens afterwards:
 
 .. math::
 
    \widehat R = R_{\mathrm{res}}, \qquad
-   \widehat F = \frac{\sqrt{R_{\mathrm{res}}/P}}{|c|},
+   \widehat F = \frac{\sqrt{I_{\mathrm{res}}/P}}{|c|},
 
 where P is the central conventional polarization factor for F data and
 :math:`c` is the central DWBA amplitude prefactor. Observed F/R values and
 their uncertainties are not broadened or converted.
 
-``calculation="convolve"`` evaluates field intensity at the existing measured
+``calculation="convolve"`` evaluates that intensity at the existing measured
 points and applies :func:`fast_convolve_intensity`. Point-aligned six-circle
 records in radians are sufficient, so no scan rule is required. Like
 ``fast_convolve``, this mode cannot recover unresolved detail between measured
