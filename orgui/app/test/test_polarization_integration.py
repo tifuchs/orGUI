@@ -80,11 +80,14 @@ def test_polarization_extraction(context, monkeypatch, workflow, mode, backend):
                        * (2. if polarization else 1.))
 
     monkeypatch.setattr(integration.detector_corrections, "pixel_factors", factors)
-    monkeypatch.setattr(integration.detector_corrections,
-                        "polarization_arm_correction", lambda *a, **k: 1.)
+    monkeypatch.setattr(
+        integration.detector_corrections, "polarization_arm_correction",
+        lambda dc, row, col, height, width, alpha, gamma, delta: 1. + gamma,
+    )
     dc = ctx.ubcalc.detectorCal
-    dc.polarizationAtPointsFrames = lambda row, col, alpha, *a: np.full(
-        (len(alpha), len(row)), .5)
+    dc.polarizationAtPointsFrames = lambda row, col, alpha, gamma, delta: (
+        .5 / (1. + gamma[:, None])
+    )
     first = np.zeros((len(scan), 9))
     first[:, 2] = first[:, 5] = scan.axis
     first[:, 3:5] = .1
@@ -94,6 +97,7 @@ def test_polarization_extraction(context, monkeypatch, workflow, mode, backend):
     second[:, -1] = 0.
     ctx = replace(
         ctx, getROIloc=lambda: (first, second),
+        getArmAngles=lambda: (np.full(len(scan), .25), np.zeros(len(scan))),
         get_detector_mask=lambda shape: mask,
         _repair_config_for_image=lambda shape: (repair_enabled, repair, gaps, gaps),
         scanSelector=integration.prepared_selector(
@@ -124,9 +128,26 @@ def test_polarization_extraction(context, monkeypatch, workflow, mode, backend):
     if mode == "center":
         assert not any(polarized_requests)
     group = next(iter(file["scan/measurement"].values()))
-    pixel = group["ctr_curve_v3/pixel_corrections"]
-    np.testing.assert_allclose(pixel["polarization_croi"][()], 2.)
-    np.testing.assert_allclose(pixel["combined_croi"][()], 6.)
+    owner = "rois" if workflow == "rocking" else "counters"
+    counters = group[owner]
+    assert group.attrs["structure_factor_input"] == owner + "/croibg_p"
+    # Inverse polarization at home is 2. Moving the detector arm multiplies
+    # this by 1.25. Only the diagnostic intensity also has the solid-angle 3.
+    np.testing.assert_allclose(counters["Pfactor_croi"], 2.5)
+    np.testing.assert_allclose(counters["Cfactor_croi"], 7.5)
+    nominal_area = 4.
+    measured_net = nominal_area * (
+        counters["croi"][()] / counters["croi_pix"][()]
+        - counters["bgroi"][()] / counters["bgroi_pix"][()]
+    )
+    np.testing.assert_allclose(counters["croibg_p"], measured_net * 2.5)
+    np.testing.assert_allclose(counters["croibg_ps"], measured_net * 7.5)
+    np.testing.assert_allclose(counters["croibg_ps_errors"],
+                               counters["croibg_p_errors"][()] * 3.)
+    assert set(counters["croibg_ps"].attrs["applied_corrections"]) == {
+        "polarization", "solid_angle"
+    }
+    assert "F2_hkl" not in counters
 
 
 def test_polarization_mode_persistence_and_legacy_default():

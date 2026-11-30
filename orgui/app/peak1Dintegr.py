@@ -62,11 +62,13 @@ from .rocking_tiles import (
     _BandAxis, _FrameRuns, _RowDataset, _RowGroup, _covered_curve_tiles, _read_roi_tile,
     _reduction_selections, _store_reduced_tile,
 )
+from .ctr_layout import declared_version, read_extraction
 from .config_data import (
     CURVE_CORRECTIONS_GROUP,
     CURVE_CORRECTIONS_SCHEMA_VERSION,
     ConfigData,
     CorrectionState,
+    _as_text,
     corrections_from_nxdict,
     curve_correction_record_from_nxdict,
     detector_from_nxdict,
@@ -129,11 +131,49 @@ else:
 
 
 def _saved_aperture(group):
+    if declared_version(group):
+        rois = group["rois"]
+        return {"roi_" + key: rois[key] for key in
+                ("x_start", "x_stop", "y_start", "y_stop") if key in rois} or None
     geometry = group.get(f"{CURVE_CORRECTIONS_GROUP}/geometry")
     edges = ("roi_x_start", "roi_x_stop", "roi_y_start", "roi_y_stop")
     if geometry is not None and any(key in geometry for key in edges):
         return geometry
     return None
+
+
+def _overlap_errors(windows, errors, axis_size):
+    """Accumulate signed trapezoid coefficients on shared acquisition frames."""
+    overlap = set()
+    for i, (name, section, *_rest) in enumerate(windows):
+        for other, part, *_ in windows[:i]:
+            if max(section.start, part.start) < min(section.stop, part.stop):
+                overlap.update((name, other))
+    if not overlap:
+        return {}, overlap
+
+    weights = np.zeros((2, 2, axis_size))
+    widths = np.zeros(2)
+    for name, section, width, raw, corrected in windows:
+        role = int(name.startswith("bg"))
+        weights[role, 0, section] += raw
+        weights[role, 1, section] += corrected
+        widths[role] += width
+    if widths[1]:
+        weights[1] *= widths[0] / widths[1]
+    elif any(name.startswith("bg") for name, *_ in windows):
+        return {}, overlap
+
+    def sigma(coeff):
+        used = coeff != 0
+        return np.linalg.norm(coeff[used] * errors[used])
+
+    result = {}
+    for stem, coeffs in (("croi", weights[0]), ("bgroi", weights[1]),
+                         ("croibg", weights[0] - weights[1])):
+        result["raw_" + stem + "_errors"] = sigma(coeffs[0])
+        result[stem + "_errors"] = sigma(coeffs[1])
+    return result, overlap
 
 
 def _compute_rocking_integration(
@@ -278,8 +318,10 @@ def _compute_rocking_integration(
                 "auxillary_num": dict((a, []) for a in aux),
             }
 
+    covariance_errors = []
     band_axis = _BandAxis(axis) if band_slices is None else None
     for i, s in enumerate(s_array):
+        windows = []
         croibg = croibg_curves[i]
         croibg_errors = croibg_errors_curves[i]
 
@@ -291,6 +333,8 @@ def _compute_rocking_integration(
             if roi_slice is None:
                 # No integral or uncertainty exists for a partially observed band.
                 for key, values in int_data[roikey].items():
+                    if key == "overlap":
+                        continue
                     if key.startswith("auxillary"):
                         for series in values.values():
                             series.append(np.nan)
@@ -370,11 +414,13 @@ def _compute_rocking_integration(
             # The trapezoidal weights must be calculated over the local ROI,
             # since each ROI has its own endpoints.
             roi_dx = np.diff(roi_axis)
-            deltaaxis = np.zeros_like(roi_axis)
+            deltaaxis = np.zeros_like(roi_axis, dtype=float)
             if roi_dx.size:
                 deltaaxis[0] = roi_dx[0] / 2
                 deltaaxis[-1] = roi_dx[-1] / 2
                 deltaaxis[1:-1] = (roi_dx[:-1] + roi_dx[1:]) / 2
+            weights = sign_interval * deltaaxis
+            windows.append((roikey, roi_slice, int_interval, weights, weights / C_corr))
             I_raw_error = np.sqrt(np.sum((cnts_errors * deltaaxis) ** 2))
             # Propagate directly instead of dividing by I_raw, which can be
             # zero for an empty or cancelling ROI.
@@ -394,6 +440,18 @@ def _compute_rocking_integration(
                 int_data[roikey]["auxillary_num"][a].append(
                     float(aux[a][roi_slice].size)
                 )
+
+        combined, overlap = _overlap_errors(windows, croibg_errors, len(axis))
+        # Missing sparse bands keep their original unavailable aggregate errors.
+        if len(windows) != len(int_data):
+            missing = int_data.keys() - {name for name, *_ in windows}
+            signal_complete = not any(name.startswith("sig") for name in missing)
+            combined = ({key: value for key, value in combined.items()
+                         if key in ("croi_errors", "raw_croi_errors")}
+                        if signal_complete else {})
+        covariance_errors.append(combined)
+        for name, info in int_data.items():
+            info.setdefault("overlap", []).append(name in overlap)
 
         if progress_callback is not None:
             progress_callback(i)
@@ -505,6 +563,10 @@ def _compute_rocking_integration(
         "raw_croibg": raw_croibg,
         "raw_croibg_errors": raw_croibg_errors,
     }
+
+    for i, combined in enumerate(covariance_errors):
+        for key, sigma in combined.items():
+            result[key][i] = sigma
 
     auxil = {"@NX_class": "NXcollection"}
     for a in aux_cnts_sum:
@@ -1149,6 +1211,8 @@ class RockingPeakIntegrator(qt.QMainWindow):
         Parsed from the live group: 2-D per-curve arrays stay unread
         ``h5py.Dataset`` objects, valid while the database file is open.
         """
+        if declared_version(h5_obj):
+            return read_extraction(h5_obj)
         if CURVE_CORRECTIONS_GROUP not in h5_obj:
             return None
         try:
@@ -1172,7 +1236,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
             name = self._currentRoInfo.get("name")
             if name in self.database.nxfile:
                 h5_obj = self.database.nxfile[name]
-                present = CURVE_CORRECTIONS_GROUP in h5_obj
+                present = (
+                    bool(declared_version(h5_obj)) or CURVE_CORRECTIONS_GROUP in h5_obj
+                )
                 record = self._storedCurveCorrectionRecord(h5_obj)
         state = self._correctionUiState(record, present)
         self._activeCorrectionRecord = record
@@ -1630,6 +1696,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 for k in roi_info:
                     if k.startswith(("sig", "bg")):
                         roi_info[k]["@NX_class"] = "NXcollection"
+                        roi_info[k]["@window_role"] = (
+                            "signal" if k.startswith("sig") else "background"
+                        )
                         roi_info[k]["from"] = roi_info[k]["from"].astype(np.float64)
                         roi_info[k]["to"] = roi_info[k]["to"].astype(np.float64)
                         roi_info[k]["anchor"] = roi_info[k]["anchor"].astype(bool)
@@ -2380,7 +2449,8 @@ class RockingPeakIntegrator(qt.QMainWindow):
             # Diagnostic intensity retains the selected stored Q/H state;
             # both divisors are mandatory only when producing F2.
             if (
-                self.lorentzButton.isChecked()
+                not declared_version(h5_obj)
+                and self.lorentzButton.isChecked()
                 and correction_record.scale_convention.startswith("total_flux_")
                 and (
                     correction_record.normalization_status != "applied"
@@ -2463,6 +2533,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
             "correction_record": correction_record,
             "versioned_total_flux": versioned_total_flux,
             "apply_legacy_footprint": apply_legacy_footprint,
+            "effective_legacy_divisor": C_illum_area
+            if apply_legacy_footprint
+            else None,
             "normalization_applied": normalization_applied,
             "detector_acceptance": detector_acceptance,
             "ambiguous_bounds": ambiguous_bounds,
@@ -2500,6 +2573,8 @@ class RockingPeakIntegrator(qt.QMainWindow):
             self, count, "Integrating rocking scans"
         )
         result, detector_acceptance = {}, None
+        public_layout = bool(declared_version(h5_obj))
+        effective_divisor = None
         ambiguous_bounds = None
         try:
             _raise_if_cancelled(progress)
@@ -2520,6 +2595,31 @@ class RockingPeakIntegrator(qt.QMainWindow):
                     on_incomplete=on_incomplete, sparse_selection=selection,
                     aperture=aperture,
                 )
+                if public_layout:
+                    replacement = metadata["curves"].get("effective_illumination")
+                    if replacement is None and metadata["apply_legacy_footprint"]:
+                        replacement = metadata["effective_legacy_divisor"]
+                    if replacement is not None:
+                        frame_count = len(self._currentRoInfo["axis"])
+                        if effective_divisor is None:
+                            # Anonymous until the entire reduction has succeeded.
+                            effective_divisor = h5_obj.file.create_dataset(
+                                None, shape=(count, frame_count), dtype=float,
+                                chunks=(1, min(frame_count, 256)), fillvalue=np.nan,
+                                compression="gzip",
+                            )
+                        if selection is None:
+                            effective_divisor[rows, :] = replacement
+                        else:
+                            frames = selection[1]
+                            runs = getattr(frames, "runs", frames)
+                            start = 0
+                            values = np.broadcast_to(replacement, (1, runs.size))
+                            for a, b in zip(runs.starts, runs.stops, strict=True):
+                                effective_divisor[rows, a:b] = values[
+                                    :, start : start + b - a
+                                ]
+                                start += b - a
                 _store_reduced_tile(result, tile, rows, count)
                 if metadata["detector_acceptance"] is not None:
                     if detector_acceptance is None:
@@ -2538,7 +2638,8 @@ class RockingPeakIntegrator(qt.QMainWindow):
         apply_legacy_footprint = metadata["apply_legacy_footprint"]
         normalization_applied = metadata["normalization_applied"]
         acceptance_valid = (
-            np.isfinite(detector_acceptance) if detector_acceptance is not None
+            (np.isfinite(detector_acceptance) & (detector_acceptance > 0))
+            if detector_acceptance is not None
             else np.zeros(count, dtype=bool)
         )
         solid_angle_compensated = metadata["solid_angle_compensated"]
@@ -2564,8 +2665,12 @@ class RockingPeakIntegrator(qt.QMainWindow):
         if self.lorentzButton.isChecked():
             F2_hkl = result["F2_hkl"]
             F2_hkl_errors = result["F2_hkl_errors"]
-            if versioned_total_flux and correction_record.scale_convention.startswith(
-                "total_flux_calibrated"
+            if (
+                not public_layout
+                and versioned_total_flux
+                and correction_record.scale_convention.startswith(
+                    "total_flux_calibrated"
+                )
             ):
                 provenance = correction_record.profile_provenance
                 try:
@@ -2776,11 +2881,56 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 illumination_metadata["@divisor_source"] = "source_curve/ctr_curve_v3"
             measurement[availname1]["illumination"] = illumination_metadata
 
-        self.database.add_nxdict(
-            measurement,
-            update_mode="modify",
-            h5path=self._currentRoInfo["name"] + "/measurement",
-        )
+        if public_layout:
+            from .rocking_counters import (
+                publish_rocking_counters,
+                save_rocking_reduction,
+            )
+
+            publish_rocking_counters(datas1, h5_obj, stored_record, metadata,
+                                     acceptance_valid, row_axis)
+            overlaps = datas1["reduction"]["@overlapping_windows"]
+            if len(overlaps):
+                logger.warning(
+                    "Overlapping rocking windows %s share acquisition frames. "
+                    "Counting errors include their covariance.",
+                    ", ".join(overlaps),
+                )
+            if "illumination" in datas1 or effective_divisor is not None:
+                illumination = datas1.setdefault(
+                    "illumination", {"@NX_class": "NXcollection"}
+                )
+                illumination["@source_curve"] = "../.."
+                illumination["@source_angles"] = "../../rois/alpha"
+                if "requested_settings_json" in illumination:
+                    illumination["requested_settings"] = json.loads(
+                        illumination.pop("requested_settings_json")
+                    )
+                if effective_divisor is not None:
+                    illumination.setdefault("@action", "applied_here")
+                    illumination.setdefault("@convention", "legacy_C_illum_area")
+                    if apply_legacy_footprint:
+                        illumination["sample_length"] = L
+                        illumination["sample_length@units"] = "m"
+                convention = illumination.get("@convention", "legacy_C_illum_area")
+                key = (
+                    "C_illumination" if convention == "total_flux_H" else "C_illum_area"
+                )
+                if effective_divisor is not None:
+                    illumination["@divisor_source"] = f"illumination/{key}"
+                elif illumination.get("@action") == "applied":
+                    illumination[">" + key] = h5_obj["rois/" + key].name
+                    illumination["@divisor_source"] = f"illumination/{key}"
+
+            save_rocking_reduction(
+                self.database, h5_obj, availname1, datas1, effective_divisor
+            )
+        else:
+            self.database.add_nxdict(
+                measurement,
+                update_mode="modify",
+                h5path=self._currentRoInfo["name"] + "/measurement",
+            )
         self._refreshReductionCorrectionStatus()
 
     def onSliderValueChanged(self, ddict):
@@ -2919,7 +3069,8 @@ class RockingPeakIntegrator(qt.QMainWindow):
         axis = self._currentRoInfo["axis"]
         if frame_runs is not None:
             axis = frame_runs.read(axis)
-        if CURVE_CORRECTIONS_GROUP in h5_obj:
+        version = declared_version(h5_obj)
+        if version or CURVE_CORRECTIONS_GROUP in h5_obj:
             record = correction_record
             if record is None:
                 record = RockingPeakIntegrator._storedCurveCorrectionRecord(h5_obj)
@@ -2974,11 +3125,19 @@ class RockingPeakIntegrator(qt.QMainWindow):
                     "croibg": curve,
                     "croibg_errors": errors,
                     "correction_record": record,
+                    "effective_illumination": (replacement if action in
+                                               ("replaced", "applied_here") else None),
                     "illumination_action": action,
                     "illumination_convention": convention,
                 }
 
-        cnters = self._legacy_rocking_curve_group(h5_obj)
+        if version:
+            cnters = h5_obj["rois"]
+            diagnostic = _as_text(cnters.attrs["default"])
+            photon = _as_text(h5_obj.attrs["structure_factor_input"]).split("/")[-1]
+        else:
+            cnters = self._legacy_rocking_curve_group(h5_obj)
+            diagnostic, photon = "croibg", "ctr_croibg"
         row_key = () if selection is None else selection
         def read(key):
             return (cnters[key][row_key] if frame_runs is None
@@ -2986,12 +3145,12 @@ class RockingPeakIntegrator(qt.QMainWindow):
         curve = {
             "axisname": self._currentRoInfo["axisname"],
             "axis": axis,
-            "croibg": read("croibg"),
-            "croibg_errors": read("croibg_errors"),
+            "croibg": read(diagnostic),
+            "croibg_errors": read(diagnostic + "_errors"),
         }
-        if "ctr_croibg" in cnters and "ctr_croibg_errors" in cnters:
-            curve["ctr_croibg"] = read("ctr_croibg")
-            curve["ctr_croibg_errors"] = read("ctr_croibg_errors")
+        if photon in cnters and photon + "_errors" in cnters:
+            curve["ctr_croibg"] = read(photon)
+            curve["ctr_croibg_errors"] = read(photon + "_errors")
         return curve
 
     # def onAnchorBtnToggled(self, state):
@@ -3058,18 +3217,21 @@ class RockingPeakIntegrator(qt.QMainWindow):
                         "peakpos": pk_pos_exact,
                         "sig_1": {
                             "@NX_class": "NXcollection",
+                            "@window_role": "signal",
                             "from": pk_pos_exact + roidict["sig_1"]["from"],
                             "to": pk_pos_exact + roidict["sig_1"]["to"],
                             "anchor": np.zeros_like(pk_pos_exact, dtype=bool),
                         },
                         "bg_1": {
                             "@NX_class": "NXcollection",
+                            "@window_role": "background",
                             "from": pk_pos_exact + roidict["bg_1"]["from"],
                             "to": pk_pos_exact + roidict["bg_1"]["to"],
                             "anchor": np.zeros_like(pk_pos_exact, dtype=bool),
                         },
                         "bg_2": {
                             "@NX_class": "NXcollection",
+                            "@window_role": "background",
                             "from": pk_pos_exact + roidict["bg_2"]["from"],
                             "to": pk_pos_exact + roidict["bg_2"]["to"],
                             "anchor": np.zeros_like(pk_pos_exact, dtype=bool),
@@ -3150,6 +3312,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
                         "peakpos": pk_pos_exact,
                         f"{prefix}_{no}": {
                             "@NX_class": "NXcollection",
+                            "@window_role": "signal"
+                            if prefix == "sig"
+                            else "background",
                             "from": pk_pos_exact + roidict["from"],
                             "to": pk_pos_exact + roidict["to"],
                             "anchor": np.zeros_like(pk_pos_exact, dtype=bool),
@@ -3391,7 +3556,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
                         "name": k,
                         "from": h5_obj[k]["from"][idx][()],
                         "to": h5_obj[k]["to"][idx][()],
-                        "type": "signal",
+                        "type": "signal" if k.startswith("sig") else "background",
                         "anchor": h5_obj[k]["anchor"][idx][()],
                     }
         else:

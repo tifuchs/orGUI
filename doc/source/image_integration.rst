@@ -362,8 +362,8 @@ limit each write to a small number of ROIs.
 
 Geometry and correction-dependent fields are finalized in bounded curve
 tiles after extraction. Raw counters are already in place and are not
-rewritten. Identical legacy and versioned correction fields use HDF5 hard
-links to the same dataset. Additional ``Cfactors_croi_pix``,
+rewritten. The NXdata display and reduction provenance can refer to the same
+immutable HDF5 counter through hard links. Additional ``Cfactors_croi_pix``,
 ``Cfactors_bgroi_pix`` and, when a background image is used,
 ``bgimg_croi_pix``/``bgimg_bgroi_pix`` retain the exact pixel-count denominators.
 The later angular reduction still uses each curve's complete scan axis.
@@ -714,15 +714,17 @@ acceptance that was divided out, whether the direct photon curve or legacy
 solid-angle compensation was used, and the active-area assumption, so that a
 saved rod can be placed on a common scale after the fact.
 
-The scale is selected explicitly in the correction dialog. ``Relative
-total-flux`` produces a common relative ``F2_hkl`` scale. ``Calibrated
-total-flux`` additionally requires the incident photon flux, monitor
-calibration, wavelength and surface unit-cell area, and applies
-:math:`K=r_e^2\lambda^2/A_u^2`; its output is :math:`|F_{hkl}|^2` in electron
-units squared. Detector efficiency and external transmission are currently
-recorded unity assumptions, not inferred corrections. The older flux-density
-and numerical-active-area path remains available as ``Legacy`` and is not
-reinterpreted as total flux.
+The relative squared structure factor ``F2_hkl`` uses the same relative
+fluence scale with either setting in the total-flux correction dialog.
+Calibrated total flux additionally provides the incident photon count per
+frame. An eligible result then also stores the dimensionless flux reflectivity
+``R_hkl``. Detector efficiency, external transmission and complete in-plane
+collection are recorded assumptions. Historical calibrated results stored
+electron-squared values under ``F2_hkl``. The legacy reader uses their saved
+wavelength and surface unit-cell area to convert them for plotting.
+New measurements using legacy monitor products or numerical active area
+retain their diagnostic intensities. To obtain canonical F², select total
+flux with incident-fluence and footprint correction.
 
 This contract has independent simulated forward validation on calibrated
 pixel rays, including rate-like and integrated monitors, changing exposure,
@@ -738,6 +740,128 @@ as part of the measured resolution integral.
 forward/inverse functions and the absolute-reflectivity conversion.
 ``doc/physics/ctr_structure_factor_physics.tex`` is a typeset reference for
 every normalization and integration interval described here.
+
+.. _ctr-counter-names:
+
+Public measurement counters (schema 4)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The measurement result carries ``orgui_schema_version = 4``. For a stationary
+trajectory, open ``/<scan>/measurement/<result>/counters``. A rocking line
+stores frames under ``/<scan>/measurement/<line>/rois`` and reduced counters
+under ``<line>/measurement/<reduction>/counters``. A rocking frame counter is
+indexed by ROI and acquisition frame. A reduced counter has one value per ROI.
+Rocking window definitions belong to the editable ``<line>/integration``.
+
+For example, with polarization and calibrated fluence, the measurement paths
+can include the following groups and counters. Each signal has a matching
+``_errors`` field. The actual variants depend on the corrections selected.
+
+.. code-block:: text
+
+   <scan>/measurement/<stationary-result>/
+     counters/{croibg_p, croibg_q, C_norm, C_illumination, F2_hkl, R_hkl}
+     normalization/
+     illumination/beam_profile/
+     absolute_scale/
+
+   <scan>/measurement/<rocking-line>/
+     rois/{croibg_p, croibg_q, C_norm, frame_angle}
+     normalization/
+     illumination/
+     absolute_scale/
+     integration/{sig_1, bg_1}
+     measurement/<reduction>/
+       counters/{F2_hkl, R_hkl}
+       counters/integrated/{sig_1, bg_1}
+       reduction/{detector_acceptance, detector_acceptance_valid, windows_complete}
+
+The signal name records the operations applied to its stored values, in the
+order ``p``, ``s``, one of ``m/e/q``, ``f``, then ``a``. The dataset attributes
+``applied_corrections``, ``scale_convention`` and ``units`` give the numerical
+meaning. The matching ``_errors`` dataset contains one-sigma counting
+uncertainties. Each result stores the combinations it uses.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 47 27
+
+   * - Counter or example
+     - Stored value
+     - Applied corrections
+   * - ``croibg``
+     - Counts in the center ROI after background subtraction. Values can be negative.
+     - Empty list
+   * - ``croibg_p``, ``croibg_s``
+     - ROI counts with the indicated pixel correction
+     - Polarization or solid angle
+   * - ``croibg_m``, ``croibg_e``
+     - Net counts divided by relative frame fluence
+     - Monitor or exposure
+   * - ``croibg_q``
+     - Bare net detected counts per calibrated incident photon in the frame
+     - Monitor or exposure, calibrated scale
+   * - ``croibg_f``
+     - Net counts divided by the saved illumination divisor
+     - Footprint
+   * - ``croibg_mf``
+     - Net counts after relative monitor and footprint normalization
+     - Monitor, footprint
+   * - ``croibg_psmf``
+     - Diagnostic intensity with both pixel corrections and both frame divisors
+     - Polarization, solid angle, monitor, footprint
+   * - ``croibg_ma`` (suffix convention)
+     - A monitor-normalized rocking integral in radians divided by the CTR acceptance
+       :math:`\Delta\gamma` in radians
+     - Monitor, out-of-plane acceptance
+   * - ``F2_hkl``
+     - Relative squared structure factor, including the mode's geometric corrections
+       and the recorded polarization treatment
+     - See the dataset's correction list
+   * - ``R_hkl``
+     - Absolute fraction of incident flux scattered into the rod
+     - Calibrated conversion of ``F2_hkl`` to the incident beam channel
+
+Read ``structure_factor_input`` relative to the owning result to find the
+reversible photon signal. This takes the place of
+``ctr_curve_v3/base/croibg``. For example, ``rois/croibg_p_errors`` gives
+the standard deviation that corresponds to the old stored variance.
+``normalization/``, ``illumination/``, ``sample_interception/`` and
+``absolute_scale/`` record the applicable settings at extraction. Existing
+files can be opened in place. **Use a schema-4-capable reader for new files.**
+An earlier reader can silently apply legacy normalization when it finds
+the unsuffixed ``rois/croibg``. Schema 4 is currently available in the
+development build. Re-reducing historical extractions uses their original
+correction convention.
+
+For example, a rate monitor ``ic2`` at 120 counts/s and an exposure of
+2 s give a relative divisor of 240 counts. A calibration of 1000 photons
+per monitor count gives ``C_norm = 240000`` photons. A net ROI estimate of
+48 detected counts gives ``croibg_m = 0.2`` and ``croibg_q = 0.0002``.
+The original readings are under ``/<scan>/auxillary/ic2`` and
+``/<scan>/auxillary/exposure_time``. The result's ``normalization/components``
+and ``normalization/source_paths`` identify the channels used for its divisor.
+Paths in ``source_paths`` are relative to the measurement result.
+A window sum of ``ic2`` is a statistic of those readings over selected frames.
+
+The pixel-factor counters distinguish a sum over pixels (``Cfactors_croi``)
+from the mean used for the ROI (``Cfactor_croi``). Its ``statistic`` and
+``mean_denominator`` identify the arm correction and contributing pixel count.
+``Pfactor_croi`` records how the inverse polarization factor was evaluated.
+``croi`` and ``bgroi`` carry counts, and their variances and covariance carry
+counts squared.
+
+In a rocking reduction, ``sig_1`` and ``bg_1`` select separate motor windows.
+Under ``counters/integrated/sig_1`` and ``counters/integrated/bg_1``, the
+``cnts`` stem takes the same correction suffix as the input to the integral.
+Each window retains its own uncertainty. Shared frames contribute to the net
+variance with the difference of their signed integration weights.
+These integrated intensities carry the motor-axis unit (normally degrees)
+times the input intensity unit. Out-of-plane detector acceptance enters
+the rocking structure factor after conversion of the angular integral to
+radians. A missing acceptance leaves the diagnostic intensity available.
+The reduction stores eligible points and their uncertainties. If no point
+qualifies it omits ``F2_hkl`` and ``R_hkl``.
 
 Plotting absolute reflectivity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -124,18 +124,32 @@ def test_covered_science_and_peak_metadata(context, ambiguous):
     np.testing.assert_equal(rois["axis"][0, mask], theta[mask])
     # No output field or detector position leaks across source-frame gaps.
     assert np.isnan(rois["theta"][0, ~mask]).all() and np.isnan(rois["theta"][1]).all()
-    record = f["scan/measurement/sparse/ctr_curve_v3"]
-    illum = record["illumination/divisor"][:]
+    assert "ctr_curve_v3" not in rois.parent
+    assert rois.parent.attrs["orgui_schema_version"] == 4
+    illum = rois["C_illumination"][:]
     assert np.isfinite(illum[0, mask]).all() and np.isnan(illum[1]).all()
-    np.testing.assert_equal(record["normalization/divisor"][:], scan.exposure_time)
+    np.testing.assert_equal(rois["C_norm"][:], scan.exposure_time)
     np.testing.assert_array_equal(
-        record["profile/interception_required"][:],
+        rois["interception_required"][:],
         np.stack((mask, np.zeros_like(mask))),
     )
-    assert rois["croi"].id == record["base/croi"].id
+    from silx.io.nxdata import get_default
+
+    default = get_default(f["scan"])
+    assert default is not None and default.is_valid, default.issues if default else None
+    assert default.signal.id == rois[rois.attrs["signal"]].id
+    assert rois["frame_angle"].id == f["scan/instrument/positioners/th"].id
+    np.testing.assert_array_equal(rois["frame_angle"], theta)
+    assert rois["croi"].attrs["units"] == "counts"
+    assert rois["croi_bgroi_covariance"].attrs["units"] == "counts^2"
+    assert rois["Cfactors_croi"].attrs["statistic"] == "sum"
+    denom = rois["Cfactor_croi"].attrs["mean_denominator"]
+    assert rois.parent[denom].id == rois["Cfactors_croi_pix"].id
+    assert rois["Pfactor_croi"].attrs["statistic"] == "unity"
+    assert "ctr_croibg" not in rois
+    assert "croibg_variance" not in rois
     for key in ("croibg_bgimg", "croibg_bgimg_errors"):
-        np.testing.assert_equal(rois[key][0, mask], np.zeros(5))
-        assert np.isnan(rois[key][1]).all()
+        assert key not in rois
     if ambiguous:
         np.testing.assert_array_equal(
             rois["fitted_background_ambiguous"][:], [True, False]
@@ -208,8 +222,22 @@ def test_indexed_geometry_agrees_with_full_axis_including_single_frame(context):
         np.testing.assert_allclose(indexed, full[:, frames], rtol=1e-13, atol=1e-15)
 
 
-def test_detector_background_correction_and_zero_fills(context):
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_detector_background_correction_and_zero_fills(context, calibrated):
     ctx, scan, f = context
+    if calibrated:
+        opts = ctx.scanSelector.get_integration_options()
+        opts["normalization"] = True
+        scan.exposure_time = np.linspace(2.0, 3.0, len(scan))
+        scan.ic2 = np.linspace(3.0, 5.0, len(scan))
+        ctx.config_snapshot.corrections = CorrectionState(
+            total_flux_calibrated=True, total_incident_flux=5000.0,
+            primary_monitor="ic2", primary_monitor_kind="rate",
+            monitor_reference_reading=5.0,
+        )
+        ctx = replace(ctx, scanSelector=integration.prepared_selector(
+            opts, 0, [0, 0, 0], [0, 0, 1], [3, 3], None,
+        ))
     entry = _two_rows(ctx)
     # A lazy source must serve only this row and its covered frame indices.
     stored_geometry = f.create_dataset("supplied_geometry", data=entry["geometry"])
@@ -249,6 +277,22 @@ def test_detector_background_correction_and_zero_fills(context):
     assert rois["croibg_bgimg"][0, 0] == 8.0
     assert rois["croibg_bgimg_errors"][0, 0] == pytest.approx(np.sqrt(20.0))
     assert np.isnan(rois["croibg_bgimg"][1]).all()
+    if calibrated:
+        relative = scan.exposure_time * scan.ic2
+        np.testing.assert_allclose(rois["C_norm"][:], 1000.0 * relative)
+        for suffix in ("", "_errors"):
+            np.testing.assert_allclose(
+                rois["croibg_q" + suffix][0, 0],
+                rois["croibg" + suffix][0, 0] / (1000.0 * relative[0]),
+            )
+            np.testing.assert_allclose(
+                rois["croibg_m" + suffix][0, 0],
+                rois["croibg" + suffix][0, 0] / relative[0],
+            )
+            assert np.isnan(rois["croibg_q" + suffix][1]).all()
+        assert rois["croibg_q"].attrs["scale_convention"] == "total_flux_calibrated"
+        assert rois["croibg_m"].attrs["scale_convention"] == "total_flux_relative"
+        assert list(rois["croibg_q"].attrs["applied_corrections"]) == ["monitor"]
 
 
 @pytest.mark.parametrize("axis", ["th", "mu"])

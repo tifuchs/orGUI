@@ -135,10 +135,12 @@ the legacy active-area APIs.
 
 import numpy as np
 
-from . import geometry
+from . import detector, geometry
 from .normalization import _warn_legacy_normalization
 
 __all__ = [
+    "relative_f2_flux_multiplier",
+    "surface_glancing_angles",
     "CLASSICAL_ELECTRON_RADIUS",
     "REFLECTIVITY_ROCKING",
     "ROCKING",
@@ -824,4 +826,78 @@ def structure_factor_from_reflectivity(
             _reflectivity_prefactor(wavelength, unitcell_area)
             * np.asarray(polarization, dtype=np.float64)
         )
+    )
+
+
+def surface_glancing_angles(alpha, gamma, delta, omega, chi, phi):
+    """Return physical incidence and exit angles relative to the sample normal.
+
+    All inputs and outputs are radians. The inputs are external Vlieg angles
+    at the observed reflection. The normal at zero inner circles is +z.
+    Positive glancing angles correspond to rays above the surface horizon.
+    """
+    # In the alpha frame, n = Rz(-omega) Ry(chi) Rx(phi) (0, 0, 1).
+    tilted_x = np.sin(chi) * np.cos(phi)
+    tilted_y = -np.sin(phi)
+    nx = np.cos(omega) * tilted_x + np.sin(omega) * tilted_y
+    ny = -np.sin(omega) * tilted_x + np.cos(omega) * tilted_y
+    nz = np.cos(chi) * np.cos(phi)
+    sin_in = nz * np.sin(alpha) - ny * np.cos(alpha)
+    sin_out = (nx * np.sin(delta) + ny * np.cos(delta)) * np.cos(gamma) + nz * np.sin(
+        gamma
+    )
+    incidence = np.arcsin(np.clip(sin_in, -1.0, 1.0))
+    exit_angle = np.arcsin(np.clip(sin_out, -1.0, 1.0))
+    return incidence, exit_angle
+
+
+def relative_f2_flux_multiplier(
+    calibration,
+    alpha,
+    gamma,
+    delta,
+    omega,
+    chi,
+    phi,
+    *,
+    polarization_corrected,
+    polarization_axis,
+    polarization,
+):
+    """Convert relative squared structure factors to incident-channel rod flux.
+
+    :param calibration: Positive ratio of incident photons to relative frame fluence.
+    :param alpha: External Vlieg incidence circle, radians.
+    :param gamma: External Vlieg exit circle at the reflection, radians.
+    :param delta: Vlieg in-plane detector angle, radians.
+    :param omega: Vlieg azimuth, radians (minus scan theta).
+    :param chi: Sample y rotation, radians.
+    :param phi: Sample x rotation, radians. The surface normal at zero
+        inner-circle angles is the instrument z direction.
+    :param polarization_corrected: Whether the input F² has had polarization
+        divided out. Restore the beam channel only in that case.
+    :param polarization_axis: Detector polarization-axis rotation, radians.
+    :param polarization: Incident horizontal polarization fraction.
+    :returns: Multiplier, physical incidence and exit angles (radians), and
+        the forward beam polarization factor at the reflection. Undefined or
+        below-horizon points receive a NaN multiplier.
+    """
+    if not np.isfinite(calibration) or calibration <= 0:
+        raise ValueError("Expected positive finite photons per relative fluence")
+    if not np.isfinite(polarization_axis) or not 0 <= polarization <= 1:
+        raise ValueError("Invalid incident beam polarization")
+    incidence, exit_angle = surface_glancing_angles(
+        alpha, gamma, delta, omega, chi, phi
+    )
+    sin_in, sin_out = np.sin(incidence), np.sin(exit_angle)
+    forward = detector.polarization_from_surface_angles(
+        alpha, gamma, delta, polarization_axis, polarization
+    )
+    physical = (sin_in > 0) & (sin_out > 0) & np.isfinite(forward)
+    divisor = np.where(physical, calibration * sin_in * sin_out, np.nan)
+    return (
+        (forward if polarization_corrected else 1.0) / divisor,
+        incidence,
+        exit_angle,
+        forward,
     )

@@ -66,7 +66,7 @@ def _field_path(path):
     parts = path.split("/")
     if (
         len(parts) < 2
-        or parts[0] not in ("rois", "ctr_curve_v3")
+        or parts[0] not in ("rois", "sample_interception")
         or any(p in ("", ".", "..") for p in parts)
     ):
         raise ValueError(f"Expected a line-relative field path, got {path!r}")
@@ -325,14 +325,6 @@ class _SparseRockingWriter(_RockingFrameWriter):
         super()._allocate(background)
         self._sample_paths.update(f"rois/{key}" for key in self._FRAME_FIELDS)
         self._sample_paths.update(f"rois/{key}" for key in self._raw_fields)
-        self._sample_paths.update(
-            (
-                "rois/croibg_bgimg",
-                "rois/croibg_bgimg_errors",
-                "ctr_curve_v3/base/croibg_variance",
-                "ctr_curve_v3/illumination/alpha",
-            )
-        )
         self._row_paths.update(
             f"rois/{key}"
             for key in (
@@ -605,7 +597,7 @@ class _SparseRockingWriter(_RockingFrameWriter):
         compactor.flush()
 
     def finalize_rows(self, name):
-        """Compact raw fields in place, trim their aliases and save coverage runs."""
+        """Compact raw fields in place, trim retained rows and save coverage runs."""
         rows = self.retained_rows(name)
         if name in self._finalized:
             raise ValueError("Row map already finalized")
@@ -729,17 +721,14 @@ class _SparseRockingWriter(_RockingFrameWriter):
                     raise ValueError(f"Snapshot supplies this sampled angle: {path}")
                 if path in self._row_paths:
                     raise ValueError(f"Expected a sampled field: {path}")
-                if (self._packed_buffer is None and path in {
+                if self._packed_buffer is None and path in {
                     f"rois/{k}" for k in self._raw_fields
-                }) or (
-                    path.startswith("ctr_curve_v3/")
-                    and path.removeprefix("ctr_curve_v3/") in self._aliases
-                ):
-                    raise ValueError(f"Raw or aliased field: {path}")
+                }:
+                    raise ValueError(f"Raw field: {path}")
                 value = np.asarray(value)
                 flag = path in {
-                    "ctr_curve_v3/profile/interception_valid",
-                    "ctr_curve_v3/profile/interception_required",
+                    "rois/interception_valid",
+                    "rois/interception_required",
                 }
                 if value.shape != rows.shape or value.dtype.kind not in (
                     "fb" if flag else "f"
@@ -787,7 +776,6 @@ class _SparseRockingWriter(_RockingFrameWriter):
                 if (
                     path in self._sample_paths
                     or path == "rois/point_index"
-                    or path.removeprefix("ctr_curve_v3/") in self._aliases
                 ):
                     raise ValueError(f"Expected a writable row metadata field: {path}")
                 values = np.asarray(values)

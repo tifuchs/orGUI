@@ -144,6 +144,8 @@ def test_sparse_writer_round_trip(tmp_path, direct, fields):
     with h5py.File(path) as f:
         assert "_orgui_integration_work" not in f
         assert set(f["scan/measurement"]) == {"a", "b"}
+        assert f["scan"].attrs["default"] == "measurement"
+        assert f["scan/measurement"].attrs["default"] == "b"
         for line in _LINES[:2]:
             name = line["result_name"]
             g = f[f"scan/measurement/{name}"]
@@ -157,9 +159,9 @@ def test_sparse_writer_round_trip(tmp_path, direct, fields):
             )
             assert rois["croi"].chunks == (1, 1)
             np.testing.assert_equal(rois["x"][:], [7, 8])
-            assert rois["x"].id == g["ctr_curve_v3/geometry/roi_x"].id
-            var_name = "croi_variance" if fields == 16 else "croi"
-            assert rois[var_name].id == g["ctr_curve_v3/base/croi_variance"].id
+            assert "ctr_curve_v3" not in g
+            assert ("croi_variance" in rois) == (fields == 16)
+            assert "ctr_croibg" not in rois
             footprint = set()
             for dest, src in enumerate(_KEPT[name]):
                 roi = src + starts[name]
@@ -315,7 +317,7 @@ def test_mismatched_ram_selection(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "path", ["rois/croi", "rois/omega", "ctr_curve_v3/base/croi", "rois/point_index"]
+    "path", ["rois/croi", "rois/omega", "rois/point_index"]
 )
 def test_row_metadata_cannot_overwrite_samples_or_point_ids(tmp_path, path):
     with h5py.File(tmp_path / "schema.h5", "w") as file:
@@ -347,3 +349,24 @@ def test_first_publication_failure_removes_new_scan(tmp_path, monkeypatch):
             writer.publish("scan", "a")
         writer.close("failed")
         assert not list(file)
+
+
+def test_reused_scan_requires_matching_frame_angles(tmp_path):
+    with h5py.File(tmp_path / "axis.h5", "w") as file:
+        saved = file.create_dataset("scan/instrument/positioners/th", data=_THETA)
+        file.create_group("scan/measurement")
+        writer, schedule = _prepare(file)
+        _send(writer, schedule, schedule.frame_ids, 8)
+        writer.finish_extraction()
+        writer.finalize_rows("a")
+        # Identical frame count and motor name alone cannot identify the angle axis.
+        with pytest.raises(ValueError, match="motor 'th' differs"):
+            writer.publish(
+                "scan", "a", metadata={"@orgui_schema_version": 4},
+                scan_metadata={
+                    "scan": {"instrument": {"positioners": {"th": _THETA + 1}}}
+                },
+            )
+        writer.close("failed")
+        np.testing.assert_equal(saved[()], _THETA)
+        assert not list(file["scan/measurement"])

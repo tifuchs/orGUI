@@ -19,10 +19,9 @@ import numpy as np
 from silx.gui import qt
 
 from .. import logger_utils
-from . import ROIutils, integration_corrections
+from . import ROIutils, ctr_extraction, integration_corrections
 from .rocking_geometry import _background_slice_keys, _center_bounds
 from .config_data import (
-    CURVE_CORRECTIONS_GROUP,
     CurveCorrectionRecord,
     curve_correction_record_to_nxdict,
 )
@@ -762,14 +761,11 @@ def _rocking_scan_metadata(context):
                     context.fscan.axisname: context.fscan.axis,
                 },
             },
-            "auxillary": {
-                "@NX_class": "NXcollection",
-                **{
-                    key: getattr(context.fscan, key)
-                    for key in context.fscan.auxillary_counters
-                    if getattr(context.fscan, key, None) is not None
-                },
-            },
+            "auxillary": ctr_extraction.scan_auxiliary(
+                context.fscan, context.config_snapshot.corrections,
+                context.scanSelector.get_integration_options()["normalization"],
+                existing=context.database.nxfile.get(context.activescanname),
+            ),
             "configuration": context.config_snapshot.to_nxdict(
                 role="scan", source="scan_import"
             ),
@@ -1851,10 +1847,8 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     # Reversible photon-counting base, after polarization but before the
     # framewise normalization and illumination divisors. Detector solid
     # angle remains confined to the diagnostic intensity branch.
-    base_croibg1 = np.asarray(ctr_croibg1_a, dtype=np.float64).copy()
-    base_croibg1_variance = np.square(np.asarray(ctr_croibg1_err_a, dtype=np.float64))
-    base_croibg2 = np.asarray(ctr_croibg2_a, dtype=np.float64).copy()
-    base_croibg2_variance = np.square(np.asarray(ctr_croibg2_err_a, dtype=np.float64))
+    photon_base1 = (ctr_croibg1_a, ctr_croibg1_err_a)
+    photon_base2 = (ctr_croibg2_a, ctr_croibg2_err_a)
 
     croibg1_a, croibg1_err_a = integration_corrections.apply_stationary_corrections(
         croibg1_a, croibg1_err_a, factors1
@@ -1886,34 +1880,21 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         )
 
     F2_hkl1 = F2_hkl1_err = F2_hkl2 = F2_hkl2_err = None
-    if options["lorentz"]:
-        try:
-            common_scale = {
-                "wavelength": config_snapshot.ub_calculator.getLambda(),
-                "unitcell_area": config_snapshot.unit_cell.uc_area,
-            }
-            F2_hkl1, F2_hkl1_err = integration_corrections.structure_factor_from_policy(
-                ctr_croibg1_a,
-                ctr_croibg1_err_a,
-                factors1,
-                frame_policy,
-                **common_scale,
-            )
-            F2_hkl2, F2_hkl2_err = integration_corrections.structure_factor_from_policy(
-                ctr_croibg2_a,
-                ctr_croibg2_err_a,
-                factors2,
-                frame_policy,
-                **common_scale,
-            )
-        except ValueError:
-            if not versioned_policy:
-                raise
-            logger.warning(
-                "The explicit CTR normalization is incomplete; saving "
-                "diagnostic intensity without labeling it F2_hkl.",
-                exc_info=True,
-            )
+    if (
+        options["lorentz"] and frame_policy.ctr_scale_ready
+        and frame_policy.normalization_unit in ("photons", "relative_fluence")
+        and frame_policy.illumination_convention == "total_flux_H"
+    ):
+        # The photon branch has already been divided by Q and footprint.
+        # Remove only the absolute calibration of Q to retain the relative F2 scale.
+        calibration = (ctr_extraction.fluence_calibration(config_snapshot.corrections)
+                       if frame_policy.calibrated else 1.0)
+        F2_hkl1, F2_hkl1_err = integration_corrections.structure_factor(
+            ctr_croibg1_a * calibration, ctr_croibg1_err_a * calibration, factors1
+        )
+        F2_hkl2, F2_hkl2_err = integration_corrections.structure_factor(
+            ctr_croibg2_a * calibration, ctr_croibg2_err_a * calibration, factors2
+        )
 
     rod_mask1 = np.isfinite(croibg1_a)
     rod_mask2 = np.isfinite(croibg2_a)
@@ -2001,12 +1982,10 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
 
     availname2 = name2 + suffix
 
-    auxcounters = {"@NX_class": "NXcollection"}
-    for auxname in self.fscan.auxillary_counters:
-        if hasattr(self.fscan, auxname):
-            cntr = getattr(self.fscan, auxname)
-            if cntr is not None:
-                auxcounters[auxname] = cntr
+    auxcounters = ctr_extraction.scan_auxiliary(
+        self.fscan, config_snapshot.corrections, options["normalization"],
+        existing=self.database.nxfile.get(self.activescanname),
+    )
 
     datas1 = {
         "@NX_class": "NXdata",
@@ -2041,6 +2020,8 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             "bgroi_pix": bgpixel1_a,
             "Cfactors_croi": Corr_croi1_a,
             "Cfactors_bgroi": Corr_bgroi1_a,
+            "Cfactors_croi_pix": Corr_cpixel1_a,
+            "Cfactors_bgroi_pix": Corr_bgpixel1_a,
             "Cfactor_croi": combined_croi_factor1,
             "Cfactor_bgroi": combined_bgroi_factor1,
             "Pfactor_croi": polarization_croi_factor1,
@@ -2106,6 +2087,8 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             "bgroi_pix": bgpixel2_a,
             "Cfactors_croi": Corr_croi2_a,
             "Cfactors_bgroi": Corr_bgroi2_a,
+            "Cfactors_croi_pix": Corr_cpixel2_a,
+            "Cfactors_bgroi_pix": Corr_bgpixel2_a,
             "Cfactor_croi": combined_croi_factor2,
             "Cfactor_bgroi": combined_bgroi_factor2,
             "Pfactor_croi": polarization_croi_factor2,
@@ -2152,10 +2135,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         }
     )
 
-    def versioned_stationary_curve(
-        factors,
-        base_croibg,
-        base_croibg_variance,
+    def stationary_curve_record(
         croi,
         bgroi,
         combined_croi,
@@ -2172,7 +2152,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         y_stop,
         moments,
     ):
-        """Build the non-legacy sibling branch for one trajectory."""
+        """Record the applied trajectory geometry, estimator and frame divisors."""
         record = CurveCorrectionRecord(
             algorithm=(
                 (
@@ -2223,8 +2203,6 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             base_bgroi_variance=bgroi if moments is None else moments[:, 1],
             base_croi_bgroi_covariance=None if moments is None else moments[:, 2],
             roi_uncertainty_model=uncertainty_model if moments is not None else None,
-            base_croibg=base_croibg,
-            base_croibg_variance=base_croibg_variance,
             combined_croi_factor=combined_croi,
             combined_bgroi_factor=combined_bgroi,
             polarization_croi_factor=polarization_croi,
@@ -2244,10 +2222,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         )
         return curve_correction_record_to_nxdict(record)
 
-    datas1[CURVE_CORRECTIONS_GROUP] = versioned_stationary_curve(
-        factors1,
-        base_croibg1,
-        base_croibg1_variance,
+    record1 = stationary_curve_record(
         croi1_a,
         bgroi1_a,
         combined_croi_factor1,
@@ -2264,10 +2239,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         roi_y_stop1_a,
         None if roi_moments is None else roi_moments[:, 0],
     )
-    datas2[CURVE_CORRECTIONS_GROUP] = versioned_stationary_curve(
-        factors2,
-        base_croibg2,
-        base_croibg2_variance,
+    record2 = stationary_curve_record(
         croi2_a,
         bgroi2_a,
         combined_croi_factor2,
@@ -2284,6 +2256,16 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         roi_y_stop2_a,
         None if roi_moments is None else roi_moments[:, 1],
     )
+    for result, record, raw, photon_base in (
+        (datas1, record1, (base_signal1, base_error1), photon_base1),
+        (datas2, record2, (base_signal2, base_error2), photon_base2),
+    ):
+        ctr_extraction.public_extraction(
+            result, record, options, config_snapshot.corrections,
+            rocking=False, raw=raw, photon_base=photon_base,
+            detector=dc, refraction_index=getattr(self.ubcalc, "n", 1.0),
+        )
+        ctr_extraction.stationary_observables(result, options)
     data = {
         self.activescanname: {
             "instrument": {
@@ -2303,7 +2285,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
                 role="scan", source="scan_import"
             ),
             "@NX_class": "NXentry",
-            "@default": "measurement/%s" % (availname1 if defaultS1 else availname2),
+            "@default": "measurement",
             "@orgui_meta": "scan",
         }
     }
@@ -2316,7 +2298,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             croibg1_a_masked,
             legend=self.activescanname + "_" + availname1,
             xlabel="trajectory/s",
-            ylabel="counters/croibg",
+            ylabel="counters/" + datas1["counters"]["@default"],
             yerror=croibg1_err_a_masked,
         )
 
@@ -2331,7 +2313,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             croibg2_a_masked,
             legend=self.activescanname + "_" + availname2,
             xlabel="trajectory/s",
-            ylabel="counters/croibg",
+            ylabel="counters/" + datas2["counters"]["@default"],
             yerror=croibg2_err_a_masked,
         )
 
@@ -2835,6 +2817,7 @@ def _assemble_rocking_tile(
         "croi": signal, "croi_pix": signal_pixels,
         "bgroi": background, "bgroi_pix": background_pixels,
         "Cfactors_croi": center_sum, "Cfactors_bgroi": strip_sum,
+        "Cfactors_croi_pix": center_pixels, "Cfactors_bgroi_pix": strip_pixels,
         "bgimg_croi": image_counters[0], "bgimg_bgroi": image_counters[2],
         "x": np.asarray(xylist)[:, 0], "y": np.asarray(xylist)[:, 1],
         "vsize": rocking_roi_edges["y_stop"] - rocking_roi_edges["y_start"],
@@ -2906,6 +2889,9 @@ def _assemble_rocking_tile(
         base_intensity, base_error, center_mean, center_polarization, arm
     )
     if frame_ids is not None:
+        if self.config_snapshot.corrections.total_flux_calibrated:
+            fields["_base_intensity"] = base_intensity
+            fields["_base_error"] = base_error
         return fields
 
     for row, intensity in enumerate(fields["croibg"]):
@@ -2929,10 +2915,14 @@ def _assemble_rocking_tile(
         "rois": rois,
     }
     frame_policy = _rocking_curve_policy(self, np.deg2rad(rois["alpha"]))
-    result[CURVE_CORRECTIONS_GROUP] = _rocking_curve_record(
+    record = _rocking_curve_record(
         self, rois, rocking_roi_edges, frame_policy, roi_moments is not None, corr
     )
-    return result
+    return ctr_extraction.public_extraction(
+        result, record, options, config_snapshot.corrections, rocking=True,
+        raw=(base_intensity, base_error), detector=dc,
+        refraction_index=getattr(self.ubcalc, "n", 1.0),
+    )
 
 
 def _rocking_curve_policy(self, alpha):
@@ -2974,10 +2964,7 @@ def _rocking_curve_record(self, rois, rocking_roi_edges, frame_policy, moments, 
             "external_transmission_assumed": 1.0,
         }
     )
-    # The preserved ``rois`` group remains legacy-compatible. An explicit
-    # primary-monitor/total-flux setup activates the sibling framewise
-    # contract; its Q/H arrays are applied by the rocking reducer before
-    # angular aggregation.
+    # The framewise algorithm applies the stored Q/H under the rocking integral.
     curve_record = CurveCorrectionRecord(
         algorithm=(
             ("shape_interception_total_flux_v1" if frame_policy.interception_provenance
@@ -3045,9 +3032,6 @@ def _rocking_curve_record(self, rois, rocking_roi_edges, frame_policy, moments, 
         roi_uncertainty_model=(
             self._roi_uncertainty_model if moments else None
         ),
-        base_croibg=rois.get("ctr_croibg"),
-        base_croibg_variance=(np.square(rois["ctr_croibg_errors"])
-                              if "ctr_croibg_errors" in rois else None),
         combined_croi_factor=rois.get("Cfactor_croi"),
         combined_bgroi_factor=rois.get("Cfactor_bgroi"),
         polarization_croi_factor=rois.get("Pfactor_croi"),

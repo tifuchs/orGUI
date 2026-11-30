@@ -5,7 +5,9 @@ import logging
 import numpy as np
 
 from . import scan_integration as science
-from .config_data import CURVE_CORRECTIONS_GROUP
+from .ctr_extraction import (
+    _roi_estimator_attributes, public_counter_names, public_extraction,
+)
 from .rocking_geometry import nearest_peak_frames
 
 logger = logging.getLogger(__name__)
@@ -56,18 +58,6 @@ def _curve_metadata(context, moments, entry):
         moments,
         options["solid_angle"] or options["polarization"],
     )
-    # Row-shaped policies use sparse samples. One-dimensional scan metadata
-    # (e.g. monitor/exposure) must retain every original source index.
-    sampled = {}
-    for group in ("normalization", "illumination", "profile"):
-        for key, value in tuple(record[group].items()):
-            if np.ndim(value) == 2 and key != "components":
-                if np.shape(value) != (1, len(context.fscan)):
-                    raise ValueError(
-                        f"Unexpected rocking frame policy shape for {group}/{key}"
-                    )
-                sampled[f"{CURVE_CORRECTIONS_GROUP}/{group}/{key}"] = value[0]
-                del record[group][key]
     metadata = {
         "@NX_class": "NXentry",
         "@default": "rois",
@@ -75,19 +65,34 @@ def _curve_metadata(context, moments, entry):
         "configuration": context.config_snapshot.to_nxdict(
             role="integration", source="integration_save"
         ),
-        CURVE_CORRECTIONS_GROUP: record,
         "rois": {
             "@NX_class": "NXcollection",
-            "@default": "croibg",
             "@orgui_meta": "roi rocking",
             "@detector_arm_unit": "rad",
             "@detector_arm_angle_frame": "prim",
         },
     }
+    names = public_counter_names(options, record, rocking=True)
+    public_extraction(
+        metadata, record, options, context.config_snapshot.corrections, rocking=True,
+        detector=context.ubcalc.detectorCal,
+        refraction_index=getattr(context.ubcalc, "n", 1.0),
+    )
+    # The single-row policy was evaluated on the full acquisition. Write shared
+    # vectors once and sample ROI-dependent factors only over measured frames.
+    sampled = {}
+    for group_name in ("rois", "sample_interception"):
+        group = metadata.get(group_name, {})
+        for key, value in tuple(group.items()):
+            if "@" in key or isinstance(value, dict) or np.ndim(value) != 2:
+                continue
+            if np.shape(value) != (1, len(context.fscan)):
+                raise ValueError(f"Invalid frame policy shape for {group_name}/{key}")
+            sampled[f"{group_name}/{key}"] = group.pop(key)[0]
     for k in ("effective_delta_s", "intersection"):
         if k in entry:
             metadata[f"@orgui_{k}"] = entry[k]
-    return metadata, sampled
+    return metadata, sampled, names
 
 
 def _row_fields(context, entry, xy, center, original):
@@ -99,7 +104,7 @@ def _row_fields(context, entry, xy, center, original):
         "rois/vsize": edges["y_stop"] - edges["y_start"],
     }
     for k, values in edges.items():
-        result[f"{CURVE_CORRECTIONS_GROUP}/geometry/roi_{k}"] = values
+        result[f"rois/{k}"] = values
     for k in ("chi", "phi"):
         value = np.atleast_1d(np.rad2deg(getattr(context.ubcalc, k)))
         result[f"rois/{k}"] = np.broadcast_to(value, (len(xy), value.size))
@@ -183,6 +188,9 @@ def _sampled_group(
     pcenter,
     pbackground,
     geometry_provider,
+    names,
+    fluence,
+    calibration,
 ):
     supplied = entry.get("geometry")
     if isinstance(supplied, np.ndarray):
@@ -215,7 +223,7 @@ def _sampled_group(
         pbackground,
         frame_ids=frames,
     )
-    # The writer preserves raw counters and their hard-linked schema aliases.
+    # Raw counters were collected directly into the destination arrays.
     sampled = {
         f"rois/{key}": fields[key]
         for key in (
@@ -246,19 +254,21 @@ def _sampled_group(
     if len(raw) == 8:
         for key in ("bgimg_croi", "bgimg_bgroi"):
             sampled[f"rois/{key}"] = fields[key]
-    else:
-        # The dense 12/16-counter schema creates both alternate background
-        # image curves even when there is no applicable detector background.
-        # Their default value on measured frames is zero.
-        for key in ("croibg_bgimg", "croibg_bgimg_errors"):
-            if key not in fields:
-                sampled[f"rois/{key}"] = np.zeros_like(fields["croi"])
-    sampled[f"{CURVE_CORRECTIONS_GROUP}/base/croibg_variance"] = np.square(
-        fields["ctr_croibg_errors"]
-    )
-    sampled[f"{CURVE_CORRECTIONS_GROUP}/illumination/alpha"] = np.deg2rad(
-        fields["alpha"]
-    )
+    # Rename only the actual signal estimates. The photon and diagnostic
+    # branches coincide when solid-angle weighting is off.
+    for stem in ("croibg", "ctr_croibg", "croibg_bgimg"):
+        for suffix in ("", "_errors"):
+            old_key = f"rois/{stem}{suffix}"
+            if old_key in sampled:
+                sampled[f"rois/{names[stem]}{suffix}"] = sampled.pop(old_key)
+    if calibration is not None:
+        q = np.asarray(fluence)[frames]
+        for key, suffix in (("_base_intensity", ""), ("_base_error", "_errors")):
+            measured_yield = fields[key] / q
+            sampled[f"rois/{names['bare_calibrated']}{suffix}"] = measured_yield
+            sampled[f"rois/{names['bare_relative']}{suffix}"] = (
+                measured_yield * calibration
+            )
     return sampled
 
 
@@ -367,9 +377,11 @@ def _finalize_sparse_rocking_line(
     mask = None
     if fitted and context.scanSelector.get_integration_options()["mask"]:
         mask = context.get_detector_mask(context.ubcalc.detectorCal.detector.shape)
-    metadata, policy_samples = _curve_metadata(
+    metadata, policy_samples, names = _curve_metadata(
         context, len(writer._raw_fields) == 16, entry
     )
+    fluence = metadata["rois"].get("C_norm")
+    calibration = metadata.get("absolute_scale", {}).get("relative_to_photons")
     all_xy = np.asarray(entry["xy"])
     centers = (
         entry["rectangles"][0]
@@ -434,10 +446,14 @@ def _finalize_sparse_rocking_line(
                 polarization[selected],
                 background_polarization[selected],
                 geometry_provider,
+                names, fluence, calibration,
             )
             if ambiguous[members].any():
-                for key in ("rois/croibg", "rois/ctr_croibg"):
-                    sampled[key][ambiguous[members]] = np.nan
+                for role in (
+                    "croibg", "ctr_croibg", "bare_calibrated", "bare_relative"
+                ):
+                    if role in names:
+                        sampled["rois/" + names[role]][ambiguous[members]] = np.nan
             for path, values in sampled.items():
                 if path in virtual_angles:
                     continue
@@ -452,8 +468,8 @@ def _finalize_sparse_rocking_line(
                         row,
                         frames,
                         sampled["rois/axis"][j],
-                        sampled["rois/croibg"][j],
-                        sampled["rois/croibg_errors"][j],
+                        sampled["rois/" + names["croibg"]][j],
+                        sampled["rois/" + names["croibg"] + "_errors"][j],
                     )
         if writer._packed_buffer is not None:
             output.update({f"rois/{key}": values for key, values in
@@ -465,10 +481,21 @@ def _finalize_sparse_rocking_line(
     pending.flush()
     if progress is not None and progress.wasCanceled():
         raise science.IntegrationCancelled()
+    # The metadata template contains the optional alternate-background pair.
+    # It is available only when the alternate estimator ran on measured frames.
+    alternate = names["croibg_bgimg"]
+    if "rois/" + alternate not in writer._datasets[name]:
+        metadata["rois"] = {
+            key: value for key, value in metadata["rois"].items()
+            if key.split("@", 1)[0] not in (alternate, alternate + "_errors")
+        }
+    stored = writer.group[f"results/{name}/rois"]
+    _roi_estimator_attributes(metadata["rois"], stored,
+                              context.scanSelector.get_integration_options(), "rois")
     return writer.publish(
         context.activescanname,
         name,
         line_id=entry.get("id"),
-        scan_metadata=scan_metadata,
+        scan_metadata=scan_metadata or science._rocking_scan_metadata(context),
         metadata=metadata,
     )

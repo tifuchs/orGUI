@@ -5,6 +5,8 @@ from contextlib import closing
 import h5py
 import numpy as np
 
+from .ctr_layout import _ConvertedField
+
 
 class _CoveredCurveTile:
     """Covered samples in output order, with one file selection per counter."""
@@ -41,6 +43,8 @@ class _CoveredCurveTile:
 
     def read(self, value):
         """Gather a field at covered positions, respecting broadcast dimensions."""
+        if isinstance(value, _ConvertedField):
+            return value.operation(self.read(value.dataset))
         if value is None:
             return None
         if not len(self.frames):
@@ -237,7 +241,7 @@ class _RowGroup:
         self.group = group
         self.rows = rows
         self.frames = frames
-        self.attrs = group.attrs
+        self.attrs = getattr(group, "attrs", {})
 
     def __contains__(self, key):
         return key in self.group
@@ -282,6 +286,8 @@ class _ReductionRow:
 
     def read(self, dataset, rows=()):
         """Gather a dataset once per tile and expose this ROI's frame values."""
+        if isinstance(dataset, _ConvertedField):
+            return dataset.operation(self.read(dataset.dataset, rows))
         if not isinstance(dataset, h5py.Dataset):
             return self.runs.read(dataset, rows)
         if dataset not in self.sampled:

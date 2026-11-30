@@ -631,7 +631,7 @@ fixed-incidence rod.
    dwba/kinematic_attenuation
 
 Water ambient and analytic perturbations
----------------------------------------
+----------------------------------------
 
 A standalone ``WaterModel`` or ``surface.attach_water(water)`` supplies the
 semi-infinite incident medium. The upper index is the model's exact bulk-water

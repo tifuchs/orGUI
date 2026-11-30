@@ -554,3 +554,25 @@ def test_fatal_error_from_worker_reports_on_gui_thread(
     qt.QApplication.processEvents()
     assert dialog_threads == [threading.get_ident()]
     sys.exit.assert_called_once_with(1)
+
+
+def test_save_database_pins_display_and_sparse_sources(database, tmp_path):
+    """A saved copy keeps dataset identities and same-file VDS mappings."""
+    file = database.nxfile
+    scan = file.create_group("scan")
+    line = scan.create_group("measurement/line")
+    line["rois/counts"] = [4, 5, 6]
+    line["display"] = line["rois/counts"]
+    scan["instrument/motor"] = [2., 3., 4.]
+    layout = h5py.VirtualLayout(shape=(3,), dtype=float)
+    layout[:] = h5py.VirtualSource(".", "/scan/instrument/motor", shape=(3,))
+    line.create_virtual_dataset("angle", layout)
+    scan["measurement"].attrs["default"] = "line"
+    database.rename_node(line, "renamed")
+    assert scan["measurement"].attrs["default"] == "renamed"
+    destination = tmp_path / "export.h5"
+    database.saveNewDBFile(str(destination))
+    result = database.nxfile["scan/measurement/renamed"]
+    assert result["display"].id == result["rois/counts"].id
+    assert result["angle"].is_virtual
+    np.testing.assert_array_equal(result["angle"][()], [2., 3., 4.])

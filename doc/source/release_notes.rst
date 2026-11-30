@@ -9,6 +9,9 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- CTR measurement schema 4 publishes correction-named ROI counters, their one-sigma errors and the applied divisors under each measurement. Scripts reading ``ctr_curve_v3`` should use ``structure_factor_input`` and the result's normalization and illumination groups. New rocking data require a v4 reader.
+- New ``F2_hkl`` values use a relative scale. Calibrated results can also provide bare photon yield (``croibg_q``) and canonical flux reflectivity (``R_hkl``). Rocking points require valid detector acceptance for F² and R.
+
 - Rocking reductions use the clipped detector ROI edges for the CTR acceptance correction. They track validity per point so a missing or invalid angular width leaves neighboring points usable for absolute reflectivity.
 
 - Calibrated stationary and integrated rocking results now offer **Plot absolute reflectivity** in the database, with propagated counting errors.

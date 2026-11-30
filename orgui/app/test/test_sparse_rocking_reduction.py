@@ -112,12 +112,13 @@ def test_fixed_pixel_extraction_then_select_and_reduce(
     monkeypatch.setattr(ConfigData, "from_gui", lambda target: ctx.config_snapshot)
     reader.integrate(on_incomplete="raise")
     reduced = group["measurement/static_rocking_scan"]
-    assert reduced.attrs["axes"] == "trajectory/point_index"
+    assert reduced.attrs["axes"] == "point_index"
+    assert reduced["point_index"].id == reduced["trajectory/point_index"].id
     assert "s" not in reduced["trajectory"]
     np.testing.assert_equal(reduced["trajectory/point_index"][:], [0])
     np.testing.assert_equal(reduced["sixc_angles/" + peak_motor][:], [3.0])
     assert np.isnan(reduced["hkl/h"][:]).all()
-    assert np.isfinite(reduced["counters/croibg"][:]).all()
+    assert np.isfinite(reduced[reduced.attrs["signal"]][:]).all()
     expected = out_of_plane_acceptance(
         detector, [2.5], [3], [2], np.deg2rad(incidence[3]),
         gamma_arm=0.0, delta_arm=0.0,

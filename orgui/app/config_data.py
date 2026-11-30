@@ -988,6 +988,10 @@ def curve_record_kind(container):
     :returns: ``"versioned"``, ``"legacy"``, or ``"unknown"``.
     :rtype: str
     """
+    from .ctr_layout import declared_version
+
+    if declared_version(container):
+        return "versioned"
     if CURVE_CORRECTIONS_GROUP in container:
         group = container[CURVE_CORRECTIONS_GROUP]
         version = int(_group_metadata(group, "@orgui_schema_version", 0))

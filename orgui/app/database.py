@@ -51,17 +51,21 @@ import numpy as np
 
 from .. import resources
 from ..datautils.xrayutils.corrections import detector, measurement
+from .ctr_layout import declared_version, finalize_measurements
 from .config_data import CURVE_CORRECTIONS_GROUP, ConfigData, ConfigHandler
 from .rocking_virtual_angles import _delete_angle_node, _rename_angle_node
 
 import logging
-from silx.io.dictdump import dicttonx, nxtodict
+from silx.io.dictdump import dicttonx
 
 logger = logging.getLogger(__name__)
 
 
 def _absolute_f2_source(roi):
     """Find the extraction that supplied an absolutely scaled, reduced F2."""
+    if declared_version(roi):
+        has_pair = "counters/R_hkl" in roi and "counters/R_hkl_errors" in roi
+        return roi if has_pair else None
     if "counters/F2_hkl" not in roi:
         return None
     reduction = roi.get("reduction")
@@ -92,12 +96,30 @@ def _absolute_f2_source(roi):
 
 def _reflectivity_curve(roi, source):
     """Convert the saved F2 and its counting error to dimensionless reflectivity."""
+    if declared_version(roi):
+        return roi["counters/R_hkl"][()], roi["counters/R_hkl_errors"][()]
     profile = source[CURVE_CORRECTIONS_GROUP]["profile"]
     angles = roi["sixc_angles"]
     if angles.attrs["unit"] != "deg":
         raise ValueError("Expected saved six-circle angles in degrees")
     alpha = np.deg2rad(angles["alpha"][()])
     gamma = np.deg2rad(angles["gamma"][()])
+    # Stationary extraction stored the external incidence circle but the ROI's
+    # crystal exit angle. Historical rocking solutions stored external circles.
+    if source == roi:
+        index = source.get("configuration/orgui/refraction_index")
+        if index is not None and index[()] != 1.0:
+            from ..datautils.xrayutils.HKLVlieg import vacAngles_singleArray
+
+            gamma = np.where(
+                gamma > 0, vacAngles_singleArray(gamma.copy(), index[()]), np.nan,
+            )
+    def motor(name):
+        return np.deg2rad(angles[name][()]) if name in angles else 0.0
+
+    incidence, exit_angle = measurement.surface_glancing_angles(
+        alpha, gamma, motor("delta"), motor("omega"), motor("chi"), motor("phi"),
+    )
     if source == roi:
         # Undo the actual ROI-mean inverse polarization used to produce F2.
         inverse = roi["counters/Pfactor_croi"][()]
@@ -113,12 +135,12 @@ def _reflectivity_curve(roi, source):
                 alpha, gamma, np.deg2rad(angles["delta"][()]),
                 calibration["polarization_axis"][()], calibration["polarization"][()],
             )
-    physical = (alpha > 0) & (alpha <= np.pi / 2) & (gamma > 0) & (gamma <= np.pi / 2)
+    physical = (incidence > 0) & (exit_angle > 0)
     if source != roi and "reduction/detector_acceptance_valid" in roi:
         physical = physical & roi["reduction/detector_acceptance_valid"][()]
     factor = measurement.reflectivity_from_structure_factor(
         1.0, profile["wavelength_angstrom"][()], profile["unitcell_area_angstrom2"][()],
-        np.where(physical, alpha, np.nan), np.where(physical, gamma, np.nan),
+        np.where(physical, incidence, np.nan), np.where(physical, exit_angle, np.nan),
         polarization=polarization,
     )
     counters = roi["counters"]
@@ -232,25 +254,44 @@ class RockingBatchWriter:
         arrays.extend(np.zeros_like(arrays[0]) for _ in range(12 - len(arrays)))
         return arrays
 
-    def _is_row_field(self, path, value):
+    @staticmethod
+    def _is_row_field(path, value):
         if path.startswith("rois/"):
+            # One-dimensional factors describe the acquisition frame axis.
+            if path.split("/")[-1] in {
+                "C_norm", "C_illumination", "C_illum_area",
+                "vertical_intercepted_fraction", "horizontal_intercepted_fraction",
+                "intercepted_fraction",
+                "interception_valid", "interception_required", "interception_error_H",
+            }:
+                return np.ndim(value) == 2
             return True
-        if not path.startswith("ctr_curve_v3/"):
-            return False
-        # Component names are shared metadata, encoded as a 2-D uint8
-        # string array. Its leading axis counts names, not ROI curves.
-        if path == "ctr_curve_v3/normalization/components":
-            return False
-        parts = path.split("/")
-        return (
-            parts[1] in ("base", "pixel_corrections", "geometry") or np.ndim(value) >= 2
-        )
+        return (path in {"sample_interception/incidence", "sample_interception/azimuth"}
+                and np.ndim(value) == 2)
+
+    @staticmethod
+    def _tile_size(data):
+        signal = data["rois"].get("@default", "croibg")
+        return np.shape(data["rois"][signal])[0]
+
+    @staticmethod
+    def _write_field_attributes(group, mapping):
+        for key, value in mapping.items():
+            if value is None or key.startswith("@") or "@" not in key:
+                continue
+            field, attr = key.split("@", 1)
+            attrs = group[field].attrs
+            # Each result has one recipe. Later curve tiles may introduce an
+            # optional field, but rewriting existing variable-length attributes
+            # on every tile repeatedly allocates HDF5 heap storage.
+            if attr not in attrs:
+                attrs[attr] = value
 
     def append_tile(self, name, data):
         """Append curve rows while preserving existing NeXus metadata."""
         group = self.group.require_group(f"results/{name}")
         offset = self._rows.get(name, 0)
-        size = np.asarray(data["rois"]["croibg"]).shape[0]
+        size = self._tile_size(data)
 
         def write(parent, mapping, prefix=""):
             for key, value in mapping.items():
@@ -258,7 +299,10 @@ class RockingBatchWriter:
                 if value is None:
                     continue
                 if key.startswith("@"):
-                    parent.attrs[key[1:]] = value
+                    if key[1:] not in parent.attrs:
+                        parent.attrs[key[1:]] = value
+                elif "@" in key:
+                    continue
                 elif isinstance(value, dict):
                     write(parent.require_group(key), value, path + "/")
                 elif self._is_row_field(path, value) and not isinstance(value, str):
@@ -280,12 +324,40 @@ class RockingBatchWriter:
                 elif key not in parent:
                     dicttonx({key: value}, parent, update_mode="add")
 
+            self._write_field_attributes(parent, mapping)
+
         write(group, data)
         self._rows[name] = offset + size
         self._flush()
 
     def _frames_complete(self):
         return np.all(self.group["committed_frames"][()])
+
+    def _rocking_axis(self, scan_name, scan_metadata):
+        """Resolve the acquisition motor before reusing an existing scan group."""
+        path = f"{scan_name}/instrument/positioners"
+        stored = self.file.get(path)
+        current = (scan_metadata or {}).get(scan_name, {}).get("instrument", {})
+        positioners = current.get("positioners", stored)
+        names = [key for key in positioners or () if "@" not in key]
+        if len(names) != 1:
+            raise ValueError("Expected one rocking motor reading per frame")
+        name = names[0]
+        values = positioners[name]
+        if np.shape(values) != (self.frames,):
+            raise ValueError("Expected one rocking motor reading per frame")
+        if stored is not None and len(stored):
+            if set(stored) != {name}:
+                raise ValueError("Rocking motor differs from the stored scan")
+            if positioners is not stored:
+                dataset = stored[name]
+                if dataset.shape != np.shape(values) or not np.array_equal(
+                    dataset[()], values, equal_nan=True,
+                ):
+                    raise ValueError(
+                        f"Rocking motor {name!r} differs from the stored scan"
+                    )
+        return name
 
     def publish(self, scan_name, name, *, line_id=None, scan_metadata=None):
         """Publish a finished line and its metadata at the measurement path.
@@ -301,6 +373,9 @@ class RockingBatchWriter:
         target = f"/{scan_name}/measurement/{name}"
         if target in self.file:
             raise ValueError(f"Result path already exists: {target}")
+        group = self.file[source]
+        motor_name = (self._rocking_axis(scan_name, scan_metadata)
+                      if declared_version(group) else None)
         if scan_metadata is not None and not self.published:
             metadata = self.group.require_group("scan_metadata")
             self._write_metadata(metadata, scan_metadata)
@@ -310,7 +385,16 @@ class RockingBatchWriter:
                 self._created_scans.add(scan_name)
             else:
                 self._write_metadata(self.file, scan_metadata)
-        group = self.file[source]
+        if motor_name is not None:
+            from .ctr_layout import finalize_ctr_links
+
+            # Include every acquisition frame, including those outside the
+            # extraction windows of a particular sparse ROI.
+            motor = self.file[f"{scan_name}/instrument/positioners/{motor_name}"]
+            if motor_name in ("th", "mu") and "units" not in motor.attrs:
+                motor.attrs["units"] = "deg"
+            group["rois/frame_angle"] = motor
+            finalize_ctr_links(group)
         group.attrs["orgui_batch_job"] = self.job_id
         for key in ("frame_batch", "curve_batch", "memory_mib", "workers"):
             if key in self.group.attrs:
@@ -320,7 +404,7 @@ class RockingBatchWriter:
         self._flush()
         self.file.move(source, target)
         self.published.append(target)
-        self.file[scan_name].attrs["default"] = f"measurement/{name}"
+        self.file[scan_name].attrs["default"] = "measurement"
         self.file[f"/{scan_name}/measurement"].attrs["default"] = name
         self._flush()
         return target
@@ -367,24 +451,9 @@ class _RockingFrameWriter(RockingBatchWriter):
     )
     _FRAME_FIELDS = (
         "alpha", "theta", "delta", "gamma", "omega", "h", "k", "l",
-        "croibg", "croibg_errors", "ctr_croibg", "ctr_croibg_errors",
         "Cfactor_croi", "Cfactor_bgroi", "Pfactor_croi", "Pfactor_bgroi",
         "axis", "gamma_arm", "delta_arm", "bgimg_croi", "bgimg_bgroi",
     )
-    # Identical quantities in the legacy and versioned schemas share storage.
-    _ALIASES = {
-        "base/croi": "croi", "base/croi_variance": "croi",
-        "base/bgroi": "bgroi", "base/bgroi_variance": "bgroi",
-        "base/croibg": "ctr_croibg",
-        "pixel_corrections/combined_croi": "Cfactor_croi",
-        "pixel_corrections/combined_bgroi": "Cfactor_bgroi",
-        "pixel_corrections/polarization_croi": "Pfactor_croi",
-        "pixel_corrections/polarization_bgroi": "Pfactor_bgroi",
-        "geometry/gamma_arm": "gamma_arm",
-        "geometry/delta_arm": "delta_arm",
-        "geometry/roi_x": "x", "geometry/roi_y": "y",
-        "geometry/roi_width": "hsize", "geometry/roi_height": "vsize",
-    }
 
     def __init__(self, database, frames, lines, *, frame_batch, curve_batch,
                  background=False, moments=False):
@@ -394,14 +463,6 @@ class _RockingFrameWriter(RockingBatchWriter):
         self._datasets = {}
         self._capacities = dict(self._lines)
         self._raw_fields = self._COUNTERS[:16 if moments else 12 if background else 8]
-        self._aliases = dict(self._ALIASES)
-        if moments:
-            # Fitted/repair estimators do not have variance equal to counts.
-            self._aliases.update({
-                "base/croi_variance": "croi_variance",
-                "base/bgroi_variance": "bgroi_variance",
-                "base/croi_bgroi_covariance": "croi_bgroi_covariance",
-            })
         super().__init__(database, frames, sum(self._capacities.values()),
                          background=background)
 
@@ -434,8 +495,6 @@ class _RockingFrameWriter(RockingBatchWriter):
         for name, _ in self._lines:
             self._datasets[name] = {}
             fields = set(self._raw_fields) | set(self._FRAME_FIELDS)
-            if background:
-                fields.update(("croibg_bgimg", "croibg_bgimg_errors"))
             for field in sorted(fields):
                 self._create_row_dataset(name, f"rois/{field}", (self.frames,))
             for field in ("chi", "phi"):
@@ -443,18 +502,6 @@ class _RockingFrameWriter(RockingBatchWriter):
             for field in ("x", "y", "vsize", "hsize"):
                 dtype = np.int64 if field in ("vsize", "hsize") else np.float64
                 self._create_row_dataset(name, f"rois/{field}", (), dtype)
-            self._create_row_dataset(
-                name, "ctr_curve_v3/base/croibg_variance", (self.frames,)
-            )
-            self._create_row_dataset(
-                name, "ctr_curve_v3/illumination/alpha", (self.frames,)
-            )
-            group = self.group[f"results/{name}"]
-            for target, source in self._aliases.items():
-                parent, leaf = target.rsplit("/", 1)
-                group.require_group(f"ctr_curve_v3/{parent}")[leaf] = (
-                    group[f"rois/{source}"]
-                )
 
     def write_frames(self, start, buffer):
         """Write each line's frame block directly into its final counters."""
@@ -485,6 +532,8 @@ class _RockingFrameWriter(RockingBatchWriter):
                 continue
             if key.startswith("@"):
                 parent.attrs[key[1:]] = value
+            elif "@" in key:
+                continue
             elif isinstance(value, Mapping):
                 self._write_metadata(parent.require_group(key), value)
             elif key not in parent:
@@ -492,11 +541,12 @@ class _RockingFrameWriter(RockingBatchWriter):
                 if array.dtype.kind == "U":
                     array = array.astype(h5py.string_dtype("utf-8"))
                 parent.create_dataset(key, data=array)
+        self._write_field_attributes(parent, mapping)
 
     def append_tile(self, name, data, *, source_rows=None):
         """Fill derived fields without extending or rewriting raw datasets."""
         offset = self._rows.get(name, 0)
-        size = np.asarray(data["rois"]["croibg"]).shape[0]
+        size = self._tile_size(data)
         compact = source_rows is not None and not np.array_equal(
             source_rows, np.arange(offset, offset + size)
         )
@@ -515,13 +565,14 @@ class _RockingFrameWriter(RockingBatchWriter):
                 if value is None:
                     continue
                 if key.startswith("@"):
-                    parent.attrs[key[1:]] = value
+                    if key[1:] not in parent.attrs:
+                        parent.attrs[key[1:]] = value
+                elif "@" in key:
+                    continue
                 elif isinstance(value, Mapping):
                     write(parent.require_group(key), value, path + "/")
                 elif self._is_row_field(path, value) and not isinstance(value, str):
                     if path in {f"rois/{k}" for k in self._raw_fields}:
-                        continue
-                    if path.removeprefix("ctr_curve_v3/") in self._aliases:
                         continue
                     value = np.atleast_1d(value)
                     if value.shape[0] != size:
@@ -534,6 +585,8 @@ class _RockingFrameWriter(RockingBatchWriter):
                     dataset[offset:offset + size] = value
                 elif key not in parent:
                     self._write_metadata(parent, {key: value})
+
+            self._write_field_attributes(parent, mapping)
 
         write(self.group[f"results/{name}"], data)
         self._rows[name] = offset + size
@@ -814,8 +867,12 @@ class DataBase(qt.QMainWindow):
         menu.addAction(action)
 
         roi = obj.h5py_object
-        if obj.ntype is h5py.Dataset and roi.name.endswith("/counters/F2_hkl"):
-            roi = roi.parent.parent
+        if obj.ntype is h5py.Dataset and roi.name.rsplit("/", 1)[-1] in (
+            "F2_hkl", "R_hkl",
+        ):
+            roi = roi.parent
+            if roi.name.endswith("/counters"):
+                roi = roi.parent
         if isinstance(roi, h5py.Group) and roi.attrs.get("orgui_meta") == "roi":
             source = _absolute_f2_source(roi)
             if source is not None:
@@ -903,14 +960,16 @@ class DataBase(qt.QMainWindow):
     def plot_signal_callback(self, roi_node, dataset):
         try:
             nxdat = nxdata.get_default(roi_node)
-            data = dataset.h5py_object[()]
-            # print(nxdat.axes, nxdat.signal, nxdat.title)
-            # print(nxdat.signal_name, nxdat.errors, nxdat.axes_names)
+            field = dataset.h5py_object
+            data = field[()]
+            error = field.file.get(field.name + "_errors")
             if nxdat is not None and len(nxdat.axes) == 1:
                 self.plot.addCurve(
                     nxdat.axes[0],
                     data,
-                    legend=nxdat.title + "_" + dataset.name,
+                    yerror=(error[()] if error is not None
+                            and error.shape == field.shape else None),
+                    legend=f"{nxdat.title or roi_node.name}_{dataset.name}",
                     xlabel=nxdat.axes_names[0],
                     ylabel=dataset.name,
                 )
@@ -1079,14 +1138,36 @@ class DataBase(qt.QMainWindow):
             self._ensureDatabaseAvailable()
 
     def saveNewDBFile(self, filename):
-        alldata = nxtodict(self._requireOpenFile())
-        self.createNewDBFile(filename, alldata)
+        self.saveDBFile(filename)
+        if os.path.samefile(self._requireOpenFile().filename, filename):
+            return
+        self.openDBFile(filename)
 
     def saveDBFile(self, filename):
-        alldata = nxtodict(self._requireOpenFile())
-        dicttonx(
-            alldata, filename, create_dataset_args={"compression": self.compression}
-        )
+        """Save a complete database, preserving hard links and sparse virtual fields."""
+        source = self._requireOpenFile()
+        source.flush()
+        if os.path.exists(filename) and os.path.samefile(source.filename, filename):
+            return
+        # HDF5 copies hard-linked objects once when traversing a single group.
+        # Copying root children separately would duplicate links between them.
+        directory = os.path.dirname(os.path.abspath(filename))
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            path = os.path.join(staging, "database.h5")
+            with h5py.File(path, "w") as output:
+                name = uuid.uuid4().hex
+                while name in source:
+                    name = uuid.uuid4().hex
+                source.copy(
+                    "/", output, name=name, expand_refs=True, expand_external=True,
+                )
+                copied = output[name]
+                output.attrs.update(copied.attrs)
+                for key in list(copied):
+                    output.move(f"{name}/{key}", key)
+                del output[name]
+                output.attrs["file_name"] = os.path.basename(filename)
+            os.replace(path, filename)
 
     def createNewDBFile(self, filename, datadict=None):
         self._closePreviousDBFile()
@@ -1247,6 +1328,7 @@ class DataBase(qt.QMainWindow):
                 update_mode="add",
                 create_dataset_args={"compression": self.compression},
             )
+            finalize_measurements(nxfile[h5path], nxentry)
         except Exception:
             # A failed HDF5 write can leave the file handle unusable. Check
             # pending writes even when dicttonx raised before the flush.
@@ -1445,7 +1527,14 @@ class DataBase(qt.QMainWindow):
     def rename_node(self, obj, newname):
         """Rename a node and retarget this scan's shared acquisition angles."""
         nxfile = self._requireOpenFile()
+        parent = obj.parent
+        old_name = obj.name.rsplit("/", 1)[-1]
+        was_default = parent.attrs.get("default") == old_name
         _rename_angle_node(obj, newname)
+        if was_default:
+            target = obj.name
+            if target.rsplit("/", 1)[0] == parent.name.rstrip("/"):
+                parent.attrs["default"] = target.rsplit("/", 1)[-1]
         while self.hdf5model.hasPendingOperations():
             qt.QApplication.processEvents()
             time.sleep(0.01)

@@ -184,9 +184,7 @@ def test_shape_extraction_and_bounded_curve_replacement(
     context, monkeypatch, total_flux, angle_mode,
 ):
     """Both conventions save actual angles and re-read/rebuild shape divisors."""
-    from orgui.app.config_data import (
-        CURVE_CORRECTIONS_GROUP, curve_correction_record_from_nxdict,
-    )
+    from orgui.app.ctr_layout import read_extraction
     from orgui.app.sample_interception_config import shape_frame_factors
     from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
 
@@ -249,9 +247,7 @@ def test_shape_extraction_and_bounded_curve_replacement(
     assert result["status"] == "success", result
     assert evaluated_shapes == [(len(scan),)]
     for name, rows in (("first", 3), ("second", 1)):
-        saved = curve_correction_record_from_nxdict(
-            file[f"scan/measurement/{name}"][CURVE_CORRECTIONS_GROUP]
-        )
+        saved = read_extraction(file[f"scan/measurement/{name}"])
         expected = integration.integration_corrections.frame_correction_policy(
             ctx.fscan, ctx.config_snapshot.corrections, len(scan),
             use_normalization=True, use_illumination=True,
@@ -269,7 +265,7 @@ def test_shape_extraction_and_bounded_curve_replacement(
                                           expected.interception_provenance[field])
         assert saved.base_croibg.shape == (rows, len(scan))
     group = file["scan/measurement/first"]
-    record = curve_correction_record_from_nxdict(group[CURVE_CORRECTIONS_GROUP])
+    record = read_extraction(group)
     assert record.algorithm == (
         "shape_interception_total_flux_v1"
         if total_flux
@@ -309,9 +305,7 @@ def test_shape_extraction_and_bounded_curve_replacement(
 @pytest.mark.parametrize("total_flux", [False, True])
 def test_stationary_shape_divisor_is_applied_once(context, monkeypatch, total_flux):
     """Saved stationary signal/errors and record agree under either convention."""
-    from orgui.app.config_data import (
-        CURVE_CORRECTIONS_GROUP, curve_correction_record_from_nxdict,
-    )
+    from orgui.app.ctr_layout import read_extraction
     from orgui.app.integration_corrections import corrected_curve_from_record
     from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
     from orgui.app import sample_interception_config
@@ -378,12 +372,12 @@ def test_stationary_shape_divisor_is_applied_once(context, monkeypatch, total_fl
     assert evaluations == [(len(scan),)]
     group = next(
         group for group in file["scan/measurement"].values()
-        if CURVE_CORRECTIONS_GROUP in group
+        if group.attrs.get("orgui_schema_version") == 4
     )
-    record = curve_correction_record_from_nxdict(group[CURVE_CORRECTIONS_GROUP])
+    record = read_extraction(group)
     signal, errors, _, _ = corrected_curve_from_record(record)
-    np.testing.assert_allclose(group["counters/ctr_croibg"][()], signal)
-    np.testing.assert_allclose(group["counters/ctr_croibg_errors"][()], errors)
+    np.testing.assert_allclose(group["counters/croibg_ef"][()], signal)
+    np.testing.assert_allclose(group["counters/croibg_ef_errors"][()], errors)
     name = "C_illumination" if total_flux else "C_illum_area"
     np.testing.assert_allclose(group["counters"][name][()], record.illumination_divisor)
 
@@ -431,9 +425,7 @@ def test_interception_only_for_frames_with_roi_data(
     """Union all lines/intersections, preserving alignment and usable results."""
     import json
     from orgui.app import sample_interception_config
-    from orgui.app.config_data import (
-        CURVE_CORRECTIONS_GROUP, curve_correction_record_from_nxdict,
-    )
+    from orgui.app.ctr_layout import read_extraction
     from orgui.app.integration_corrections import corrected_curve_from_record
     from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
 
@@ -534,9 +526,9 @@ def test_interception_only_for_frames_with_roi_data(
     np.testing.assert_array_equal(evaluated[0][1], omega[required])
     monkeypatch.setattr(sample_interception_config, "overlap", overlap)
     for group in file["scan/measurement"].values():
-        if CURVE_CORRECTIONS_GROUP not in group:
+        if group.attrs.get("orgui_schema_version") != 4:
             continue
-        record = curve_correction_record_from_nxdict(group[CURVE_CORRECTIONS_GROUP])
+        record = read_extraction(group)
         reference = integration.integration_corrections.frame_correction_policy(
             ctx.fscan, ctx.config_snapshot.corrections, len(scan),
             use_normalization=True, use_illumination=True, alpha=record.alpha,
@@ -631,7 +623,6 @@ def test_shape_policy_cache_cancellation_and_validation(context, monkeypatch):
 
 def test_stationary_reflectivity_matches_intercepted_photon_ratio(context):
     """Recover net photons / intercepted photons after a calibrated F2 reduction."""
-    from orgui.app.database import _absolute_f2_source, _reflectivity_curve
     from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
 
     ctx, scan, file = context
@@ -647,6 +638,7 @@ def test_stationary_reflectivity_matches_intercepted_photon_ratio(context):
     options = ctx.scanSelector.get_integration_options()
     options.update(lorentz=True, normalization=True, footprint=True,
                    polarization=True, polarization_mode="center")
+    ctx.ubcalc.detectorCal.getPolarization = lambda: (0., 1.)
     ctx.ubcalc.detectorCal.polarizationAtPointsFrames = (
         lambda row, col, alpha, *args: np.cos(2 * alpha[:, None]) ** 2
     )
@@ -666,25 +658,200 @@ def test_stationary_reflectivity_matches_intercepted_photon_ratio(context):
     result = integration.integrate_stationary_scan(ctx)
     assert result["status"] == "success", result
     roi = next(iter(file["scan/measurement"].values()))
-    values, errors = _reflectivity_curve(roi, _absolute_f2_source(roi))
+    values, errors = (roi["counters/" + k][()] for k in ("R_hkl", "R_hkl_errors"))
     incident = flux * scan.exposure_time * .8 * profile.flux_on_sample(alpha, .01)
     np.testing.assert_allclose(values, 4 * (95 + scan.axis) / incident)
     # Equal-area signal and background regions each contain four pixels.
     net_variance = 4 * (100 + scan.axis) + 4 * 5
     np.testing.assert_allclose(errors, np.sqrt(net_variance) / incident)
-    scale = roi["ctr_curve_v3/identity/scale_convention"]
-    scale[()] = "total_flux_relative"
-    assert _absolute_f2_source(roi) is None
+    counters = roi["counters"]
+    photons = flux * scan.exposure_time
+    np.testing.assert_allclose(counters["croibg_q"], 4 * (95 + scan.axis) / photons)
+    np.testing.assert_allclose(
+        counters["croibg_q_errors"], np.sqrt(net_variance) / photons
+    )
+    np.testing.assert_allclose(counters["croibg_e"], counters["croibg_q"][()] * flux)
+    assert counters["F2_hkl"].attrs["scale_convention"] == "relative_structure_factor"
+    assert counters["croibg_q"].attrs["scale_convention"] == "total_flux_calibrated"
+    assert counters["R_hkl"].attrs["polarization_channel"] == "incident_beam"
+    np.testing.assert_array_equal(
+        file["scan/auxillary/exposure_time"], scan.exposure_time
+    )
+    assert roi["s"].id == roi["trajectory/s"].id
+    assert roi["F2_hkl"].id == counters["F2_hkl"].id
+
+
+@pytest.mark.parametrize("kind", ["rate", "integrated"])
+def test_stationary_relative_f2_and_monitor_provenance(context, kind):
+    """Calibrating identical source data preserves relative F2 and its error."""
+    from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
+
+    ctx, scan, file = context
+    n = len(scan)
+    scan.exposure_time = np.linspace(1.0, 3.0, n)
+    scan.ic2 = np.linspace(4.0, 7.0, n)
+    alpha = np.linspace(0.04, 0.08, n)
+    gamma = np.linspace(0.10, 0.20, n)
+    ctx.ubcalc.phi = 0.02
+    ctx.ubcalc.detectorCal.getPolarization = lambda: (0.1, 0.8)
+    ray = np.zeros((n, 9))
+    ray[:, 4], ray[:, 5] = gamma, scan.axis
+    ray[:, 6:] = [3.0, 3.0, 1.0]
+    other = ray.copy()
+    other[:, -1] = 0
+    profile = gaussian_profile(160.0e-6)
+    footprint = SimpleNamespace(beamProfile=lambda: profile, sampleLength=lambda: 0.01)
+    options = ctx.scanSelector.get_integration_options()
+    options.update(lorentz=True, normalization=True, footprint=True, polarization=False)
+    ctx = replace(
+        ctx,
+        getMuOm=lambda: (alpha, np.zeros_like(alpha)),
+        getROIloc=lambda: (ray, other),
+        scanSelector=integration.prepared_selector(
+            options, 0, [0, 0, 0], [0, 0, 1], [3, 3], footprint
+        ),
+    )
+    for calibrated in (False, True):
+        reference_time = 3.0 if kind == "integrated" else None
+        ctx.config_snapshot.corrections = CorrectionState(
+            primary_monitor="ic2",
+            primary_monitor_kind=kind,
+            primary_monitor_unit="adu",
+            total_flux_calibrated=calibrated,
+            total_incident_flux=1200.0,
+            monitor_reference_reading=4.0,
+            monitor_reference_exposure_s=reference_time,
+            horizontal_interception="fraction",
+            horizontal_intercepted_fraction=0.8,
+        )
+        line_ctx = replace(ctx, activescanname="abs" if calibrated else "rel")
+        result = integration.integrate_stationary_scan(line_ctx)
+        assert result["status"] == "success", result
+    relative = next(iter(file["rel/measurement"].values()))
+    absolute = next(iter(file["abs/measurement"].values()))
+    c = 1200.0 / 4.0 * (reference_time or 1.0)
+    qr = scan.ic2 if kind == "integrated" else scan.ic2 * scan.exposure_time
+    assert absolute["absolute_scale/relative_to_photons"][()] == c
+    assert "R_hkl" not in relative["counters"]
+    for key in ("F2_hkl", "F2_hkl_errors"):
+        np.testing.assert_allclose(absolute["counters"][key], relative["counters"][key])
+    counters = absolute["counters"]
+    np.testing.assert_allclose(counters["C_norm"], c * qr)
+    np.testing.assert_allclose(counters["croibg_m"], 4 * (95 + scan.axis) / qr)
+    np.testing.assert_allclose(counters["croibg_q"], counters["croibg_m"][()] / c)
+    np.testing.assert_allclose(
+        counters["croibg_q_errors"], counters["croibg_m_errors"][()] / c
+    )
+    components = list(absolute["normalization/components"].asstr()[()])
+    paths = list(absolute["normalization/source_paths"].asstr()[()])
+    assert components[-1] == "primary_monitor:ic2:" + kind
+    assert paths[-1] == "../../auxillary/ic2"
+    np.testing.assert_array_equal(file["abs/auxillary/ic2"], scan.ic2)
+    assert file["abs/auxillary/ic2"].attrs["units"] == "adu"
+    if kind == "rate":
+        assert paths[0] == "../../auxillary/exposure_time"
+        np.testing.assert_array_equal(
+            file["abs/auxillary/exposure_time"], scan.exposure_time
+        )
+    # With omega, chi, delta zero the positive phi rotation tips the surface
+    # normal towards the incident ray. Exact glancing angles are alpha+phi
+    # and gamma-phi. Polarization is retained in F2 and is not applied again.
+    multiplier = 1 / (c * np.sin(alpha + 0.02) * np.sin(gamma - 0.02))
+    np.testing.assert_allclose(counters["R_hkl"], counters["F2_hkl"][()] * multiplier)
+    np.testing.assert_allclose(
+        counters["R_hkl_errors"],
+        counters["F2_hkl_errors"][()] * multiplier,
+    )
+
+
+@pytest.mark.parametrize("rocking", [False, True])
+def test_reusing_scan_validates_normalization_sources(context, rocking):
+    """A conflicting reused monitor must leave the original result readable."""
+    ctx, scan, file = context
+    scan.ic2 = np.array([5.])
+    scan.exposure_time = .25
+    state = CorrectionState(
+        primary_monitor="ic2",
+        primary_monitor_kind="rate",
+        primary_monitor_unit="adu",
+        total_flux_calibrated=False,
+    )
+    ctx.config_snapshot.corrections = state
+    options = ctx.scanSelector.get_integration_options()
+    options["normalization"] = True
+    ray = np.zeros((len(scan), 9))
+    ray[:, 4:] = np.column_stack(
+        (np.ones(len(scan)), scan.axis, np.tile([3.0, 3.0, 1.0], (len(scan), 1)))
+    )
+    other = ray.copy()
+    other[:, -1] = 0.0
+    ctx = replace(
+        ctx,
+        getROIloc=lambda: (ray, other),
+        scanSelector=integration.prepared_selector(
+            options, 0, [0, 0, 0], [0, 0, 1], [3, 3], None
+        ),
+    )
+
+    def integrate():
+        """Use the normal acquisition entry point and reopen the result."""
+        if rocking:
+            return integration.integrate_rocking_scan(ctx, lines=[_prepared_line(ctx)])
+        return integration.integrate_stationary_scan(ctx)
+
+    assert integrate()["status"] == "success"
+    paths = set(file["scan/measurement"])
+    channel = file["scan/auxillary/ic2"]
+    np.testing.assert_array_equal(channel[()], np.full(len(scan), 5.0))
+    np.testing.assert_array_equal(
+        file["scan/auxillary/exposure_time"], np.full(len(scan), 0.25)
+    )
+    owner = "rois" if rocking else "counters"
+    group = file["scan/measurement"][next(iter(paths))]
+    divisor = group[owner + "/C_norm"]
+    # Same measured values supplied in a different broadcast form remain valid.
+    scan.ic2 = np.full(len(scan), 5.0)
+    assert integrate()["status"] == "success"
+    paths = set(file["scan/measurement"])
+    scan.ic2[-1] = 6.0
+    conflict = integrate()
+    assert (
+        conflict["status"] == "error"
+        and "Conflicting source-frame" in conflict["traceback"]
+    )
+    scan.ic2[-1] = 5.0
+    state.primary_monitor_unit = "photons/s"
+    conflict = integrate()
+    assert (
+        conflict["status"] == "error" and "Conflicting units" in conflict["traceback"]
+    )
+    assert paths == set(file["scan/measurement"])
+    assert channel.attrs["units"] == "adu"
+    np.testing.assert_array_equal(channel[()], np.full(len(scan), 5.0))
+    np.testing.assert_array_equal(divisor[()], np.full(len(scan), 1.25))
+
+
+def test_preexisting_monitor_shape_is_part_of_its_identity(context):
+    """Reject an existing unordered image/grid as a source-frame channel."""
+    from orgui.app.ctr_extraction import scan_auxiliary
+
+    _, scan, file = context
+    scan.ic2 = np.ones(len(scan))
+    state = CorrectionState(primary_monitor="ic2", primary_monitor_kind="integrated")
+    group = file.create_group("legacy_scan")
+    group["auxillary/ic2"] = np.ones((len(scan), 1))
+    with pytest.raises(ValueError, match="Conflicting source-frame readings"):
+        scan_auxiliary(scan, state, True, existing=group)
+    assert group["auxillary/ic2"].shape == (len(scan), 1)
 
 
 def test_rocking_writer_keeps_normalization_names_as_shared_metadata(context):
-    """Encoded component names must not be appended as ROI curve rows."""
+    """Appending ROI rows must preserve the shared source-frame divisor."""
     from orgui.app.database import RockingBatchWriter
+    from orgui.app.ctr_extraction import public_extraction
+    from orgui.app.ctr_layout import read_extraction
     from orgui.app.config_data import (
-        CURVE_CORRECTIONS_GROUP,
-        CurveCorrectionRecord,
-        curve_correction_record_to_nxdict,
-        curve_correction_record_from_nxdict,
+        CurveCorrectionRecord, curve_correction_record_to_nxdict,
     )
 
     ctx, scan, file = context
@@ -695,21 +862,26 @@ def test_rocking_writer_keeps_normalization_names_as_shared_metadata(context):
         record = CurveCorrectionRecord(
             algorithm="framewise_ctr_total_flux_v1",
             output_quantity="rocking_ctr_photon_curve",
-            scale_convention="total_flux_calibrated",
+            scale_convention="total_flux_relative",
             normalization_status="applied",
             normalization_divisor=np.ones(len(scan)),
+            normalization_unit="relative_fluence",
             normalization_components=components,
-            base_croibg=base,
-            base_croibg_variance=base,
+            base_croibg=base, base_croibg_variance=base,
         )
-        writer.append_tile(
-            "ctr",
-            {"rois": {"croibg": base},
-             CURVE_CORRECTIONS_GROUP: curve_correction_record_to_nxdict(record)},
+        sigma = np.sqrt(base)
+        data = {"rois": {"croibg": base, "croibg_errors": sigma,
+                         "ctr_croibg": base, "ctr_croibg_errors": sigma}}
+        public_extraction(
+            data, curve_correction_record_to_nxdict(record),
+            ctx.scanSelector.get_integration_options(), ctx.config_snapshot.corrections,
+            rocking=True,
         )
-    stored = writer.group["results/ctr"][CURVE_CORRECTIONS_GROUP]
-    restored = curve_correction_record_from_nxdict(stored)
+        writer.append_tile("ctr", data)
+    stored = writer.group["results/ctr"]
+    restored = read_extraction(stored)
     assert restored.normalization_components == components
+    assert restored.normalization_divisor.shape == (len(scan),)
     np.testing.assert_equal(restored.base_croibg[:, 0], [1.0, 2.0])
     writer.close(state="aborted")
 
@@ -781,7 +953,8 @@ def test_reduction_tiles_match_full_nested_results(
     group = file["scan/measurement/first"]
     group["rois/alpha"][:] = 1.2
     if total_flux:
-        del group[CURVE_CORRECTIONS_GROUP]
+        # Explicitly reconstruct a historical calibrated v3 reduction input.
+        del group.attrs["orgui_schema_version"]
         record = CurveCorrectionRecord(
             algorithm="framewise_ctr_total_flux_v1",
             output_quantity="rocking_ctr_photon_curve",
@@ -791,8 +964,8 @@ def test_reduction_tiles_match_full_nested_results(
             illumination_status="applied",
             illumination_convention="total_flux_H",
             illumination_divisor=np.linspace(0.2, 1.0, 35).reshape(5, 7),
-            base_croibg=group["rois/ctr_croibg"][()],
-            base_croibg_variance=group["rois/ctr_croibg_errors"][()] ** 2,
+            base_croibg=group["rois/croibg"][()],
+            base_croibg_variance=group["rois/croibg_errors"][()] ** 2,
             alpha=np.deg2rad(group["rois/alpha"][()]),
             profile_provenance={
                 "wavelength_angstrom": 1.0,
@@ -822,6 +995,10 @@ def test_reduction_tiles_match_full_nested_results(
         nxfile=file,
         config_target=None,
         add_nxdict=lambda data, **kwargs: saved.append(data),
+    )
+    monkeypatch.setattr(
+        "orgui.app.rocking_counters.save_rocking_reduction",
+        lambda db, parent, name, data, divisor: saved.append(data),
     )
     monkeypatch.setattr(ConfigData, "from_gui", lambda gui: ctx.config_snapshot)
     detector_reads = []
@@ -858,7 +1035,10 @@ def test_reduction_tiles_match_full_nested_results(
             if isinstance(a[key], dict):
                 compare(a[key], b[key])
             elif isinstance(a[key], np.ndarray):
-                np.testing.assert_allclose(a[key], b[key])
+                if a[key].dtype.kind in "OSU":
+                    np.testing.assert_array_equal(a[key], b[key])
+                else:
+                    np.testing.assert_allclose(a[key], b[key])
             else:
                 assert a[key] == b[key]
 
@@ -1394,7 +1574,7 @@ def test_rocking_frames_fill_final_datasets_once(context, monkeypatch, backgroun
         assert "counters" not in writer.group
         for name, size in writer._lines:
             group = writer.group[f"results/{name}"]
-            for key in ("croi", "croibg", "h"):
+            for key in ("croi", "bgroi", "h"):
                 assert group[f"rois/{key}"].shape == (size, len(scan))
             dataset = group["rois/croi"]
             identities[name] = h5py.h5o.get_info(dataset.id).addr
@@ -1416,8 +1596,9 @@ def test_rocking_frames_fill_final_datasets_once(context, monkeypatch, backgroun
     for name, address in identities.items():
         group = file[f"scan/measurement/{name}"]
         assert h5py.h5o.get_info(group["rois/croi"].id).addr == address
-        assert group["ctr_curve_v3/base/croi"].id == group["rois/croi"].id
-        assert group["ctr_curve_v3/base/croi_variance"].id == group["rois/croi"].id
+        assert "ctr_curve_v3" not in group
+        assert group["rois"].attrs["uncertainty_model"] == "poisson"
+        assert "croi_variance" not in group["rois"]
 
 
 @pytest.mark.parametrize("degree", [2, 3, 4])
@@ -1460,19 +1641,17 @@ def test_polynomial_covariance_survives_rocking_batches(context, degree):
     )
     assert result["status"] == "success", result
     group = file["scan/measurement/first"]
-    base = group["ctr_curve_v3/base"]
+    base = group["rois"]
     count = 4.0 * (100.0 + scan.axis)
     np.testing.assert_allclose(base["croi_variance"][0], count)
     np.testing.assert_allclose(base["bgroi_variance"][0],
                                variance_prediction * (32.0 / 4.0)**2, rtol=1e-9)
     np.testing.assert_allclose(base["croi_bgroi_covariance"][0], 0.0)
-    np.testing.assert_allclose(base["croibg_variance"][0],
-                               count + variance_prediction, rtol=1e-9)
     np.testing.assert_allclose(group["rois/croibg_errors"][0]**2,
                                count + variance_prediction, rtol=1e-9)
     assert base["croi_variance"].id != base["croi"].id
     assert base["bgroi_variance"].id != base["bgroi"].id
-    assert base["uncertainty_model"][()].decode() == "linear_poisson_covariance_v1"
+    assert base.attrs["uncertainty_model"] == "linear_poisson_covariance_v1"
 
 
 def test_polynomial_covariance_survives_stationary_trajectories(context):
@@ -1503,14 +1682,13 @@ def test_polynomial_covariance_survives_stationary_trajectories(context):
     )
     assert result["status"] == "success", result
     group = next(g for g in file["scan/measurement"].values()
-                 if "ctr_curve_v3" in g and np.any(g["counters/croi"][()] > 0))
-    base = group["ctr_curve_v3/base"]
+                 if "counters" in g and np.any(g["counters/croi"][()] > 0))
+    base = group["counters"]
     signal_variance = base["croi_variance"][()]
     background_variance = base["bgroi_variance"][()]
     assert not np.allclose(background_variance, base["bgroi"][()])
     np.testing.assert_array_equal(base["croi_bgroi_covariance"][()], 0.)
     expected = signal_variance + (4.0 / 16.0)**2 * background_variance
-    np.testing.assert_allclose(base["croibg_variance"][()], expected)
     np.testing.assert_allclose(group["counters/croibg_errors"][()]**2, expected)
 
 
@@ -1562,13 +1740,13 @@ def test_repair_moments_survive_extraction(context, stationary, background):
             batch_options=integration.BatchOptions(frames=3, curves=1),
         )
     assert result["status"] == "success", result
+    owner = "counters" if stationary else "rois"
     group = next(g for g in file["scan/measurement"].values()
-                 if "ctr_curve_v3" in g and np.any(g["ctr_curve_v3/base/croi"][()] > 0))
-    base = group["ctr_curve_v3/base"]
-    counters = group["counters" if stationary else "rois"]
+                 if owner in g and np.any(g[owner + "/croi"][()] > 0))
+    base = counters = group[owner]
     vc, vb, cov = [np.asarray(base[key]).ravel() for key in (
         "croi_variance", "bgroi_variance", "croi_bgroi_covariance")]
-    assert base["uncertainty_model"][()].decode() == (
+    assert base.attrs["uncertainty_model"] == (
         "median_poisson_neighborhood_plugin_v1")
     assert base["croi_variance"].id != base["croi"].id
     assert np.all(cov > 0.)
@@ -1577,7 +1755,6 @@ def test_repair_moments_survive_extraction(context, stationary, background):
     expected = vc + ratio**2*vb - 2*ratio*cov
     np.testing.assert_allclose(
         np.asarray(counters["croibg_errors"]).ravel()**2, expected)
-    np.testing.assert_allclose(np.asarray(base["croibg_variance"]).ravel(), expected)
     if background != "fit":
         peak = 100. + scan.axis
         rates = (peak + 5.) / 2.
@@ -1675,7 +1852,8 @@ def test_preallocated_rows_compact_only_masked_curves(context):
         group["rois/croi"], np.tile(4 * (200 + scan.axis), (2, 1))
     )
     np.testing.assert_array_equal(group["rois/Cfactors_croi_pix"], np.full((2, 7), 4.0))
-    assert group["ctr_curve_v3/base/croi"].shape == (2, 7)
+    assert group["rois/croi"].shape == (2, 7)
+    assert "ctr_curve_v3" not in group
 
 
 def test_fixed_roi_geometry_reuses_pixel_direction(context, monkeypatch):
