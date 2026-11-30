@@ -22,6 +22,42 @@ from .sample_interception_config import (
 logger = logging.getLogger(__name__)
 
 
+class _CrystalDirectionDialog(qt.QDialog):
+    """Choose a fractional direct-lattice direction for the sample shape."""
+
+    def __init__(self, parent, kind):
+        super().__init__(parent)
+        self.setWindowTitle("Align sample shape from crystal orientation")
+        layout = qt.QVBoxLayout(self)
+        axis = ("polygon’s positive x axis" if kind == "polygon"
+                else "geometric long sample edge")
+        prompt = qt.QLabel(
+            f"Align {axis} along crystallographic [u v w] direction obtained "
+            "from orientation matrix"
+        )
+        prompt.setWordWrap(True)
+        layout.addWidget(prompt)
+        row = qt.QHBoxLayout()
+        layout.addLayout(row)
+        self.indices = []
+        for name, value in zip(("u", "v", "w"), (1, 0, 0)):
+            label = qt.QLabel(name)
+            spin = qt.QDoubleSpinBox()
+            spin.setDecimals(6)
+            spin.setRange(-1e6, 1e6)
+            spin.setValue(value)
+            label.setBuddy(spin)
+            row.addWidget(label)
+            row.addWidget(spin)
+            self.indices.append(spin)
+        buttons = qt.QDialogButtonBox(
+            qt.QDialogButtonBox.Ok | qt.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class SampleInterceptionWidget(qt.QWidget):
     """Edit shape geometry [mm/degrees] using the owner's size controls."""
 
@@ -138,6 +174,8 @@ class SampleInterceptionWidget(qt.QWidget):
         self.parallel_label = qt.QLabel()
         self.parallel_label.setWordWrap(True)
         form.addRow(self.parallel_label, self.parallel_reading)
+        self.crystal_alignment = self._crystalAlignmentButton()
+        form.addRow(self.crystal_alignment)
         self.alignment_note = qt.QLabel()
         self.alignment_note.setWordWrap(True)
         form.addRow(self.alignment_note)
@@ -178,6 +216,9 @@ class SampleInterceptionWidget(qt.QWidget):
             target_form = (diagnostic_form if key == "overspill_threshold"
                            else placement_form)
             target_form.addRow(label, spin)
+            if key == "orientation_deg":
+                self.placement_crystal_alignment = self._crystalAlignmentButton()
+                placement_form.addRow(self.placement_crystal_alignment)
         self.values["orientation_deg"].setToolTip(
             "Angle of the rectangle's length direction (or polygon x axis) "
             "from the projected beam at the placement reference reading. "
@@ -556,6 +597,38 @@ class SampleInterceptionWidget(qt.QWidget):
         self._syncAlignment()
         self._changed()
 
+    def _crystalAlignmentButton(self):
+        button = qt.QPushButton("Set from crystal direction…")
+        button.clicked.connect(self._alignFromCrystal)
+        return button
+
+    # GUI-only: the user chooses the real-space direction of the sample edge.
+    def _alignFromCrystal(self):
+        calculator = getattr(self.main_window, "ubcalc", None)
+        if getattr(calculator, "angles", None) is None:
+            self.status.setText("Load the lattice and orientation matrix U first.")
+            return
+        dialog = _CrystalDirectionDialog(self, self.kind.currentText())
+        accepted = dialog.exec()
+        uvw = [spin.value() for spin in dialog.indices]
+        dialog.deleteLater()
+        if not accepted:
+            return
+        try:
+            omega = calculator.angles.omegaForBeamParallelDirection(
+                uvw, chi=calculator.chi, phi=calculator.phi
+            )
+        except ValueError as error:
+            self.status.setText(str(error))
+            return
+        # Publish the Vlieg sign and alignment together through the manual
+        # field's edit path, retaining the off-centre placement reference.
+        blocker = qt.QSignalBlocker(self.sign)
+        self.sign.setCurrentText("-1")
+        del blocker
+        self.status.clear()
+        self._parallelChanged(np.rad2deg(omega))
+
     def _placementChanged(self, *args):
         if getattr(self, "_restoring", False):
             return
@@ -638,8 +711,21 @@ class SampleInterceptionWidget(qt.QWidget):
             if label is not None:
                 label.setVisible(exact)
         self.off_centre_panel.setVisible(exact and self.off_centre_button.isChecked())
-        self.parallel_reading.setVisible(exact and not off_centre and kind != "circle")
-        self.parallel_label.setVisible(exact and not off_centre and kind != "circle")
+        show_parallel = exact and not off_centre and kind != "circle"
+        self.parallel_reading.setVisible(show_parallel)
+        self.parallel_label.setVisible(show_parallel)
+        self.crystal_alignment.setVisible(show_parallel)
+        self.placement_crystal_alignment.setVisible(
+            exact and off_centre and kind != "circle"
+        )
+        counter = self.angle_modes["azimuth"].currentData() == "counter"
+        for button in (self.crystal_alignment, self.placement_crystal_alignment):
+            button.setEnabled(not counter)
+            button.setToolTip(
+                "Use acquisition omega or a fixed Vlieg omega for crystal alignment."
+                if counter else
+                "Calculate parallel omega from the current lattice, U, chi and phi."
+            )
         self.parallel_label.setText(
             "Omega reading when the polygon's x axis is parallel to the beam (deg)"
             if kind == "polygon" else

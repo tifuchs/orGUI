@@ -1715,6 +1715,29 @@ class VliegAngles:
         xyz_alpha = (OMEGA @ CHI @ PHI @ U @ R) @ xyz_rel.T
         return (xyz_alpha.T).reshape(shape)
 
+    def omegaForBeamParallelDirection(self, uvw, *, chi=0.0, phi=0.0):
+        """Return Vlieg omega [rad] for a direct-lattice direction along the beam.
+
+        The projection of ``[u v w]`` onto the alpha-frame xy plane points
+        along +y (projected incident beam) at this omega. Chi and phi stay
+        at their supplied settings in radians. The result is in [-pi, pi].
+
+        :raises ValueError: If U is missing or the direction has no defined
+            in-plane azimuth.
+        """
+        uvw = np.asarray(uvw, dtype=float)
+        if uvw.shape != (3,) or not np.all(np.isfinite(uvw)):
+            raise ValueError("Enter three finite direct-lattice indices [u v w].")
+        if self._ubCalculator.getU() is None:
+            raise ValueError("Set the crystal orientation matrix U first.")
+        x, y, z = self.coordinatesAlpha(uvw, omega=0.0, chi=chi, phi=phi)[0]
+        in_plane = np.hypot(x, y)
+        if (not np.all(np.isfinite([x, y, z]))
+                or in_plane <= 1e-12 * np.hypot(in_plane, z)):
+            raise ValueError("The crystal direction has no defined in-plane azimuth.")
+        # OMEGA rotates by -omega about z. At alignment the rotated x is zero.
+        return np.arctan2(-x, y)
+
     def coordinatesLab(self, xyz_rel, alpha, omega, phi=0.0, chi=0.0):
         """Calculates the coordinates xyz_rel in the laboratory frame (y along beam).
 

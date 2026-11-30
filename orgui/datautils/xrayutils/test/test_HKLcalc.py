@@ -122,6 +122,35 @@ class TestMuScanAngles(unittest.TestCase):
         self.assertTrue(np.all(np.isnan(result[1, :3])))
 
 
+class TestBeamParallelDirection(unittest.TestCase):
+    def test_direct_lattice_direction_at_fixed_chi_phi(self):
+        """The projected direct vector points along +y at the solved omega."""
+        lattice = HKLVlieg.Lattice([3.9, 5.1, 7.2], [83, 94, 118])
+        ub = HKLVlieg.UBCalculator(lattice, 77.0)
+        ub.setU(HKLVlieg.Rotation.from_euler("xyz", [0.1, -0.2, 0.3]).as_matrix())
+        angles = HKLVlieg.VliegAngles(ub)
+        chi, phi = 0.18, -0.23
+        for direction in ([1, 0, 0], [0, 1, 0], [-1, 2, 1], [1, -2, -1]):
+            with self.subTest(direction=direction):
+                omega = angles.omegaForBeamParallelDirection(
+                    direction, chi=chi, phi=phi
+                )
+                x, y, _ = angles.coordinatesAlpha(direction, omega, phi=phi, chi=chi)[0]
+                self.assertAlmostEqual(x, 0)
+                self.assertGreater(y, 0)
+
+    def test_missing_orientation_or_undefined_projection(self):
+        """A missing U, a surface normal and invalid indices have no azimuth."""
+        ub = HKLVlieg.UBCalculator(HKLVlieg.Lattice([4] * 3, [90] * 3), 77)
+        angles = HKLVlieg.VliegAngles(ub)
+        with self.assertRaisesRegex(ValueError, "matrix U"):
+            angles.omegaForBeamParallelDirection([1, 0, 0])
+        ub.setU(np.eye(3))
+        for direction in ([0, 0, 1], [0, 0, 0], [1, np.nan, 0], [1, 0]):
+            with self.subTest(direction=direction), self.assertRaises(ValueError):
+                angles.omegaForBeamParallelDirection(direction)
+
+
 class TestLattice(unittest.TestCase):
     def testCreateLattice(self):
         lat = HKLVlieg.Lattice([3.9242, 3.9242, 3.9242], [90.0000, 90.0000, 120.0000])

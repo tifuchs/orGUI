@@ -1,11 +1,14 @@
 """Live footprint diagnostics, angle sources and foreground-only updates."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from silx.gui import qt
 
 from orgui.app.peak1Dintegr import IntegrationCorrectionsDialog
 from orgui.app import sample_interception_dialog as interception_dialog
+from orgui.datautils.xrayutils import HKLVlieg
 
 
 class _Selector(qt.QObject):
@@ -70,6 +73,82 @@ def _show(app, dialog):
 
 def _image(editor):
     return editor.footprint_plot.getImage("Beam density (1/m²)").getData(copy=True)
+
+
+def _enter_direction(monkeypatch, uvw, accepted=True):
+    def interact(dialog):
+        """Set each index through its labeled double spin box."""
+        labels = [label for label in dialog.findChildren(qt.QLabel) if label.buddy()]
+        assert [label.text() for label in labels] == ["u", "v", "w"]
+        boxes = [label.buddy() for label in labels]
+        assert all(isinstance(box, qt.QDoubleSpinBox) for box in boxes)
+        assert [box.value() for box in boxes] == [1, 0, 0]
+        for box, value in zip(boxes, uvw):
+            box.setValue(value)
+        buttons = dialog.findChild(qt.QDialogButtonBox)
+        action = qt.QDialogButtonBox.Ok if accepted else qt.QDialogButtonBox.Cancel
+        buttons.button(action).click()
+        return dialog.result()
+
+    monkeypatch.setattr(interception_dialog._CrystalDirectionDialog, "exec", interact)
+
+
+@pytest.mark.parametrize("kind, dimensions, offset, choice, expected, axis_offset", [
+    ("rectangle", [0.01, 0.01], [0, 0], [1, 0, 0], -65, 0),
+    ("rectangle", [0.006, 0.01], [0.002, 0.001], [0, 1, 0], 25, 90),
+    ("polygon", [], [0, 0], [-0.5, 0.5, 0.25], 70, 0),
+])
+def test_crystal_alignment_updates_shape(preview, monkeypatch, kind, dimensions,
+                                        offset, choice, expected, axis_offset):
+    """Apply the selected edge and handedness through the shared settings."""
+    _, dialog, editor, main = preview
+    ub = HKLVlieg.UBCalculator(HKLVlieg.Lattice([4] * 3, [90] * 3), 77)
+    ub.setU(HKLVlieg.calcOMEGA(np.deg2rad(-25)))
+    main.ubcalc = SimpleNamespace(angles=HKLVlieg.VliegAngles(ub), chi=0., phi=0.)
+    settings = editor.settings()
+    shape = ({"vertices_m": [[0, 0], [0.01, 0], [0, 0.006]]} if kind == "polygon"
+             else {"dimensions_m": dimensions})
+    settings.update(shape=dict(shape, kind=kind), azimuth_source="auto",
+                    offset_m=offset, reference_azimuth_deg=13)
+    dialog.setSettings({"sample_interception": settings})
+    button = (editor.placement_crystal_alignment if any(offset)
+              else editor.crystal_alignment)
+    assert not button.isHidden() and button.isEnabled()
+    _enter_direction(monkeypatch, choice)
+    button.click()
+    saved = dialog.settings()["sample_interception"]
+    assert saved["azimuth_sign"] == -1
+    assert saved["offset_m"] == offset
+    assert saved["reference_azimuth_deg"] == 13
+    assert saved["orientation_deg"] == pytest.approx(expected - 13 - axis_offset)
+    assert editor.parallel_reading.value() == pytest.approx(expected)
+    dialog.setSettings({"sample_interception": saved})
+    assert editor.parallel_reading.value() == pytest.approx(expected)
+
+
+def test_crystal_alignment_unavailable_cancel_and_invalid(preview, monkeypatch):
+    """A custom counter, missing U, cancel or bad input cannot change alignment."""
+    _, _, editor, main = preview
+    button = editor.placement_crystal_alignment
+    assert not button.isEnabled()  # This fixture starts with a custom phi counter.
+    editor.angle_modes["azimuth"].setCurrentIndex(0)
+    before = editor.settings()
+    button.click()
+    assert "orientation matrix U" in editor.status.text()
+    ub = HKLVlieg.UBCalculator(HKLVlieg.Lattice([4] * 3, [90] * 3), 77)
+    ub.setU(np.eye(3))
+    main.ubcalc = SimpleNamespace(angles=HKLVlieg.VliegAngles(ub), chi=0., phi=0.)
+    for choice, accepted, message in [
+        ([0, 1, 0], False, ""), ([0, 0, 0], True, "no defined in-plane azimuth"),
+        ([0, 0, 1], True, "no defined in-plane azimuth"),
+    ]:
+        editor.status.clear()
+        _enter_direction(monkeypatch, choice, accepted)
+        button.click()
+        assert message in editor.status.text()
+        assert editor.settings() == before
+    editor.kind.setCurrentText("circle")
+    assert editor.crystal_alignment.isHidden() and button.isHidden()
 
 
 def test_live_edits_update_right_panel_without_quadrature(preview, monkeypatch):

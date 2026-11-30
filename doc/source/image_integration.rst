@@ -78,6 +78,21 @@ the supplied polygon x axis rather than a long edge. A centred circle needs
 no orientation field. Alignment readings are degrees even if an override
 counter supplies radians.
 
+If the sample edge follows a known crystal direction, click
+``Set from crystal direction…`` below the alignment field. Enter the
+direct-lattice indices in the ``u``, ``v`` and ``w`` spin boxes, then click
+``OK``. The initial direction is ``[1 0 0]``. Negative and fractional
+indices are supported. For a square, use the direction of the L edge. For a
+polygon, use the direction of its positive x axis. The current lattice
+and U matrix, at the configured chi and phi, give the omega at which the
+direction's in-plane projection points along the beam. A surface-normal
+direction has no defined azimuth. Applying the result sets the parallel
+reading in degrees and the Vlieg rotation sign to ``-1``.
+This action is available for acquisition omega and fixed Vlieg omega.
+For an off-centre sample the button is below the shape orientation in
+``Off-centre sample`` and preserves the placement reference and offset.
+Repeat the action to recalculate after changing the crystal orientation.
+
 By default, incidence and azimuth use the acquisition
 angles returned by ``getMuOm()``: mu/configured alpha and omega (minus theta),
 in radians internally. A ``mu`` scan varies incidence at fixed azimuth; a

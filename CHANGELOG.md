@@ -349,6 +349,8 @@ Other user-visible changes:
   alignment. Centred rectangles and polygons use one parallel omega reading;
   circles need no orientation. A collapsible Off-centre sample section retains
   the separate placement references and opens when nonzero offsets are loaded.
+  The exact 2D overlap editor can set the beam-parallel omega and rotation
+  sign from a real-space crystal direction using the current lattice and U matrix.
   Incidence and azimuth default to acquisition/config
   angles named explicitly as mu and omega = -th in the dialog, with counter or
   fixed-value overrides behind a manual override button.
