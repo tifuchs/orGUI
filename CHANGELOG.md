@@ -7,6 +7,10 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Automatic UB assignments require a significant rocking peak in raw photon
+  counts. The Bragg options dialog sets the false-positive limit and signal
+  window width. Matching the calculated structure-factor intensity ratio is
+  now opt-in.
 - Automatic UB search and calculated Bragg reflection addition can exclude
   peaks above or below the sample horizon using surface-frame gamma.
 - Automatic Bragg options now express detector and rocking tolerances in

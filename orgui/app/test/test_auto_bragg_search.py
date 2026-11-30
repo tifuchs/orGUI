@@ -1,8 +1,62 @@
 import numpy as np
+import pytest
 
 from orgui.app import autoBraggSearch
 from orgui.backend.scans import SimulationScan
 from orgui.datautils.xrayutils import CTRcalc, HKLVlieg
+
+
+def test_rocking_count_test_sparse_sidebands_and_search_correction():
+    """One photon in three signal frames against nine empty frames is ordinary."""
+    offsets = np.arange(-6, 8)
+    counts = (offsets == 0).astype(int)
+    counts[np.abs(offsets) == 2] = 1000  # Guard frames are unused.
+    result = autoBraggSearch.rocking_count_test(counts, offsets, 1., trials=3)
+    assert (result.on, result.off, result.excess) == (1, 0, 1)
+    assert result.local_p == pytest.approx(.25)
+    assert result.scan_p == pytest.approx(.75)
+    exposure = np.where(np.abs(offsets) <= 1, 3., 1.)
+    result = autoBraggSearch.rocking_count_test(counts, offsets, exposure)
+    assert result.local_p == pytest.approx(.5)
+    assert autoBraggSearch.rocking_count_test(counts * 0, offsets, 1.).scan_p == 1.
+
+
+@pytest.mark.parametrize("bad", [np.nan, -1., .5])
+def test_rocking_test_requires_true_counts_exposure_and_both_sidebands(bad):
+    """Missing counts and incomplete sidebands cannot substantiate a peak."""
+    offsets = np.arange(-4, 5)
+    counts = np.ones(9)
+    exposure = np.ones(9)
+    exposure[-1] = 0.
+    assert autoBraggSearch.rocking_count_test(counts, offsets, exposure) is None
+    assert autoBraggSearch.rocking_count_test(counts[3:], offsets[3:], 1.) is None
+    counts[-1] = bad
+    assert autoBraggSearch.rocking_count_test(counts, offsets, 1.) is None
+
+
+def test_refinement_tests_original_raw_aperture_with_mask_and_exposure():
+    """Background subtraction, COM motion and exclusions preserve test counts."""
+    scan = SimulationScan((12, 12), 6., -6., 13)
+    scan.images[:] = 10.
+    scan.images[6, 5, 5] += 50
+    scan.images[6, 5, 8] += 2000  # Pull coarse COM away from the test aperture.
+    scan.images[:, 5, 6] = 777.
+    scan.images[1, 5, 5] += 500
+    mask = np.zeros((12, 12), bool)
+    mask[5, 6] = True
+    scan.exposure_time = np.ones(13)
+    scan.exposure_time[5:8] = 2.
+    peak = autoBraggSearch.refine_peak_3d(
+        scan, autoBraggSearch.ImageMaximum(6, np.array([5, 5]), 60.),
+        axis_half_width=6., fine_axis_half_width=3., roi_size=(10, 10),
+        fine_roi_size=(3, 3), mask=mask, excluded_images=[1],
+        background_image=np.full(mask.shape, 9.),
+    )
+    assert peak.xy[0] > 6
+    result = peak.evidence
+    assert (result.on, result.off) == (3 * 80 + 50, 7 * 80)
+    assert result.excess == pytest.approx(result.on - 6 / 7 * result.off)
+    assert result.scan_p == pytest.approx(min(1., result.local_p * 13 * 144))
 
 
 class CountingScan(SimulationScan):

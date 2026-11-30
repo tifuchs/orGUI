@@ -57,15 +57,16 @@ The ``seed UB`` button performs the following sequence:
    Images are read only until a sharp candidate is detected and validated.
 2. Refine the candidate by a local three-dimensional peak search over detector
    position and scan-axis position.
-3. Convert the refined peak to a measured momentum-transfer norm and generate
-   candidate ``hkl`` assignments.
+3. Test the raw rocking counts at the original candidate position. For a
+   significant excess, convert the refined peak to a measured momentum-transfer
+   norm and generate candidate ``hkl`` assignments.
 4. For each candidate ``hkl``, calculate a one-reflection ``U`` matrix using
    the selected default geometry.
 5. Predict additional allowed Bragg reflections from the trial ``U`` matrix.
 6. Refine the predicted confirmation reflection by another local
    three-dimensional peak search.
-7. Accept the seed only if the refined confirmation peak lies within the
-   detector and rocking angle tolerances of the predicted reflection.
+7. Require a significant count excess at the predicted confirmation position
+   and a refined peak within its detector and rocking angle tolerances.
 8. Validate the seed and confirmation intensities against the calculated
    structure-factor intensities, when intensity validation is enabled.
 9. Add the seed and confirmation reflections to the reference-reflection table,
@@ -135,8 +136,17 @@ when adding calculated reflections after a successful seed and when running
    The retry also uses a wider Q shell and can estimate a reciprocal-lattice
    scale from the unmatched peaks.
 
-``Intensity validation``
-   When enabled, the seed and confirmation reflections must have integrated
+``Peak false-positive limit``
+   Let :math:`X` and :math:`Y` be the raw photon counts in the peak window and
+   pooled sidebands, with respective exposures :math:`E_P` and :math:`E_B`.
+   For a locally constant Poisson background, the peak passes when
+   :math:`p_{\rm scan}=\min\!\left(1,M\Pr\!\left[\mathrm{Binomial}\!\left(X+Y,\frac{E_P}{E_P+E_B}\right)\ge X\right]\right)\le\alpha`,
+   where :math:`M` is the number of detector pixels times the number of frames
+   and :math:`\alpha` is the selected limit (default 1%).
+
+``Also require calculated |F|² match``
+   This optional check is off by default. When enabled, the seed and
+   confirmation reflections must have integrated
    rocking-curve intensities whose ratio is consistent with the calculated
    structure-factor intensity ratio ``abs(F)**2``. The default tolerance is a
    50 percent relative error.
@@ -152,10 +162,6 @@ when adding calculated reflections after a successful seed and when running
    its scale is within 50 percent of the current mean scale. Accepted
    reflections are appended to the scale list before testing the next
    reflection.
-
-   With intensity validation off, the prominence threshold determines how
-   far the seed and confirmation rocking peaks must stand above their
-   sidebands, in robust z-score units.
 
 Advanced Settings
 ~~~~~~~~~~~~~~~~~
@@ -217,15 +223,15 @@ broadening, intensity tests, accepted reflections, and failures.
 
 ``add all Bragg``
    Ignores the number field and keeps testing calculated Bragg reflections
-   until no further candidates pass peak refinement, mismatch, and optional
-   intensity validation.
+   until no further candidates pass count significance, peak refinement,
+   mismatch, and optional intensity validation.
 
 ``Add calculated``
    Calculates allowed Bragg reflections from the current ``UB`` matrix using
    the same candidate ordering as the manual ``add Bragg reflection`` button.
    For each candidate, orGUI refines the real peak position, checks detector
-   movement, checks angular and Q mismatch, applies the same optional intensity
-   scale validation, adds accepted reflections, and recalculates ``U`` after
+   movement, checks angular and Q mismatch, requires count significance, applies
+   the optional intensity scale validation, and recalculates ``U`` after
    every accepted reflection.
 
 ``Reset``
@@ -245,7 +251,7 @@ orGUI may then add additional observed peaks that were already refined during
 the max-trace search. These are not assigned by a Q-shell search. Instead,
 orGUI calculates continuous ``hkl`` from the final measured angles, rounds to
 the nearest integer ``hkl``, and accepts the reflection only if the angular
-mismatch, Q mismatch, and optional intensity-scale check pass.
+mismatch, Q mismatch, count significance, and optional intensity-scale check pass.
 
 The ``Add calculated`` button can add more reflections after the initial seed.
 Those reflections start from calculated Bragg positions rather than from

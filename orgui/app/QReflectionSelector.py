@@ -43,6 +43,7 @@ from ..datautils.xrayutils import HKLVlieg
 from .. import resources
 from . import qutils
 from . import imagePeakFinder
+from .autoBraggSearch import DEFAULT_PEAK_ALPHA
 
 logger = logging.getLogger(__name__)
 
@@ -1432,11 +1433,15 @@ class AutoBraggOptionsDialog(qt.QDialog):
             basic, "Retry multiplier:", 3., 1., 100., "×",
             "Multiply detector and rocking tolerances after repeated UB seed failures.",
         )
-        self.intensityRatioCheck = qt.QCheckBox("Match calculated |F|² ratio")
-        self.intensityRatioCheck.setChecked(True)
+        self.peakAlphaPercent = self._number(
+            basic, "Peak false-positive limit:", 100. * DEFAULT_PEAK_ALPHA,
+            0.0001, 99., " %", "Maximum scan-adjusted Poisson p-value. "
+            "Smaller values require stronger count evidence.",
+        )
+        self.intensityRatioCheck = qt.QCheckBox("Also require calculated |F|² match")
         self.intensityRatioCheck.setToolTip(
-            "Confirm the relative rocking intensities within 50%. Turning this off "
-            "uses peak prominence for seed confirmation."
+            "Require relative rocking intensities to agree within 50% in addition "
+            "to the count and geometry tests."
         )
         basic.addRow("Intensity validation:", self.intensityRatioCheck)
 
@@ -1471,10 +1476,6 @@ class AutoBraggOptionsDialog(qt.QDialog):
         self.additionalQTolerance = self._number(
             form, "Calculated-add Q mismatch:", 0.25, 0.0001, 10., " Å⁻¹",
             "Maximum absolute Q-norm mismatch when adding calculated reflections.",
-        )
-        self.confirmationProminenceThreshold = self._number(
-            form, "Confirmation prominence:", 6., 0., 100000., " z",
-            "Minimum rocking-curve prominence for both seed and confirmation.",
         )
 
         self.retryForm = self._advanced_form("Retry")
@@ -1512,6 +1513,11 @@ class AutoBraggOptionsDialog(qt.QDialog):
         )
 
         form = self._advanced_form("Peak refinement")
+        self.peakHalfWidth = self._number(
+            form, "Count-test peak half-width:", 1, 0, 10000, " frames",
+            "Frames on each side of the candidate included as signal. One guard "
+            "frame separates each sideband from the signal window.",
+        )
         self.axisHalfWidth = self._number(form, "Coarse rocking half-width:",
                                           1., 0.001, 100000., "°")
         self.fineAxisHalfWidth = self._number(form, "Fine rocking half-width:",
@@ -1523,7 +1529,6 @@ class AutoBraggOptionsDialog(qt.QDialog):
 
         self.advancedButton.toggled.connect(self._show_advanced)
         self.hklMode.currentIndexChanged.connect(self._update_fields)
-        self.intensityRatioCheck.toggled.connect(self._update_fields)
         self.adaptiveScaleDetectorFilter.toggled.connect(self._update_fields)
         self._update_fields()
         buttons = qt.QDialogButtonBox(qt.QDialogButtonBox.Close)
@@ -1566,8 +1571,6 @@ class AutoBraggOptionsDialog(qt.QDialog):
             (self.matchingForm, self.assignmentFactor, detector_mode),
             (self.matchingForm, self.assignmentReflections, detector_mode),
             (self.matchingForm, self.maxSeedHypotheses, not detector_mode),
-            (self.matchingForm, self.confirmationProminenceThreshold,
-             not self.intensityRatioCheck.isChecked()),
             (self.retryForm, self.retryAssignmentDelta, detector_mode),
             (self.retryForm, self.retryAssignmentGamma, detector_mode),
             (self.scaleForm, self.adaptiveScaleDetectorFilter, detector_mode),
@@ -1636,9 +1639,8 @@ class AutoBraggOptionsDialog(qt.QDialog):
             "max_seed_hypotheses": self.maxSeedHypotheses.value(),
             "confirmation_reflections": self.confirmationReflections.value(),
             "intensity_ratio_check": self.intensityRatioCheck.isChecked(),
-            "confirmation_prominence_threshold": (
-                self.confirmationProminenceThreshold.value()
-            ),
+            "peak_alpha": self.peakAlphaPercent.value() / 100.,
+            "peak_half_width": self.peakHalfWidth.value(),
         }
 
 

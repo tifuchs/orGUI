@@ -31,12 +31,64 @@ from dataclasses import dataclass
 import logging
 
 import numpy as np
+from scipy.stats import binom
 
 from ..datautils.xrayutils import HKLVlieg, ReciprocalNavigation as rn
 from . import _peak_search_accel
 from . import imagePeakFinder
 
 logger = logging.getLogger(__name__)
+DEFAULT_PEAK_ALPHA = 0.01
+
+
+@dataclass(frozen=True)
+class RockingEvidence:
+    """Raw on/off counts, estimated excess counts and one-sided probabilities."""
+
+    on: int
+    off: int
+    excess: float
+    local_p: float
+    scan_p: float
+
+
+def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1):
+    """Test a fixed rocking window for a positive excess over local background.
+
+    :param counts: Independent raw photon counts in a fixed masked detector ROI.
+    :param offsets: Frame indices relative to the original candidate frame.
+    :param exposure: Positive exposure times in seconds, or equal weights.
+    :param int trials: Number of candidate windows for Bonferroni correction.
+    :param int half_width: Signal half-width in frames. Skip one guard frame
+        on either side before pooling the two background sidebands.
+    :returns: Count evidence, or None for missing sidebands or invalid data.
+    """
+    counts = np.asarray(counts, dtype=float)
+    offsets = np.asarray(offsets)
+    if counts.ndim != 1 or offsets.shape != counts.shape:
+        raise ValueError("counts and frame offsets must be matching 1D arrays")
+    if not isinstance(trials, (int, np.integer)) or trials < 1:
+        raise ValueError("trials must be a positive integer")
+    if not isinstance(half_width, (int, np.integer)) or half_width < 0:
+        raise ValueError("half_width must be a nonnegative integer in frames")
+    exposure = np.broadcast_to(np.asarray(exposure, dtype=float), counts.shape)
+    on = np.abs(offsets) <= half_width
+    left = offsets < -half_width - 1
+    right = offsets > half_width + 1
+    off = left | right
+    used = on | off
+    sample = counts[used]
+    times = exposure[used]
+    if not (np.any(offsets == 0) and left.any() and right.any()
+            and np.all(np.isfinite(sample)) and np.all(sample >= 0)
+            and np.all(sample == np.floor(sample))
+            and np.all(np.isfinite(times)) and np.all(times > 0)):
+        return None
+    x, y = int(counts[on].sum()), int(counts[off].sum())
+    e_on, e_off = exposure[on].sum(), exposure[off].sum()
+    local_p = float(binom.sf(x - 1, x + y, e_on / (e_on + e_off)))
+    return RockingEvidence(x, y, x - y * e_on / e_off, local_p,
+                           min(1., trials * local_p))
 
 
 @dataclass
@@ -90,6 +142,7 @@ class RefinedPeak:
     value: float
     rocking_curve: np.ndarray | None = None
     rocking_axis: np.ndarray | None = None
+    evidence: RockingEvidence | None = None
 
 
 @dataclass
@@ -406,6 +459,7 @@ def refine_peak_3d(
     excluded_images=(),
     max_workers=1,
     check_cancelled=None,
+    peak_half_width=1,
 ):
     """Refine one Bragg-peak candidate by detector COM and rocking COM.
 
@@ -434,6 +488,7 @@ def refine_peak_3d(
         Worker count used by the existing image-range peak search.
     :param callable check_cancelled:
         Optional caller-thread cancellation checkpoint during image reads.
+    :param int peak_half_width: Count-test signal half-width in frames.
     :returns:
         Refined peak.
     :rtype: RefinedPeak
@@ -455,8 +510,24 @@ def refine_peak_3d(
         roi_size[0],
         fscan,
         [axis0 - axis_half_width, axis0 + axis_half_width],
+        count_roi=(candidate.xy, fine_roi_size),
         **kwargs,
     )
+    counts = result["raw_counts"]
+    frames = result["first_frame"] + np.arange(len(counts))
+    included = ~np.isin(frames, list(excluded_images))
+    times = getattr(fscan, "exposure_time", None)
+    times = np.asarray(1. if times is None else times, dtype=float)
+    evidence = None
+    if times.size == 1 or times.shape == (len(fscan),):
+        times = np.broadcast_to(times.reshape(-1), (len(fscan),))
+        # Every retry tests the same aperture and window for a given integer
+        # pixel and frame. This finite bound also covers data-selected seeds.
+        evidence = rocking_count_test(
+            counts[included], frames[included] - candidate.imageno,
+            times[frames[included]], len(fscan) * result["detector_pixels"],
+            peak_half_width,
+        )
     result = imagePeakFinder.find_COM_Image(
         result["xy"],
         fine_roi_size[1],
@@ -478,6 +549,7 @@ def refine_peak_3d(
         value=candidate.value,
         rocking_curve=result.get("rocking_curve"),
         rocking_axis=result.get("rocking_axis"),
+        evidence=evidence,
     )
 
 

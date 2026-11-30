@@ -125,7 +125,8 @@ def test_abort_confirmation_restores_trial_orientation(monkeypatch):
     monkeypatch.setattr(autoBraggSearch, "refine_peak_3d", refine)
     workflow = autoBraggWorkflow.AutoBraggWorkflow(gui, check_cancelled)
     workflow._automaticReflectionIntensity = lambda _: 1.
-    seed = SimpleNamespace(U=trial_u, hkl=[1, 0, 0], peak=None)
+    seed = SimpleNamespace(U=trial_u, hkl=[1, 0, 0],
+                           peak=SimpleNamespace(evidence=SimpleNamespace(scan_p=1e-10)))
     with pytest.raises(CancelledError):
         workflow._confirmAutomaticBraggSeed(seed, max_q=3.)
     np.testing.assert_array_equal(ub.U, previous_u)
@@ -167,7 +168,14 @@ def test_abort_during_second_calculated_candidate_preserves_first(monkeypatch):
     workflow = autoBraggWorkflow.AutoBraggWorkflow(gui, check_cancelled)
     workflow._automaticPeakAngles = lambda peak: np.zeros(6)
     workflow._recalculateAutomaticUFromReflections = lambda: updates.append(refs.copy())
-    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d", lambda _, peak, **kw: peak)
+    def refine(_scan, candidate, **kwargs):
+        """Supply a significant peak so the test reaches the commit checkpoint."""
+        return autoBraggSearch.RefinedPeak(
+            candidate, candidate.xy, candidate.imageno, 0., 100.,
+            evidence=autoBraggSearch.RockingEvidence(100, 0, 100., 1e-30, 1e-20),
+        )
+
+    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d", refine)
     with pytest.raises(CancelledError):
         workflow.autoAddCalculatedBraggReflections(
             2, status_callback=status, intensity_ratio_check=False,

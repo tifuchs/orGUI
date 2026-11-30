@@ -69,7 +69,10 @@ def _gui(scan, detector, ub=None, mu=0.01, chi=0.02, phi=-0.03):
 
 def _peak(imageno, xy):
     candidate = autoBraggSearch.ImageMaximum(imageno, np.asarray(xy), 100.0)
-    return autoBraggSearch.RefinedPeak(candidate, candidate.xy, imageno, 0.0, 100.0)
+    return autoBraggSearch.RefinedPeak(
+        candidate, candidate.xy, imageno, 0.0, 100.0,
+        evidence=autoBraggSearch.RockingEvidence(100, 0, 100., 1e-30, 1e-20),
+    )
 
 
 @pytest.mark.parametrize("excluded,sign,mode", [
@@ -430,6 +433,62 @@ def test_confirmation_refinement_starts_at_frame_arm_prediction(monkeypatch):
         gui.ubcalc.detectorCal.qRangeAtArm(*gui.getArmAngles(index))[1]
         for index in range(len(gui.fscan))
     )], rtol=1e-14)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_noise_cannot_confirm_seed_or_be_added_as_observed(monkeypatch, strict):
+    """Even a perfect F² and geometry match requires significant raw counts."""
+    gui, hkls, _positions, peaks = _indexed_peaks()
+    gui.background_image, gui.numberthreads = None, 1
+    workflow = AutoBraggWorkflow(gui)
+    workflow._automaticReflectionIntensity = lambda _hkl: 1.
+    monkeypatch.setattr(autoBraggSearch, "allowed_bragg_with_intensity",
+                        lambda *_: (hkls, np.ones(3), np.ones(3)))
+    monkeypatch.setattr(autoBraggSearch, "estimate_rocking_intensity",
+                        lambda _: {"intensity": 100.})
+    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d",
+                        lambda _scan, candidate, **kw: peaks[candidate.imageno])
+    seed = autoBraggSearch.UBSeed(np.eye(3), hkls[0], peaks[0], 0., 0.)
+    for peak in peaks[1:]:
+        peak.evidence = autoBraggSearch.RockingEvidence(1, 0, 1., .25, 1.)
+    assert workflow._confirmAutomaticBraggSeed(
+        seed, max_q=10., intensity_ratio_check=strict,
+    ) is None
+    assert workflow._addAutomaticObservedReflections(
+        peaks, seed, {"peak": peaks[1], "hkl": hkls[1]}, 1e-7,
+        intensity_ratio_check=strict,
+    ) == 0
+    assert not gui.reflectionSel.reflections
+
+
+def test_calculated_add_checks_counts_before_updating_u():
+    """A noise-only prediction leaves another intersection of the HKL eligible."""
+    gui, hkls, _positions, _peaks = _indexed_peaks()
+    scan = SimulationScan((12, 12), -1.2, 1.2, 25)
+    gui.fscan = scan
+    scan.images[:] = 1.
+    scan.images[6, 6, 6] += 1
+    scan.images[18, 6, 6] += 100
+    gui.background_image, gui.numberthreads = None, 1
+    gui.get_detector_mask = lambda: np.zeros((12, 12), bool)
+    gui.excludedImagesDialog = SimpleNamespace(getData=lambda: [])
+    gui.reflectionSel.getBraggCandidates = lambda **kw: [
+        SimpleNamespace(hkl=hkls[1], xy=np.array([6., 6.]), imageno=i)
+        for i in (6, 18)
+    ]
+    gui.ubcalc.getReflectionMismatch = lambda *_: {
+        "angle_mismatch": [0.], "norm_mismatch": [0.],
+    }
+    workflow = AutoBraggWorkflow(gui)
+    workflow._automaticPeakAngles = lambda _: np.zeros(6)
+    updates = []
+    workflow._recalculateAutomaticUFromReflections = lambda: updates.append(
+        gui.reflectionSel.reflections[-1].imageno
+    )
+    assert workflow.autoAddCalculatedBraggReflections(
+        1, axis_half_width=.5, roi_size=(6, 6), fine_roi_size=(2, 2),
+    ) == 1
+    assert updates == [18]
 
 
 def test_confirmation_checks_predicted_and_refined_horizon(monkeypatch):

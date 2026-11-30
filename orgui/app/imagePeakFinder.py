@@ -103,6 +103,18 @@ def calc_image_range(fscan, axis_range, **kargs):
     imgmax = np.zeros_like(image.img, dtype=np.float64)
     rocking_curve = np.full(len(list(range(idx_min, idx_max + 1))), np.nan, dtype=float)
     rocking_axis = fscan.axis[idx_min : idx_max + 1]
+    raw_counts = None
+    if "count_roi" in kargs:
+        # A fixed aperture at the original candidate, independent of either COM.
+        xy, size = kargs["count_roi"]
+        center = np.rint(xy).astype(int)[::-1]
+        start = center - np.asarray(size) // 2
+        stop = np.minimum(start + size, image.img.shape)
+        region = tuple(slice(a, b) for a, b in zip(np.maximum(0, start), stop))
+        mask = kargs.get("mask")
+        usable = () if mask is None else ~np.asarray(mask[region], dtype=bool)
+        raw_counts = np.full(rocking_curve.shape, np.nan)
+        on_detector = np.all((center >= 0) & (center < image.img.shape))
     lock = threading.Lock()
 
     with concurrent.futures.ThreadPoolExecutor(
@@ -112,6 +124,11 @@ def calc_image_range(fscan, axis_range, **kargs):
             if imgno in excluded_images:  # skip if excluded
                 return imgno
             image = fscan.get_raw_img(imgno)  # here speedup during file read
+            if raw_counts is not None and on_detector:
+                pixels = image.img[region][usable]
+                if (pixels.size and np.all(np.isfinite(pixels))
+                        and np.all(pixels >= 0) and np.all(pixels == np.floor(pixels))):
+                    raw_counts[idx] = pixels.sum(dtype=np.float64)
             img = image.img.astype(np.float64, order="C", copy=False)
             background = None
             if background_image is not None and background_image.shape == img.shape:
@@ -164,6 +181,8 @@ def calc_image_range(fscan, axis_range, **kargs):
         "sum": imgsum,
         "rocking_curve": rocking_curve,
         "rocking_axis": rocking_axis,
+        "raw_counts": raw_counts,
+        "first_frame": idx_min,
     }
 
 
@@ -184,6 +203,10 @@ def find_COM_Image(xy_start, xsize, ysize, fscan, axis_range, **kargs):
         If ``True``, include ``rocking_curve`` and ``rocking_axis`` in the
         returned dictionary. The curve is the ROI-summed trace already
         calculated during the search.
+    :param tuple count_roi:
+        Optional fixed aperture given as ((x, y), (height, width)) in pixels.
+        Return its raw masked photon sums per frame, the first frame index,
+        and the detector pixel count for automatic peak significance testing.
     :param numpy.ndarray background_image:
         Optional static detector background image subtracted from scan images
         when its shape matches the detector image shape.
@@ -233,6 +256,9 @@ def find_COM_Image(xy_start, xsize, ysize, fscan, axis_range, **kargs):
     axis_peak = images["rocking_axis"][peak_idx]
 
     result = {"xy": yxcenter[::-1], "axis_com": axis_com, "axis_peak": axis_peak}
+    if "count_roi" in kargs:
+        result.update(raw_counts=images["raw_counts"],
+                      first_frame=images["first_frame"], detector_pixels=img_max.size)
     if return_rocking_curve:
         result["rocking_curve"] = images["rocking_curve"]
         result["rocking_axis"] = images["rocking_axis"]

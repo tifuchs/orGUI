@@ -38,6 +38,38 @@ from . import autoBraggSearch
 logger = logging.getLogger(__name__)
 
 
+def _count_options(options):
+    alpha = float(options.get("peak_alpha", autoBraggSearch.DEFAULT_PEAK_ALPHA))
+    width = options.get("peak_half_width", 1)
+    if not 0 < alpha < 1:
+        raise ValueError("peak_alpha must be a probability between zero and one")
+    if not isinstance(width, (int, np.integer)) or width < 0:
+        raise ValueError("peak_half_width must be a nonnegative integer in frames")
+    return alpha, width
+
+
+def _significant_peak(peak, alpha, status_callback):
+    evidence = peak.evidence
+    accepted = evidence is not None and evidence.scan_p <= alpha
+    if evidence is None:
+        reason = ("count test unavailable (requires raw counts, valid exposure "
+                  "and sidebands on both sides; check coarse rocking width)")
+    else:
+        reason = (f"on/off={evidence.on}/{evidence.off}, excess={evidence.excess:.4g} "
+                  f"counts, local p={evidence.local_p:.3g}, "
+                  f"scan p={evidence.scan_p:.3g} (limit {alpha:.3g})")
+    message = f"Rocking test at candidate image {peak.candidate.imageno}: {reason}."
+    if status_callback is not None:
+        event = "peak_significance" if accepted else "rejected"
+        status_callback(event, message=message)
+    logger.info(message)
+    return accepted
+
+
+def _same_peak(first, second):
+    return first.imageno == second.imageno and np.linalg.norm(first.xy - second.xy) < 2
+
+
 def _horizon_filter(exclude_horizon):
     """Return a predicate on surface-frame gamma (rad), or None for both sides."""
     if exclude_horizon == "none":
@@ -168,6 +200,10 @@ class AutoBraggWorkflow:
         :param int max_candidates:
             Maximum number of streamed candidates to validate before giving up.
             Defaults to no explicit limit.
+        :param float peak_alpha:
+            Maximum scan-adjusted Poisson p-value (default 0.01).
+        :param int peak_half_width:
+            Signal half-width about the candidate frame (default one frame).
         :param float qnorm_tolerance:
             Allowed Q-norm mismatch in Angstrom^-1 when matching Bragg
             reflections. Defaults to ``0.05``.
@@ -200,6 +236,7 @@ class AutoBraggWorkflow:
 
     def _findBraggReference(self, resources, **kwargs):
         self._checkpoint()
+        peak_alpha, peak_half_width = _count_options(kwargs)
         if self.fscan is None:
             raise ValueError("No scan loaded")
         gamma_allowed = _horizon_filter(kwargs.get("exclude_horizon", "none"))
@@ -540,10 +577,12 @@ class AutoBraggWorkflow:
                     ),
                     max_reflections=kwargs.get("confirmation_reflections", 12),
                     gamma_allowed=gamma_allowed,
-                    intensity_ratio_check=kwargs.get("intensity_ratio_check", True),
-                    prominence_threshold=kwargs.get(
-                        "confirmation_prominence_threshold", 6.0
+                    intensity_ratio_check=kwargs.get("intensity_ratio_check", False),
+                    intensity_ratio_tolerance=kwargs.get(
+                        "intensity_ratio_tolerance", 0.5
                     ),
+                    peak_alpha=peak_alpha,
+                    peak_half_width=peak_half_width,
                     status_callback=status_callback,
                 )
                 if confirmation is not None:
@@ -556,9 +595,9 @@ class AutoBraggWorkflow:
                         )
                     else:
                         intensity_message = (
-                            "prominence z seed/confirmation={:.3g}/{:.3g}".format(
-                                confirmation["seed_prominence_z"],
-                                confirmation["confirmation_prominence_z"],
+                            "scan p seed/confirmation={:.3g}/{:.3g}".format(
+                                peak.evidence.scan_p,
+                                confirmation["peak"].evidence.scan_p,
                             )
                         )
                     angle_errors = confirmation.get("angle_errors_deg")
@@ -609,7 +648,11 @@ class AutoBraggWorkflow:
                     confirmation,
                     q_tolerance=extra_q_tolerance,
                     score_tolerance_deg=2.0,
-                    intensity_ratio_check=kwargs.get("intensity_ratio_check", True),
+                    intensity_ratio_check=kwargs.get("intensity_ratio_check", False),
+                    intensity_ratio_tolerance=kwargs.get(
+                        "intensity_ratio_tolerance", 0.5
+                    ),
+                    peak_alpha=peak_alpha,
                     status_callback=status_callback,
                 )
             finally:
@@ -696,6 +739,7 @@ class AutoBraggWorkflow:
                     self.fscan,
                     maximum,
                     axis_half_width=axis_half_width,
+                    peak_half_width=peak_half_width,
                     roi_size=roi_size,
                     fine_axis_half_width=fine_axis_half_width,
                     fine_roi_size=fine_roi_size,
@@ -753,6 +797,8 @@ class AutoBraggWorkflow:
                     f"xy=({peak.xy[0]:.2f}, {peak.xy[1]:.2f})"
                 ),
             )
+            if not _significant_peak(peak, peak_alpha, status_callback):
+                continue
             refined_peaks.append(peak)
             if (
                 not scale_revalidation_done
@@ -1140,9 +1186,10 @@ class AutoBraggWorkflow:
         confirmation,
         q_tolerance,
         score_tolerance_deg=2.0,
-        intensity_ratio_check=True,
+        intensity_ratio_check=False,
         intensity_ratio_tolerance=0.5,
         status_callback=None,
+        peak_alpha=autoBraggSearch.DEFAULT_PEAK_ALPHA,
     ):
         """Add already-observed peaks that match the confirmed UB matrix.
 
@@ -1191,21 +1238,17 @@ class AutoBraggWorkflow:
                 ):
                     intensity_scale.append(ref_intensity["intensity"] / ref_f2)
 
-        def is_same_peak(peak_a, peak_b):
-            return (
-                peak_a.imageno == peak_b.imageno
-                and np.linalg.norm(peak_a.xy - peak_b.xy) < 2.0
-            )
-
         added = 0
         tested_peaks = []
         for peak in peaks:
             self._checkpoint()
-            if any(is_same_peak(peak, existing) for existing in accepted):
+            if any(_same_peak(peak, existing) for existing in accepted):
                 continue
-            if any(is_same_peak(peak, existing) for existing in tested_peaks):
+            if any(_same_peak(peak, existing) for existing in tested_peaks):
                 continue
             tested_peaks.append(peak)
+            if not _significant_peak(peak, peak_alpha, status_callback):
+                continue
             angles = self._automaticPeakAngles(peak)
             try:
                 h, k, l = self.ubcalc.angles.anglesToHkl(*angles)  # noqa: E741
@@ -1423,7 +1466,8 @@ class AutoBraggWorkflow:
             ),
         )
         score_tolerance_deg = kwargs.get("additional_score_tolerance_deg", 2.0)
-        intensity_ratio_check = kwargs.get("intensity_ratio_check", True)
+        peak_alpha, peak_half_width = _count_options(kwargs)
+        intensity_ratio_check = kwargs.get("intensity_ratio_check", False)
         intensity_ratio_tolerance = kwargs.get("intensity_ratio_tolerance", 0.5)
         axis_half_width = kwargs.get("axis_half_width", 1.0)
         fine_axis_half_width = kwargs.get("fine_axis_half_width", 0.4)
@@ -1525,6 +1569,7 @@ class AutoBraggWorkflow:
                         self.fscan,
                         maximum,
                         axis_half_width=axis_half_width,
+                        peak_half_width=peak_half_width,
                         roi_size=roi_size,
                         fine_axis_half_width=fine_axis_half_width,
                         fine_roi_size=fine_roi_size,
@@ -1629,6 +1674,10 @@ class AutoBraggWorkflow:
                     continue
 
                 scale_message = ""
+                if not _significant_peak(peak, peak_alpha, status_callback):
+                    rejected += 1
+                    attempted_hkls.discard(key)
+                    continue
                 observed_scale = None
                 if intensity_ratio_check:
                     intensity = autoBraggSearch.estimate_rocking_intensity(peak)
@@ -1720,10 +1769,11 @@ class AutoBraggWorkflow:
         max_reflections=12,
         status_callback=None,
         intensity_ratio_tolerance=0.5,
-        intensity_ratio_check=True,
-        prominence_threshold=6.0,
+        intensity_ratio_check=False,
         gamma_allowed=None,
         angle_limits=None,
+        peak_alpha=autoBraggSearch.DEFAULT_PEAK_ALPHA,
+        peak_half_width=1,
     ):
         """Confirm an automatic seed by finding another predicted Bragg peak.
 
@@ -1748,8 +1798,12 @@ class AutoBraggWorkflow:
         hkls, _intensity, _norms = autoBraggSearch.allowed_bragg_with_intensity(
             self.ubcalc.crystal, max_q
         )
-        seed_intensity = autoBraggSearch.estimate_rocking_intensity(seed.peak)
-        seed_f2 = self._automaticReflectionIntensity(seed.hkl)
+        if seed.peak.evidence is None or seed.peak.evidence.scan_p > peak_alpha:
+            return None
+        seed_intensity = seed_f2 = None
+        if intensity_ratio_check:
+            seed_intensity = autoBraggSearch.estimate_rocking_intensity(seed.peak)
+            seed_f2 = self._automaticReflectionIntensity(seed.hkl)
         previous_u = np.asarray(self.ubcalc.ubCal.getU()).copy()
         try:
             self.ubcalc.ubCal.setU(seed.U)
@@ -1784,6 +1838,7 @@ class AutoBraggWorkflow:
                             self.fscan,
                             candidate,
                             axis_half_width=axis_half_width,
+                            peak_half_width=peak_half_width,
                             roi_size=roi_size,
                             fine_axis_half_width=fine_axis_half_width,
                             fine_roi_size=fine_roi_size,
@@ -1821,21 +1876,20 @@ class AutoBraggWorkflow:
                             and image_error <= image_tolerance
                         )
                     if accepted_position:
-                        confirm_intensity = autoBraggSearch.estimate_rocking_intensity(
-                            peak
-                        )
-                        confirm_f2 = self._automaticReflectionIntensity(hkl)
+                        if _same_peak(seed.peak, peak):
+                            continue
+                        if not _significant_peak(peak, peak_alpha, status_callback):
+                            continue
+                        confirm_intensity = None
                         intensity_ok = True
                         observed_ratio = np.nan
                         predicted_ratio = np.nan
                         ratio_error = np.nan
-                        seed_prominence = np.nan
-                        confirm_prominence = np.nan
-                        if seed_intensity is not None:
-                            seed_prominence = seed_intensity["prominence_z"]
-                        if confirm_intensity is not None:
-                            confirm_prominence = confirm_intensity["prominence_z"]
                         if intensity_ratio_check:
+                            confirm_intensity = (
+                                autoBraggSearch.estimate_rocking_intensity(peak)
+                            )
+                            confirm_f2 = self._automaticReflectionIntensity(hkl)
                             if (
                                 seed_intensity is not None
                                 and confirm_intensity is not None
@@ -1856,26 +1910,16 @@ class AutoBraggWorkflow:
                                 intensity_ok = ratio_error <= intensity_ratio_tolerance
                             else:
                                 intensity_ok = False
-                        else:
-                            intensity_ok = (
-                                np.isfinite(seed_prominence)
-                                and np.isfinite(confirm_prominence)
-                                and seed_prominence >= prominence_threshold
-                                and confirm_prominence >= prominence_threshold
-                            )
                         if not intensity_ok:
                             logger.debug(
                                 "Reject confirmation hkl=%s for seed hkl=%s "
                                 "because intensity check failed. observed=%s "
-                                "predicted=%s relerr=%s seed_prominence=%s "
-                                "confirm_prominence=%s",
+                                "predicted=%s relerr=%s",
                                 hkl,
                                 seed.hkl,
                                 observed_ratio,
                                 predicted_ratio,
                                 ratio_error,
-                                seed_prominence,
-                                confirm_prominence,
                             )
                             continue
                         return {
@@ -1892,8 +1936,6 @@ class AutoBraggWorkflow:
                             "observed_intensity_ratio": observed_ratio,
                             "predicted_intensity_ratio": predicted_ratio,
                             "intensity_ratio_error": ratio_error,
-                            "seed_prominence_z": seed_prominence,
-                            "confirmation_prominence_z": confirm_prominence,
                         }
                 tested += 1
                 if status_callback is not None:

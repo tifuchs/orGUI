@@ -9,6 +9,7 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- Automatic UB assignments require a significant rocking peak in raw photon counts. The Bragg options dialog sets the false-positive limit and signal window width. Matching the calculated structure-factor intensity ratio is now opt-in.
 - Automatic UB search and calculated Bragg reflection addition can exclude peaks above or below the sample horizon using surface-frame gamma.
 - Automatic Bragg options now express detector and rocking tolerances in degrees and use one multiplier for broader UB retries. Manual retry limits, Q-scale estimation and refinement windows are available under Advanced settings. The status dialog can abort a running search and retain reflections already accepted.
 - CTR measurement schema 4 publishes correction-named ROI counters, their one-sigma errors and the applied divisors under each measurement. Scripts reading ``ctr_curve_v3`` should use ``structure_factor_input`` and the result's normalization and illumination groups. New rocking data require a v4 reader. The stored counters are renamed: ``croibg``, ``ctr_croibg`` and ``croibg_bgimg`` are now written under names that list their applied operations, for example ``croibg_ps``, ``croibg_p`` and ``croibg_bgimg_ps``, and each dataset's ``applied_corrections`` attribute states the corrections. Unsuffixed names occur only in files written by earlier versions.
