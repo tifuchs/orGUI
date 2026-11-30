@@ -137,7 +137,8 @@ def _row_fields(context, entry, xy, center, original):
 
 
 def _preview(context, result_name, row, frames, axis, signal, error):
-    if len(context.integrdataPlot.getAllCurves()) >= 30:
+    if (not getattr(context, "auto_plot_rocking", True)
+            or len(context.integrdataPlot.getAllCurves()) >= 30):
         return
     valid = np.isfinite(signal)
     if not valid.any() or not np.ptp(signal[valid]) > 0:

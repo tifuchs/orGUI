@@ -535,6 +535,12 @@ class orGUI(qt.QMainWindow):
         self.showMachineParamsAct.setChecked(False)
         self.showMachineParamsAct.toggled.connect(self._onPlotMachineParams)
 
+        self.autoPlotRockingAct = view_menu.addAction(
+            "Automatically plot rocking scans"
+        )
+        self.autoPlotRockingAct.setCheckable(True)
+        self.autoPlotRockingAct.setChecked(True)
+
         view_menu.addSeparator()
 
         view_menu.addAction(roicountAct)
@@ -1234,6 +1240,7 @@ ub : gui for UB matrix and angle calculations
             numberthreads=self.numberthreads,
             owner=self,
             integrdataPlot=scan_integration._PlotBudget(self.integrdataPlot),
+            auto_plot_rocking=self.autoPlotRockingAct.isChecked(),
             getMuOm=angles,
             getArmAngles=lambda: arms,
             getROIloc=lambda: self.getROIloc(include_external_exit=True),

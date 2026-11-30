@@ -118,6 +118,56 @@ def test_monoclinic_cif_tensor_uses_crystallographic_metric(tmp_path):
     assert sites[0].iDW == pytest.approx(8 * np.pi**2 * 0.02)
 
 
+def _beta_text(text, u_row, beta_row):
+    """Replace the aniso U loop by a beta_ij loop (ICSD export style)."""
+    text = text.replace("_atom_site_aniso_U_", "_atom_site_aniso_beta_")
+    return text.replace("O1 " + u_row, "O1 " + beta_row)
+
+
+@pytest.mark.parametrize("angle", [90, 120])
+def test_cif_aniso_beta_matches_equivalent_u(tmp_path, angle):
+    """beta_ij = 2 pi^2 a*_i a*_j U_ij gives the same Cartesian tensor as U_ij."""
+    u_row = "0.01 0.02 0.03 0.002 0.003 0.004"
+    text = _cif(tmp_path).read_text()
+    if angle != 90:
+        text = text.replace("_cell_angle_beta 90", f"_cell_angle_beta {angle}")
+        text = text.replace("'P 1 21 1'", "'P 1'").replace("'-x,y+1/2,-z'\n", "")
+    text = text.replace("0.015(1) Uani", "? Uani")
+    reference = symmetry.structure_from_cif(_cif(tmp_path, text))
+    star = np.asarray(reference.lattice.reciprocal_lattice_crystallographic.abc)
+    u = np.array([0.01, 0.02, 0.03, 0.002, 0.003, 0.004])
+    pairs = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+    beta = [2 * np.pi**2 * star[i] * star[j] * u[k] for k, (i, j) in enumerate(pairs)]
+    beta_row = " ".join(f"{value:.12g}" for value in beta)
+    path = _cif(tmp_path, _beta_text(text, u_row, beta_row))
+    seed = symmetry.structure_from_cif(path)
+    np.testing.assert_allclose(
+        seed.site_properties["U_cart"],
+        reference.site_properties["U_cart"],
+        rtol=1e-9,
+        atol=1e-14,
+    )
+    assert all(seed.site_properties["displacement_anisotropic"])
+    assert seed.site_properties["B_iso"] == [None] * len(seed)
+
+
+def test_cif_aniso_beta_inconsistent_with_u_fails(tmp_path):
+    """Two published forms of one tensor must agree; no form silently wins."""
+    text = _cif(tmp_path).read_text()
+    components = ("11", "22", "33", "12", "13", "23")
+    text = text.replace(
+        "_atom_site_aniso_U_23\n",
+        "_atom_site_aniso_U_23\n"
+        + "".join(f"_atom_site_aniso_beta_{ij}\n" for ij in components),
+    )
+    text = text.replace(
+        "O1 0.01 0.02 0.03 0.002 0.003 0.004",
+        "O1 0.01 0.02 0.03 0.002 0.003 0.004 0.01 0.01 0.01 0 0 0",
+    )
+    with pytest.raises(ValueError, match="Inconsistent anisotropic"):
+        symmetry.structure_from_cif(_cif(tmp_path, text))
+
+
 def test_cif_tensor_inconsistent_with_site_symmetry_fails(tmp_path):
     """Do not select an arbitrary rotation for a non-invariant special-site ADP."""
     path = _cif(tmp_path)
