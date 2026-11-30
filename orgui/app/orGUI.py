@@ -2106,8 +2106,11 @@ ub : gui for UB matrix and angle calculations
                 dialog.compression_override
             )
 
-    def calcBraggRefl(self):
+    def calcBraggRefl(self, *, check_cancelled=None):
         """Calculate and display available Bragg reflections for the scan.
+
+        :param callable check_cancelled:
+            Optional calling-thread checkpoint for automatic search.
 
         .. note::
            CLI-capable for ``th`` scans, but it updates GUI reflection state.
@@ -2130,10 +2133,12 @@ ub : gui for UB matrix and angle calculations
                 # Enumerate before detector visibility filtering: a reflection
                 # outside the calibration image can enter a moving detector.
                 arm_groups = self.armFrameGroups()
-                max_q = max(
-                    dc.qRangeAtArm(gamma_arm, delta_arm)[1]
-                    for _selection, gamma_arm, delta_arm in arm_groups
-                )
+                upper_bounds = []
+                for _selection, gamma_arm, delta_arm in arm_groups:
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    upper_bounds.append(dc.qRangeAtArm(gamma_arm, delta_arm)[1])
+                max_q = max(upper_bounds)
                 hkls, angles = rn.anglesAllowedReflections_G(
                     xtal, None, mu, max_q, ub=ub, chi=chi, phi=phi,
                     mirror="both", negative=True,
@@ -2141,14 +2146,18 @@ ub : gui for UB matrix and angle calculations
                 in_scan = (angles[:, 3] > ommin) & (angles[:, 3] < ommax)
                 hkls, angles = hkls[in_scan], angles[in_scan]
                 yx = np.empty((len(angles), 2), dtype=float)
-                image_indices = np.array([
-                    self.axisToImageNo(-np.rad2deg(pos[3])) for pos in angles
-                ], dtype=np.int64)
+                image_indices = np.empty(len(angles), dtype=np.int64)
+                for i, pos in enumerate(angles):
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    image_indices[i] = self.axisToImageNo(-np.rad2deg(pos[3]))
                 frame_groups = np.empty(len(self.fscan), dtype=np.int64)
                 for group, (selection, _gamma, _delta) in enumerate(arm_groups):
                     frame_groups[selection] = group
                 candidate_groups = frame_groups[image_indices]
                 for group in np.unique(candidate_groups):
+                    if check_cancelled is not None:
+                        check_cancelled()
                     _selection, gamma_arm, delta_arm = arm_groups[group]
                     selected = candidate_groups == group
                     pos = angles[selected]
@@ -2163,6 +2172,8 @@ ub : gui for UB matrix and angle calculations
                     hkls[on_detector], yx[on_detector], angles[on_detector]
                 )
                 self.reflectionSel.setBraggReflections(hkls, yx, angles)
+            except concurrent.futures.CancelledError:
+                raise
             except Exception:
                 logger.exception(
                     "Cannot calculate Bragg reflections",
@@ -2178,11 +2189,22 @@ ub : gui for UB matrix and angle calculations
                 # qt.QMessageBox.critical(self,"Cannot calculate Bragg reflections", "Cannot calculate Bragg reflections:\n%s" % traceback.format_exc())  # noqa: E501
 
     def autoFindBraggReference(self, **kwargs):
-        """Search the active scan for a Bragg peak and seed the UB matrix."""
+        """Search the active scan for a Bragg peak and seed the UB matrix.
+
+        :param callable check_cancelled:
+            Optional caller-thread callback that raises
+            :class:`concurrent.futures.CancelledError` to stop the search.
+        """
         return autoBraggWorkflow.auto_find_bragg_reference(self, **kwargs)
 
     def autoAddCalculatedBraggReflections(self, count, **kwargs):
-        """Validate and add calculated Bragg reflections from the current UB."""
+        """Validate and add calculated Bragg reflections from the current UB.
+
+        :param callable check_cancelled:
+            Optional caller-thread callback that raises
+            :class:`concurrent.futures.CancelledError` to stop adding reflections.
+            Previously accepted reflections retain their recalculated U.
+        """
         return autoBraggWorkflow.auto_add_calculated_bragg_reflections(
             self, count, **kwargs
         )

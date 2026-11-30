@@ -81,6 +81,7 @@ def calc_image_range(fscan, axis_range, **kargs):
     max_workers = kargs.get("max_workers", 1)
     excluded_images = kargs.get("excluded_images", [])
     background_image = kargs.get("background_image", None)
+    check_cancelled = kargs.get("check_cancelled")
 
     idx_1 = np.argmin(np.abs(fscan.axis - axis_range[0]))
     idx_2 = np.argmin(np.abs(fscan.axis - axis_range[1]))
@@ -93,6 +94,8 @@ def calc_image_range(fscan, axis_range, **kargs):
     idx_min = max(0, idx_min)
     idx_max = min(idx_max, len(fscan) - 1)
 
+    if check_cancelled is not None:
+        check_cancelled()
     image = fscan.get_raw_img(0)
     # global imgsum
     # global imgmax
@@ -105,8 +108,6 @@ def calc_image_range(fscan, axis_range, **kargs):
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=max_workers
     ) as executor:  # speedup only for the file reads
-        futures = {}
-
         def readfile_max(idx, imgno):
             if imgno in excluded_images:  # skip if excluded
                 return imgno
@@ -137,14 +138,27 @@ def calc_image_range(fscan, axis_range, **kargs):
 
             return imgno
 
-        for j, i in enumerate(range(idx_min, idx_max + 1)):
-            futures[executor.submit(readfile_max, j, i)] = i
-
-        for f in concurrent.futures.as_completed(futures):
-            try:
-                f.result()
-            except Exception:
-                logger.warning("Cannot read image.", exc_info=True)
+        # Limit outstanding reads for cancellable searches so abort never has
+        # to drain an entire rocking window. Callbacks run on the caller thread.
+        limit = idx_max - idx_min + 1 if check_cancelled is None else (max_workers or 1)
+        pending = set()
+        next_image = idx_min
+        while next_image <= idx_max or pending:
+            if check_cancelled is not None:
+                check_cancelled()
+            while next_image <= idx_max and len(pending) < limit:
+                future = executor.submit(readfile_max, next_image - idx_min, next_image)
+                pending.add(future)
+                next_image += 1
+            done, pending = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED,
+                timeout=0.05 if check_cancelled is not None else None,
+            )
+            for future in done:
+                try:
+                    future.result()
+                except Exception:
+                    logger.warning("Cannot read image.", exc_info=True)
     return {
         "max": imgmax,
         "sum": imgsum,

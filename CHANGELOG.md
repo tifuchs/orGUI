@@ -7,6 +7,13 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Automatic UB search and calculated Bragg reflection addition can exclude
+  peaks above or below the sample horizon using surface-frame gamma.
+- Automatic Bragg options now express detector and rocking tolerances in
+  degrees and use one multiplier for broader UB retries. Manual retry limits,
+  Q-scale estimation and refinement windows are available under Advanced
+  settings. The status dialog can abort a running search and retain reflections
+  already accepted.
 - CTR measurement schema 4 publishes correction-named ROI counters, their
   one-sigma errors and the applied divisors under each measurement. Scripts
   reading `ctr_curve_v3` should use `structure_factor_input` and the result's

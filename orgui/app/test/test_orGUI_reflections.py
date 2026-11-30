@@ -202,66 +202,64 @@ def reflection_dict(xy_1, xy_2):
     }
 
 
-def test_auto_bragg_options_dialog_groups_follow_workflow_order():
+def test_auto_bragg_options_show_shared_controls_and_contextual_advanced_fields():
+    """Basic controls apply until matching and retry overrides are entered."""
     app = qt.QApplication.instance() or qt.QApplication([])
-    dialog = AutoBraggOptionsDialog()
-
-    group_titles = []
-    for index in range(dialog.layout().count()):
-        widget = dialog.layout().itemAt(index).widget()
-        if widget is not None and hasattr(widget, "title"):
-            title = widget.title()
-            if title:
-                group_titles.append(title)
-
-    assert group_titles == [
-        "1. Find and assign first Bragg peak",
-        "2. Confirm trial UB with second peak",
-        "3. Broaden matching if early candidates fail",
-        "4. Estimate Q-scale during broad retry",
-        "5. Refine each candidate peak",
-        "6. Validate intensities",
-    ]
-
+    selector = qt.QWidget()
+    selector.orparent = SimpleNamespace(fscan=SimpleNamespace(axisname="mu"))
+    dialog = AutoBraggOptionsDialog(selector)
+    dialog.show()
+    assert dialog.advancedTabs.isHidden()
+    assert "mu" in dialog.rockingLabel.text()
     options = dialog.get_options()
-    assert set(options) == {
-        "hkl_candidate_mode",
-        "qnorm_tolerance",
-        "assignment_pixel_tolerance",
-        "confirmation_pixel_tolerance",
-        "confirmation_image_tolerance",
-        "adaptive_after_candidates",
-        "adaptive_qnorm_tolerance",
-        "adaptive_assignment_pixel_tolerance",
-        "adaptive_confirmation_pixel_tolerance",
-        "adaptive_confirmation_image_tolerance",
-        "adaptive_scale_detector_filter",
-        "adaptive_scale_detector_fraction",
-        "adaptive_scale_outlier_q_tolerance",
-        "adaptive_scale_outlier_angle_fraction",
-        "axis_half_width",
-        "fine_axis_half_width",
-        "roi_size",
-        "fine_roi_size",
-        "assignment_reflections",
-        "max_seed_hypotheses",
-        "confirmation_reflections",
-        "intensity_ratio_check",
-        "confirmation_prominence_threshold",
-    }
     assert options["hkl_candidate_mode"] == "detector_position"
+    assert options["exclude_horizon"] == "none"
     assert options["qnorm_tolerance"] == pytest.approx(0.05)
-    assert options["assignment_pixel_tolerance"] == pytest.approx(30.0)
-    assert options["confirmation_pixel_tolerance"] == pytest.approx(8.0)
-    assert options["confirmation_image_tolerance"] == 3
+    assert options["confirmation_angle_tolerances_deg"] == pytest.approx((.1, .1, .3))
+    assert options["assignment_angle_tolerances_deg"] == pytest.approx((.4, .4, .3))
+    assert options["adaptive_confirmation_angle_tolerances_deg"] == pytest.approx(
+        (.3, .3, .9)
+    )
+    assert options["additional_q_tolerance"] == pytest.approx(.25)
+    assert options["adaptive_after_candidates"] == 5
     assert options["roi_size"] == (80, 80)
     assert options["fine_roi_size"] == (40, 40)
-    assert options["assignment_reflections"] == 40
-    assert options["max_seed_hypotheses"] == 12
-    assert options["confirmation_reflections"] == 12
-    assert options["intensity_ratio_check"] is True
-    app.processEvents()
+    for index, excluded in enumerate(("below", "above"), start=1):
+        dialog.sampleHorizon.setCurrentIndex(index)
+        assert dialog.get_options()["exclude_horizon"] == excluded
+
+    dialog.advancedButton.click()
+    assert dialog.advancedTabs.isVisible()
+    assert dialog.assignmentReflections.isVisible()
+    assert dialog.maxSeedHypotheses.isHidden()
+    assert dialog.confirmationProminenceThreshold.isHidden()
+    dialog.intensityRatioCheck.setChecked(False)
+    assert dialog.confirmationProminenceThreshold.isVisible()
+    dialog.hklMode.setCurrentIndex(1)
+    assert dialog.assignmentReflections.isHidden()
+    assert dialog.maxSeedHypotheses.isVisible()
+    assert dialog.adaptiveScaleDetectorFilter.isHidden()
+
+    dialog.detectorTolerance.setValue(.2)
+    dialog.deltaTolerance.setValue(.12)
+    dialog.retryMultiplier.setValue(2.)
+    dialog.retryAssignmentGamma.setValue(.72)
+    dialog.retryRocking.setValue(.4)
+    dialog.adaptiveQnormTolerance.setValue(.5)
+    dialog.advancedButton.click()
+    options = dialog.get_options()
+    assert options["confirmation_angle_tolerances_deg"] == pytest.approx((.12, .2, .3))
+    assert options["adaptive_confirmation_angle_tolerances_deg"] == pytest.approx(
+        (.24, .4, .4)
+    )
+    assert options["adaptive_assignment_angle_tolerances_deg"] == pytest.approx(
+        (.96, .72, .4)
+    )
+    assert options["additional_q_tolerance"] == pytest.approx(.25)
+    dialog.qnormTolerance.setValue(.6)
+    assert dialog.get_options()["adaptive_qnorm_tolerance"] == pytest.approx(.6)
     dialog.close()
+    app.processEvents()
 
 
 def test_auto_bragg_add_calculated_error_initializes_status(monkeypatch):
@@ -458,6 +456,7 @@ def test_bragg_reflection_list_skips_stale_image_numbers(caplog):
     hkls = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     yx = np.array([[20.0, 10.0], [40.0, 30.0]])
     angles = np.zeros((2, 6))
+    angles[0, 2] = -0.1
     angles[0, 3] = np.deg2rad(-1.0)
     angles[1, 3] = np.deg2rad(-5.0)
 
@@ -467,6 +466,7 @@ def test_bragg_reflection_list_skips_stale_image_numbers(caplog):
     assert len(selector.reflBragg) == 1
     assert selector.reflBragg[0].hkl.tolist() == [1.0, 0.0, 0.0]
     assert selector.reflBragg[0].imageno == 1
+    assert selector.reflBragg[0].predicted_gamma == -0.1
     assert "Skipping Bragg reflection" in caplog.text
 
 

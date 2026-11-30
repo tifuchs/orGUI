@@ -23,6 +23,9 @@
 # ###########################################################################*/
 """Automatic UB seeding and reflection validation workflow."""
 
+from concurrent.futures import CancelledError
+from contextlib import ExitStack
+from functools import lru_cache
 import logging
 
 import numpy as np
@@ -35,6 +38,56 @@ from . import autoBraggSearch
 logger = logging.getLogger(__name__)
 
 
+def _horizon_filter(exclude_horizon):
+    """Return a predicate on surface-frame gamma (rad), or None for both sides."""
+    if exclude_horizon == "none":
+        return None
+    if exclude_horizon == "below":
+        return lambda gamma: gamma >= 0
+    if exclude_horizon == "above":
+        return lambda gamma: gamma <= 0
+    raise ValueError("exclude_horizon must be 'none', 'below', or 'above'")
+
+
+def _selectable_solutions(refldict, gamma_allowed):
+    """Yield in-scan detector solutions on the requested side of the horizon."""
+    for solution in (1, 2):
+        if not refldict.get(f"selectable_{solution}", False):
+            continue
+        if f"imageno_{solution}" not in refldict:
+            continue
+        if gamma_allowed is None or gamma_allowed(refldict[f"angles_{solution}"][2]):
+            yield solution
+
+
+def _angle_limits(options, stage, default=None):
+    """Return optional positive (delta, gamma, rocking) half-widths in degrees."""
+    key = f"{stage}_angle_tolerances_deg"
+    value = options.get(key, default)
+    if value is None:
+        return None
+    limits = np.asarray(value, dtype=float)
+    if limits.shape != (3,) or not np.all(np.isfinite(limits) & (limits > 0)):
+        raise ValueError(f"{key} requires three finite positive half-widths in degrees")
+    return limits
+
+
+def _peak_angle_errors(measured, predicted, axisname):
+    """Compare Vlieg angles in radians; return |Δδ|, |Δγ|, |Δrocking| in degrees."""
+    # The scan coordinate is mu = alpha or th = -omega. Absolute differences
+    # are sign-invariant, and the motor displacement retains its unwrapped span.
+    rocking_index = {"mu": 0, "th": 3}[axisname]
+    indices = [1, 2, rocking_index]
+    diff = np.asarray(measured, dtype=float)[indices] - np.asarray(predicted)[indices]
+    diff[0] = np.arctan2(np.sin(diff[0]), np.cos(diff[0]))
+    return np.abs(np.rad2deg(diff))
+
+
+def _angle_error_text(errors):
+    """Format detector and rocking residuals in degrees for the status dialog."""
+    return f"|Δδ|={errors[0]:.3g}°, |Δγ|={errors[1]:.3g}°, |Δrocking|={errors[2]:.3g}°"
+
+
 class AutoBraggWorkflow:
     """Run automatic Bragg/UB workflows against an existing ``orGUI`` window.
 
@@ -43,16 +96,53 @@ class AutoBraggWorkflow:
     supplied ``orGUI`` instance.
     """
 
-    def __init__(self, gui):
+    def __init__(self, gui, check_cancelled=None):
         """Create the workflow adapter.
 
         :param gui: Existing ``orGUI`` main-window instance.
+        :param callable check_cancelled:
+            Optional caller-thread checkpoint that raises
+            :class:`concurrent.futures.CancelledError` to abort.
         """
         self.gui = gui
+        self._cancel_callback = check_cancelled
+
+    def _checkpoint(self):
+        if self._cancel_callback is not None:
+            self._cancel_callback()
 
     def __getattr__(self, name):
         """Delegate unknown attributes to the wrapped ``orGUI`` instance."""
         return getattr(self.gui, name)
+
+    def _horizon_mask_resolver(self, gamma_allowed, detector_mask):
+        """Resolve a maximum-search mask from each frame's incidence and arm angles."""
+        detector = self.ubcalc.detectorCal
+        shape = detector.detector.shape
+        mu, _omega = self.getMuOm()
+        mu, gamma_arm, delta_arm = (
+            np.broadcast_to(angle, (len(self.fscan),))
+            for angle in (mu, *self.getArmAngles())
+        )
+
+        @lru_cache(maxsize=1)
+        def mask_at_angles(alpha, arm_gamma, arm_delta):
+            """Combine the detector mask with the excluded surface-gamma range."""
+            # Bound temporary geometry arrays on large area detectors.
+            mask = np.empty(shape, dtype=bool)
+            for start in range(0, shape[0], 64):
+                self._checkpoint()
+                block = mask[start:start + 64]
+                rows, cols = np.indices(block.shape)
+                gamma, _delta = detector.surfaceAnglesPoint(
+                    (rows + start).ravel(), cols.ravel(), alpha, arm_gamma, arm_delta
+                )
+                block[:] = ~gamma_allowed(gamma.reshape(block.shape))
+            if detector_mask is not None:
+                np.logical_or(mask, detector_mask, out=mask)
+            return mask
+
+        return lambda i: mask_at_angles(mu[i], gamma_arm[i], delta_arm[i])
 
     def autoFindBraggReference(self, **kwargs):
         """Search the active scan for a Bragg peak and seed the UB matrix.
@@ -81,6 +171,22 @@ class AutoBraggWorkflow:
         :param float qnorm_tolerance:
             Allowed Q-norm mismatch in Angstrom^-1 when matching Bragg
             reflections. Defaults to ``0.05``.
+        :param tuple confirmation_angle_tolerances_deg:
+            Optional positive ``(delta, gamma, rocking)`` half-widths in degrees.
+            Omission uses the original pixel and image tolerances.
+        :param tuple assignment_angle_tolerances_deg:
+            First-peak angular limits. By default the detector half-widths
+            are four times the confirmation limits. The rocking half-width
+            weights the first-peak ranking.
+        :param tuple adaptive_confirmation_angle_tolerances_deg:
+            Confirmation limits for a broadened search, in the same order
+            and units. Defaults to three times the confirmation limits.
+        :param tuple adaptive_assignment_angle_tolerances_deg:
+            First-peak limits for a broadened search, in the same order
+            and units. Defaults to three times the initial assignment limits.
+        :param str exclude_horizon:
+            Exclude reflections below (negative surface gamma) or above
+            (positive surface gamma) the sample horizon. Defaults to ``"none"``.
         :returns:
             Best UB seed, or ``None`` if no reliable seed was found.
         :rtype: orgui.app.autoBraggSearch.UBSeed or None
@@ -89,8 +195,14 @@ class AutoBraggWorkflow:
            CLI-capable when scan, mask, detector, and crystal state are already
            configured. The method updates the reference-reflection table and U.
         """
+        with ExitStack() as resources:
+            return self._findBraggReference(resources, **kwargs)
+
+    def _findBraggReference(self, resources, **kwargs):
+        self._checkpoint()
         if self.fscan is None:
             raise ValueError("No scan loaded")
+        gamma_allowed = _horizon_filter(kwargs.get("exclude_horizon", "none"))
         status_callback = kwargs.get("status_callback", None)
 
         def report(event, **fields):
@@ -126,6 +238,19 @@ class AutoBraggWorkflow:
         adaptive_confirmation_image_tolerance = kwargs.get(
             "adaptive_confirmation_image_tolerance",
             max(8, 2 * kwargs.get("confirmation_image_tolerance", 3)),
+        )
+        confirmation_limits = _angle_limits(kwargs, "confirmation")
+        assignment_limits = _angle_limits(
+            kwargs, "assignment",
+            None if confirmation_limits is None else confirmation_limits * [4, 4, 1],
+        )
+        retry_assignment_limits = _angle_limits(
+            kwargs, "adaptive_assignment",
+            None if assignment_limits is None else 3 * assignment_limits,
+        )
+        retry_confirmation_limits = _angle_limits(
+            kwargs, "adaptive_confirmation",
+            None if confirmation_limits is None else 3 * confirmation_limits,
         )
         adaptive_scale_detector_filter = kwargs.get(
             "adaptive_scale_detector_filter", True
@@ -195,6 +320,7 @@ class AutoBraggWorkflow:
         excluded_images = self.excludedImagesDialog.getData()
         self.ubcalc.crystal.setEnergy(self.ubcalc.ubCal.getEnergy() * 1e3)
         max_q = kwargs.get("max_q")
+        self._checkpoint()
         if max_q is None:
             # Peak indexing and confirmation must cover the detector's reach
             # over the scan, including Q beyond the calibration image.
@@ -253,6 +379,8 @@ class AutoBraggWorkflow:
                     np.abs(xy - observed_xy) <= half_width,
                     axis=1,
                 )
+                if gamma_allowed is not None:
+                    in_region &= gamma_allowed(positions[:, 2])
                 keep |= finite & in_region
             return keep
 
@@ -301,6 +429,7 @@ class AutoBraggWorkflow:
             try:
                 widths = []
                 for peak in peaks:
+                    self._checkpoint()
                     mu, _omega = self.getMuOm(peak.imageno)
                     gamrange, delrange = self.ubcalc.detectorCal.rangegamdel(
                         mu, *self.getArmAngles(peak.imageno)
@@ -309,6 +438,8 @@ class AutoBraggWorkflow:
                 angle_half_width = (
                     adaptive_scale_outlier_angle_fraction * np.asarray(widths)
                 )
+            except CancelledError:
+                raise
             except Exception:
                 logger.debug(
                     "Cannot calculate detector delta/gamma range for "
@@ -321,6 +452,14 @@ class AutoBraggWorkflow:
             residual_2 = np.abs(predicted_2 - measured)
             angle_keep_1 = np.all(residual_1 <= angle_half_width, axis=1)
             angle_keep_2 = np.all(residual_2 <= angle_half_width, axis=1)
+            if gamma_allowed is not None:
+                for predicted, residual, keep in (
+                    (predicted_1, residual_1, angle_keep_1),
+                    (predicted_2, residual_2, angle_keep_2),
+                ):
+                    excluded = ~gamma_allowed(predicted[:, 1])
+                    keep[excluded] = False
+                    residual[excluded] = np.inf
             delgam_error = np.minimum(
                 np.linalg.norm(residual_1, axis=1),
                 np.linalg.norm(residual_2, axis=1),
@@ -337,8 +476,10 @@ class AutoBraggWorkflow:
             current_assignment_pixel_tolerance,
             current_confirmation_pixel_tolerance,
             current_confirmation_image_tolerance,
+            broadened,
         ):
             """Try HKL assignment and second-peak confirmation for ``peak``."""
+            self._checkpoint()
             if hkl_candidate_mode == "qnorm":
                 seeds = autoBraggSearch.rank_ub_seeds(
                     [peak],
@@ -352,6 +493,7 @@ class AutoBraggWorkflow:
                     max_q=max_q,
                     qnorm_scale=qnorm_scale,
                     arm_resolver=self.getArmAngles,
+                    check_cancelled=self._cancel_callback,
                 )
             else:
                 seeds = self._rankAutomaticSeedsByDetectorPosition(
@@ -359,8 +501,12 @@ class AutoBraggWorkflow:
                     q_tolerance=current_qnorm_tolerance,
                     max_q=max_q,
                     pixel_tolerance=current_assignment_pixel_tolerance,
+                    angle_limits=(
+                        retry_assignment_limits if broadened else assignment_limits
+                    ),
                     max_reflections=kwargs.get("assignment_reflections", 40),
                     qnorm_scale=qnorm_scale,
+                    gamma_allowed=gamma_allowed,
                 )
             if not seeds:
                 return None, None, "no HKL hypotheses in local Q region"
@@ -377,6 +523,7 @@ class AutoBraggWorkflow:
             else:
                 seed_hypotheses = seeds[: kwargs.get("max_seed_hypotheses", 12)]
             for candidate_seed in seed_hypotheses:
+                self._checkpoint()
                 confirmation = self._confirmAutomaticBraggSeed(
                     candidate_seed,
                     mask=mask,
@@ -388,7 +535,11 @@ class AutoBraggWorkflow:
                     fine_roi_size=fine_roi_size,
                     pixel_tolerance=current_confirmation_pixel_tolerance,
                     image_tolerance=current_confirmation_image_tolerance,
+                    angle_limits=(
+                        retry_confirmation_limits if broadened else confirmation_limits
+                    ),
                     max_reflections=kwargs.get("confirmation_reflections", 12),
+                    gamma_allowed=gamma_allowed,
                     intensity_ratio_check=kwargs.get("intensity_ratio_check", True),
                     prominence_threshold=kwargs.get(
                         "confirmation_prominence_threshold", 6.0
@@ -410,17 +561,20 @@ class AutoBraggWorkflow:
                                 confirmation["confirmation_prominence_z"],
                             )
                         )
+                    angle_errors = confirmation.get("angle_errors_deg")
+                    if angle_errors is None:
+                        position_message = (
+                            f"pixel error={confirmation['pixel_error']:.3g}, "
+                            f"image error={confirmation['image_error']}"
+                        )
+                    else:
+                        position_message = _angle_error_text(angle_errors)
                     report(
                         "confirmation",
                         message=(
-                            "Confirmed hkl={} with second hkl={}; "
-                            "pixel error={:.3g}, image error={}, {}".format(
-                                candidate_seed.hkl,
-                                confirmation["hkl"],
-                                confirmation["pixel_error"],
-                                confirmation["image_error"],
-                                intensity_message,
-                            )
+                            f"Confirmed hkl={candidate_seed.hkl} with second "
+                            f"hkl={confirmation['hkl']}; {position_message}, "
+                            f"{intensity_message}"
                         ),
                     )
                     return candidate_seed, confirmation, None
@@ -428,6 +582,7 @@ class AutoBraggWorkflow:
 
         def accept_automatic_seed(seed, confirmation):
             """Apply a confirmed automatic UB seed and add reference peaks."""
+            self._checkpoint()
             self.ubcalc.ubCal.setU(seed.U)
             self.ubcalc.uedit.setU(seed.U)
             eventdict = {"x": seed.peak.xy[0], "y": seed.peak.xy[1]}
@@ -447,15 +602,22 @@ class AutoBraggWorkflow:
             extra_q_tolerance = (
                 adaptive_qnorm_tolerance if adaptive_matching else qnorm_tolerance
             )
-            extra_count = self._addAutomaticObservedReflections(
-                refined_peaks,
-                seed,
-                confirmation,
-                q_tolerance=extra_q_tolerance,
-                score_tolerance_deg=2.0,
-                intensity_ratio_check=kwargs.get("intensity_ratio_check", True),
-                status_callback=status_callback,
-            )
+            try:
+                extra_count = self._addAutomaticObservedReflections(
+                    refined_peaks,
+                    seed,
+                    confirmation,
+                    q_tolerance=extra_q_tolerance,
+                    score_tolerance_deg=2.0,
+                    intensity_ratio_check=kwargs.get("intensity_ratio_check", True),
+                    status_callback=status_callback,
+                )
+            finally:
+                self.reflectionSel.setReflectionActive(refl.identifier)
+                self._onChangeImage(seed.peak.imageno)
+                self._onCenterGraph(seed.peak.xy)
+                self.ubcalc.updateReflectionMismatch()
+                self.ubcalc.sigReplotRequest.emit(False)
             if extra_count:
                 report(
                     "accepted",
@@ -464,11 +626,6 @@ class AutoBraggWorkflow:
                         "reflection(s) after U confirmation."
                     ),
                 )
-            self.reflectionSel.setReflectionActive(refl.identifier)
-            self._onChangeImage(seed.peak.imageno)
-            self._onCenterGraph(seed.peak.xy)
-            self.ubcalc.updateReflectionMismatch()
-            self.ubcalc.sigReplotRequest.emit(False)
             logger.info(
                 "Automatic Bragg seed selected hkl=%s at image %s, xy=%s, "
                 "score=%.4g, norm mismatch=%.4g Angstrom^-1.",
@@ -502,7 +659,15 @@ class AutoBraggWorkflow:
             refractory=refractory,
             mask_distance=mask_distance,
             max_workers=self.numberthreads,
+            check_cancelled=self._cancel_callback,
+            maximum_mask_for_frame=(
+                self._horizon_mask_resolver(gamma_allowed, mask)
+                if gamma_allowed is not None else None
+            ),
         )
+        close_stream = getattr(candidates, "close", None)
+        if close_stream is not None:
+            resources.callback(close_stream)
         for maximum in candidates:
             report(
                 "candidate",
@@ -538,7 +703,10 @@ class AutoBraggWorkflow:
                     background_image=self.background_image,
                     excluded_images=excluded_images,
                     max_workers=self.numberthreads,
+                    check_cancelled=self._cancel_callback,
                 )
+            except CancelledError:
+                raise
             except Exception:
                 logger.warning(
                     "Skipping automatic Bragg candidate in image %s after "
@@ -564,6 +732,17 @@ class AutoBraggWorkflow:
                     message=(
                         f"Rejected candidate image {peak.imageno}: refined peak is too "
                         "close to masked pixels."
+                    ),
+                )
+                continue
+            if gamma_allowed is not None and not gamma_allowed(
+                self._automaticPeakAngles(peak)[2]
+            ):
+                report(
+                    "rejected",
+                    message=(
+                        f"Rejected refined peak in image {peak.imageno} "
+                        "on the excluded side of the sample horizon."
                     ),
                 )
                 continue
@@ -593,6 +772,7 @@ class AutoBraggWorkflow:
                     max_q=max_q,
                     hkl_filter=scale_fit_detector_filter,
                     arm_resolver=self.getArmAngles,
+                    check_cancelled=self._cancel_callback,
                 )
                 last_scale_fit_count = len(unmatched_peaks)
                 adaptive_matching = True
@@ -669,6 +849,7 @@ class AutoBraggWorkflow:
                                 adaptive_assignment_pixel_tolerance,
                                 adaptive_confirmation_pixel_tolerance,
                                 adaptive_confirmation_image_tolerance,
+                                broadened=True,
                             )
                             if seed is not None:
                                 return accept_automatic_seed(seed, confirmation)
@@ -748,6 +929,7 @@ class AutoBraggWorkflow:
                 current_assignment_pixel_tolerance,
                 current_confirmation_pixel_tolerance,
                 current_confirmation_image_tolerance,
+                broadened=adaptive_matching,
             )
             if seed is None:
                 logger.warning(
@@ -765,6 +947,7 @@ class AutoBraggWorkflow:
                 continue
             return accept_automatic_seed(seed, confirmation)
 
+        self._checkpoint()
         logger.warning(
             "Automatic Bragg search reached the end of the scan without a "
             "valid Bragg seed."
@@ -784,6 +967,8 @@ class AutoBraggWorkflow:
         pixel_tolerance=30.0,
         max_reflections=40,
         qnorm_scale=1.0,
+        gamma_allowed=None,
+        angle_limits=None,
     ):
         """Rank HKL hypotheses by predicted detector position.
 
@@ -829,6 +1014,7 @@ class AutoBraggWorkflow:
                 intensity[:max_reflections],
                 norms[:max_reflections],
             ):
+                self._checkpoint()
                 same_q_tolerance = max(1e-6, 1e-5 * max(1.0, abs(norm)))
                 group_hkls, group_intensity, group_norms = (
                     autoBraggSearch.allowed_bragg_same_q(
@@ -858,6 +1044,7 @@ class AutoBraggWorkflow:
                 hkls = hkls[order]
                 intensity = intensity[order]
                 norms = norms[order]
+        pos = self._automaticPeakAngles(peak)
         previous_u = np.asarray(self.ubcalc.ubCal.getU()).copy()
         seeds = []
         try:
@@ -866,6 +1053,7 @@ class AutoBraggWorkflow:
                 intensity,
                 norms,
             ):
+                self._checkpoint()
                 try:
                     refldict = self.searchPixelCoordHKL(hkl)
                 except Exception:
@@ -876,22 +1064,29 @@ class AutoBraggWorkflow:
                     )
                     continue
                 solution_mismatches = []
-                for solution in (1, 2):
-                    if not refldict.get(f"selectable_{solution}", False):
-                        continue
-                    if f"imageno_{solution}" not in refldict:
-                        continue
+                for solution in _selectable_solutions(refldict, gamma_allowed):
                     predicted_xy = np.asarray(refldict[f"xy_{solution}"], dtype=float)
                     predicted_imageno = refldict[f"imageno_{solution}"]
                     pixel_error = np.linalg.norm(peak.xy - predicted_xy)
                     image_error = abs(peak.imageno - int(predicted_imageno))
-                    solution_mismatches.append((pixel_error + image_error, pixel_error))
+                    if angle_limits is None:
+                        score = pixel_error + image_error
+                    else:
+                        errors = _peak_angle_errors(
+                            pos, refldict[f"angles_{solution}"], self.fscan.axisname
+                        )
+                        normalized = errors / angle_limits
+                        if not (
+                            np.all(normalized[:2] <= 1) and np.isfinite(normalized[2])
+                        ):
+                            continue
+                        score = np.linalg.norm(normalized)
+                    solution_mismatches.append((score, pixel_error))
                 if not solution_mismatches:
                     continue
                 score, pixel_error = min(solution_mismatches)
-                if pixel_error > pixel_tolerance:
+                if angle_limits is None and pixel_error > pixel_tolerance:
                     continue
-                pos = self._automaticPeakAngles(peak)
                 try:
                     U = autoBraggSearch.seed_u_from_single_reflection(
                         self.ubcalc.ubCal, pos, hkl
@@ -915,6 +1110,8 @@ class AutoBraggWorkflow:
                 )
         finally:
             self.ubcalc.ubCal.setU(previous_u)
+        if angle_limits is not None:
+            return sorted(seeds, key=lambda seed: (seed.score, seed.norm_mismatch))
         return sorted(
             seeds,
             key=lambda seed: (
@@ -1003,6 +1200,7 @@ class AutoBraggWorkflow:
         added = 0
         tested_peaks = []
         for peak in peaks:
+            self._checkpoint()
             if any(is_same_peak(peak, existing) for existing in accepted):
                 continue
             if any(is_same_peak(peak, existing) for existing in tested_peaks):
@@ -1098,6 +1296,7 @@ class AutoBraggWorkflow:
                     status_callback("observed_intensity_test", message=message)
                 if scale_error > intensity_ratio_tolerance:
                     continue
+            self._checkpoint()
             self.reflectionSel.addReflection(
                 {"x": peak.xy[0], "y": peak.xy[1]},
                 peak.imageno,
@@ -1173,6 +1372,7 @@ class AutoBraggWorkflow:
             background_image=self.background_image,
             excluded_images=self.excludedImagesDialog.getData(),
             max_workers=self.numberthreads,
+            check_cancelled=self._cancel_callback,
         )
         intensity = autoBraggSearch.estimate_rocking_intensity(peak)
         f2 = self._automaticReflectionIntensity(refl.hkl)
@@ -1185,6 +1385,11 @@ class AutoBraggWorkflow:
 
         :param int count:
             Number of additional reflections to add.
+        :param tuple confirmation_angle_tolerances_deg:
+            Optional ``(delta, gamma, rocking)`` half-widths in degrees for
+            comparing each refined peak with its unrounded calculated solution.
+            The angular search uses a separate ``additional_q_tolerance``
+            (default 0.25 Angstrom^-1) for its final Q-norm mismatch check.
         :param kwargs:
             Automatic Bragg options from
             :class:`orgui.app.QReflectionSelector.AutoBraggOptionsDialog`.
@@ -1196,20 +1401,23 @@ class AutoBraggWorkflow:
            GUI-only. This method mutates the reference-reflection table,
            performs local image peak searches, and emits GUI update signals.
         """
+        self._checkpoint()
         if self.fscan is None:
             raise ValueError("No scan loaded")
         count = int(count)
         if count <= 0:
             return 0
+        gamma_allowed = _horizon_filter(kwargs.get("exclude_horizon", "none"))
         status_callback = kwargs.get("status_callback", None)
 
         def report(event, **fields):
             if status_callback is not None:
                 status_callback(event, **fields)
 
+        angle_limits = _angle_limits(kwargs, "confirmation")
         q_tolerance = kwargs.get(
             "additional_q_tolerance",
-            kwargs.get(
+            0.25 if angle_limits is not None else kwargs.get(
                 "adaptive_qnorm_tolerance",
                 kwargs.get("qnorm_tolerance", 0.05),
             ),
@@ -1246,6 +1454,7 @@ class AutoBraggWorkflow:
         intensity_scale = []
         if intensity_ratio_check:
             for refl in list(self.reflectionSel.reflections):
+                self._checkpoint()
                 try:
                     scale, _peak = self._automaticReflectionIntensityScale(
                         refl,
@@ -1255,6 +1464,8 @@ class AutoBraggWorkflow:
                         roi_size=roi_size,
                         fine_roi_size=fine_roi_size,
                     )
+                except CancelledError:
+                    raise
                 except Exception:
                     logger.debug(
                         "Cannot estimate intensity scale for hkl=%s",
@@ -1275,15 +1486,26 @@ class AutoBraggWorkflow:
         added = 0
         rejected = 0
         attempted_hkls = set()
+        candidate_options = {}
+        if self._cancel_callback is not None:
+            candidate_options["check_cancelled"] = self._cancel_callback
         while added < count:
-            candidates = self.reflectionSel.getBraggCandidates(recalculate=True)
+            self._checkpoint()
+            candidates = self.reflectionSel.getBraggCandidates(
+                recalculate=True, **candidate_options
+            )
             if not candidates:
                 break
             accepted_this_round = False
             for candidate_refl in candidates:
+                self._checkpoint()
                 hkl = np.asarray(candidate_refl.hkl, dtype=float)
                 key = tuple(np.round(hkl, 8))
                 if key in attempted_hkls:
+                    continue
+                if gamma_allowed is not None and not gamma_allowed(
+                    candidate_refl.predicted_gamma
+                ):
                     continue
                 attempted_hkls.add(key)
                 report(
@@ -1310,7 +1532,10 @@ class AutoBraggWorkflow:
                         background_image=self.background_image,
                         excluded_images=self.excludedImagesDialog.getData(),
                         max_workers=self.numberthreads,
+                        check_cancelled=self._cancel_callback,
                     )
+                except CancelledError:
+                    raise
                 except Exception:
                     rejected += 1
                     logger.debug(
@@ -1329,7 +1554,9 @@ class AutoBraggWorkflow:
                     np.linalg.norm(peak.xy - np.asarray(candidate_refl.xy, dtype=float))
                 )
                 image_error = abs(int(peak.imageno) - int(candidate_refl.imageno))
-                if pixel_error > pixel_tolerance or image_error > image_tolerance:
+                if angle_limits is None and (
+                    pixel_error > pixel_tolerance or image_error > image_tolerance
+                ):
                     rejected += 1
                     report(
                         "rejected",
@@ -1341,6 +1568,34 @@ class AutoBraggWorkflow:
                     continue
 
                 angles = self._automaticPeakAngles(peak)
+                if angle_limits is not None:
+                    errors = _peak_angle_errors(
+                        angles, candidate_refl.predicted_angles, self.fscan.axisname
+                    )
+                    if not np.all(errors <= angle_limits):
+                        rejected += 1
+                        # A different intersection of this HKL can still match.
+                        attempted_hkls.discard(key)
+                        report(
+                            "rejected",
+                            message=(
+                                f"Rejected calculated hkl={hkl}: "
+                                f"{_angle_error_text(errors)} "
+                                f"(limits {_angle_error_text(angle_limits)})."
+                            ),
+                        )
+                        continue
+                if gamma_allowed is not None and not gamma_allowed(angles[2]):
+                    rejected += 1
+                    attempted_hkls.discard(key)  # Another solution may still qualify.
+                    report(
+                        "rejected",
+                        message=(
+                            f"Rejected calculated hkl={hkl}: refined peak "
+                            "is on the excluded side of the sample horizon."
+                        ),
+                    )
+                    continue
                 try:
                     mismatch = self.ubcalc.getReflectionMismatch(
                         np.atleast_2d(hkl),
@@ -1408,6 +1663,7 @@ class AutoBraggWorkflow:
                         continue
                     scale_message = f", intensity scale={observed_scale:.4g}, mean scale={mean_scale:.4g}, relerr={scale_error:.3g}"  # noqa: E501
 
+                self._checkpoint()
                 self.reflectionSel.addReflection(
                     {"x": peak.xy[0], "y": peak.xy[1]},
                     peak.imageno,
@@ -1466,6 +1722,8 @@ class AutoBraggWorkflow:
         intensity_ratio_tolerance=0.5,
         intensity_ratio_check=True,
         prominence_threshold=6.0,
+        gamma_allowed=None,
+        angle_limits=None,
     ):
         """Confirm an automatic seed by finding another predicted Bragg peak.
 
@@ -1497,6 +1755,7 @@ class AutoBraggWorkflow:
             self.ubcalc.ubCal.setU(seed.U)
             tested = 0
             for hkl in hkls:
+                self._checkpoint()
                 if np.allclose(hkl, seed.hkl):
                     continue
                 try:
@@ -1508,11 +1767,11 @@ class AutoBraggWorkflow:
                         exc_info=True,
                     )
                     continue
-                for solution in (1, 2):
-                    if not refldict.get(f"selectable_{solution}", False):
-                        continue
-                    if f"imageno_{solution}" not in refldict:
-                        continue
+                solutions = list(_selectable_solutions(refldict, gamma_allowed))
+                if gamma_allowed is not None and not solutions:
+                    continue
+                for solution in solutions:
+                    self._checkpoint()
                     predicted_xy = np.asarray(refldict[f"xy_{solution}"], dtype=float)
                     predicted_imageno = refldict[f"imageno_{solution}"]
                     candidate = autoBraggSearch.ImageMaximum(
@@ -1532,7 +1791,10 @@ class AutoBraggWorkflow:
                             background_image=self.background_image,
                             excluded_images=excluded_images,
                             max_workers=self.numberthreads,
+                            check_cancelled=self._cancel_callback,
                         )
+                    except CancelledError:
+                        raise
                     except Exception:
                         logger.debug(
                             "Cannot refine confirmation reflection %s",
@@ -1542,10 +1804,23 @@ class AutoBraggWorkflow:
                         continue
                     pixel_error = np.linalg.norm(peak.xy - predicted_xy)
                     image_error = abs(peak.imageno - int(predicted_imageno))
-                    if (
-                        pixel_error <= pixel_tolerance
-                        and image_error <= image_tolerance
-                    ):
+                    angles = None
+                    if gamma_allowed is not None or angle_limits is not None:
+                        angles = self._automaticPeakAngles(peak)
+                    if gamma_allowed is not None and not gamma_allowed(angles[2]):
+                        continue
+                    errors = None
+                    if angle_limits is not None:
+                        errors = _peak_angle_errors(
+                            angles, refldict[f"angles_{solution}"], self.fscan.axisname
+                        )
+                        accepted_position = np.all(errors <= angle_limits)
+                    else:
+                        accepted_position = (
+                            pixel_error <= pixel_tolerance
+                            and image_error <= image_tolerance
+                        )
+                    if accepted_position:
                         confirm_intensity = autoBraggSearch.estimate_rocking_intensity(
                             peak
                         )
@@ -1609,6 +1884,7 @@ class AutoBraggWorkflow:
                             "predicted_xy": predicted_xy,
                             "predicted_imageno": int(predicted_imageno),
                             "pixel_error": pixel_error,
+                            "angle_errors_deg": errors,
                             "image_error": image_error,
                             "peak": peak,
                             "seed_intensity": seed_intensity,
@@ -1635,11 +1911,14 @@ class AutoBraggWorkflow:
         return None
 
 
-def auto_find_bragg_reference(gui, **kwargs):
+def auto_find_bragg_reference(gui, *, check_cancelled=None, **kwargs):
     """Search the active scan for a Bragg reference and seed the UB matrix."""
-    return AutoBraggWorkflow(gui).autoFindBraggReference(**kwargs)
+    return AutoBraggWorkflow(gui, check_cancelled).autoFindBraggReference(**kwargs)
 
 
-def auto_add_calculated_bragg_reflections(gui, count, **kwargs):
+def auto_add_calculated_bragg_reflections(
+    gui, count, *, check_cancelled=None, **kwargs
+):
     """Validate and add calculated Bragg reflections from the current UB."""
-    return AutoBraggWorkflow(gui).autoAddCalculatedBraggReflections(count, **kwargs)
+    workflow = AutoBraggWorkflow(gui, check_cancelled)
+    return workflow.autoAddCalculatedBraggReflections(count, **kwargs)

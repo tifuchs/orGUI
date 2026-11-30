@@ -28,6 +28,7 @@ __version__ = "1.3.0"
 __maintainer__ = "Timo Fuchs"
 __email__ = "tfuchs@cornell.edu"
 
+from concurrent.futures import CancelledError
 import traceback
 import logging
 from silx.gui import qt
@@ -135,6 +136,8 @@ class HKLReflection:
     hkl: np.ndarray
     imageno: int
     identifier: str
+    predicted_gamma: float = np.nan  # Surface-frame angle in rad for calculated peaks.
+    predicted_angles: np.ndarray | None = None  # Unrounded Vlieg solution in rad.
 
     @classmethod
     def fromStr(cls, string):
@@ -408,9 +411,11 @@ class QReflectionSelector(qt.QWidget):
         )
         return com_d
 
-    def getBraggCandidates(self, recalculate=False):
+    def getBraggCandidates(self, recalculate=False, *, check_cancelled=None):
         if recalculate:
-            self.orparent.calcBraggRefl()
+            self.orparent.calcBraggRefl(check_cancelled=check_cancelled)
+        if check_cancelled is not None:
+            check_cancelled()
         if not self.reflBragg:
             raise ValueError("No Bragg reflections calculated or available")
 
@@ -428,6 +433,8 @@ class QReflectionSelector(qt.QWidget):
         refl_hkl_current = np.vstack([r.hkl for r in self.reflections])
 
         for refl in self.reflBragg:
+            if check_cancelled is not None:
+                check_cancelled()
             for cref in self.reflections:
                 if np.allclose(refl.hkl, cref.hkl):
                     break
@@ -448,6 +455,8 @@ class QReflectionSelector(qt.QWidget):
         refl_new_norm = []
 
         for Qc in Q_candidates.T:
+            if check_cancelled is not None:
+                check_cancelled()
             norm = np.linalg.norm(Q_current.T - Qc, axis=1)
             refl_new_norm.append(np.sum(norm))
 
@@ -629,7 +638,12 @@ class QReflectionSelector(qt.QWidget):
                 )
                 continue
 
-            self.reflBragg.append(HKLReflection(yxr[::-1], hkl, imageno1, identifier))
+            self.reflBragg.append(
+                HKLReflection(
+                    yxr[::-1], hkl, imageno1, identifier,
+                    predicted_gamma=pos[2], predicted_angles=pos,
+                )
+            )
         if self.showBraggReflections:
             self.redrawBraggReflections()
         else:
@@ -1142,6 +1156,8 @@ class AutoBraggStatusDialog(qt.QDialog):
         self.setWindowTitle("Automatic Bragg/UB search")
         self.setModal(False)
         self.stats = self._empty_stats()
+        self._running = False
+        self._abort_requested = False
 
         layout = qt.QVBoxLayout()
         self.summaryLabel = qt.QLabel("Automatic Bragg search not started.")
@@ -1201,9 +1217,14 @@ class AutoBraggStatusDialog(qt.QDialog):
         buttons = qt.QDialogButtonBox(
             qt.QDialogButtonBox.Reset | qt.QDialogButtonBox.Close
         )
-        buttons.button(qt.QDialogButtonBox.Reset).clicked.connect(self.reset)
-        buttons.rejected.connect(self.hide)
-        buttons.button(qt.QDialogButtonBox.Close).clicked.connect(self.hide)
+        self.abortBtn = buttons.addButton(
+            "Abort search", qt.QDialogButtonBox.ActionRole
+        )
+        self.abortBtn.setEnabled(False)
+        self.abortBtn.clicked.connect(self._requestAbort)
+        self.resetBtn = buttons.button(qt.QDialogButtonBox.Reset)
+        self.resetBtn.clicked.connect(self.reset)
+        buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.setLayout(layout)
 
@@ -1211,7 +1232,33 @@ class AutoBraggStatusDialog(qt.QDialog):
         """Clear previous search output."""
         self.stats = self._empty_stats()
         self.logText.clear()
-        self.summaryLabel.setText("Automatic Bragg search running...")
+        self.summaryLabel.setText("Automatic Bragg search not started.")
+
+    def _requestAbort(self):
+        self._abort_requested = True
+        self.abortBtn.setEnabled(False)
+        self.summaryLabel.setText("Stopping the automatic Bragg search…")
+
+    def reject(self):
+        """Request a stop when Close or Escape is used during a search."""
+        if self._running:
+            self._requestAbort()
+        else:
+            super().reject()
+
+    def closeEvent(self, event):
+        """Keep the status window available until the active search stops."""
+        if self._running:
+            self._requestAbort()
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+    # GUI-only: all checkpoints run on the calling thread, never on file workers.
+    def _checkCancelled(self):
+        qt.QApplication.processEvents()
+        if self._abort_requested:
+            raise CancelledError()
 
     def _empty_stats(self):
         """Return empty automatic Bragg status counters."""
@@ -1269,498 +1316,306 @@ class AutoBraggStatusDialog(qt.QDialog):
     # GUI-only: user-triggered automatic Bragg search and UB seed.
     def _onSeedUB(self):
         """Search the active scan for a Bragg peak and seed U."""
-        if self.refl_selector is None:
-            return
-        options_dialog = getattr(self.refl_selector, "autoBraggOptionsDialog", None)
-        options = {} if options_dialog is None else options_dialog.get_options()
-        self.reset()
-        self.seedUBBtn.setEnabled(False)
-        self.addCalculatedBtn.setEnabled(False)
-        try:
-            seed = self.refl_selector.orparent.autoFindBraggReference(
-                **options,
-                status_callback=self.add_status,
-            )
-        except Exception as e:
-            self.add_status("error", message=f"Error: {e}")
-            qutils.warning_detailed_message(
-                self,
-                "Cannot auto-find Bragg reflection",
-                f"Cannot auto-find Bragg reflection:\n{e}",
-                traceback.format_exc(),
-            )
-            return
-        finally:
-            self.seedUBBtn.setEnabled(True)
-            self.addCalculatedBtn.setEnabled(True)
-        if seed is None:
-            self.add_status("failed", message="No reliable Bragg reflection found.")
-            qutils.warning_detailed_message(
-                self,
-                "No Bragg reflection found",
-                "No reliable Bragg reflection candidate was found.",
-                "",
-            )
-            return
-        self.add_status(
-            "accepted",
-            message=(
-                f"Accepted seed hkl={seed.hkl} at image {seed.peak.imageno}, xy=({seed.peak.xy[0]:.2f}, {seed.peak.xy[1]:.2f})"  # noqa: E501
-            ),
-        )
-        if self.autoAddAfterSeed.isChecked():
-            self.seedUBBtn.setEnabled(False)
-            self.addCalculatedBtn.setEnabled(False)
-            try:
-                self._addCalculatedFromDialog(options)
-            except Exception as e:
-                self.add_status("error", message=f"Error: {e}")
-                qutils.warning_detailed_message(
-                    self,
-                    "Cannot add calculated Bragg reflections",
-                    f"Cannot add calculated Bragg reflections:\n{e}",
-                    traceback.format_exc(),
-                )
-            finally:
-                self.seedUBBtn.setEnabled(True)
-                self.addCalculatedBtn.setEnabled(True)
-
-    def _addCalculatedFromDialog(self, options):
-        """Run calculated Bragg-reflection addition from dialog controls."""
-        added = self.refl_selector.orparent.autoAddCalculatedBraggReflections(
-            self._calculated_count(),
-            status_callback=self.add_status,
-            **options,
-        )
-        self.add_status(
-            "accepted",
-            message=f"Added {added} calculated Bragg reflection(s).",
-        )
-        return added
+        self._runSearch(seed_ub=True)
 
     # GUI-only: user-triggered automatic validation of calculated reflections.
     def _onAddCalculated(self):
         """Add calculated Bragg reflections using the current UB matrix."""
-        if self.refl_selector is None:
+        self._runSearch(seed_ub=False)
+
+    # GUI-only: run both stages under one abort request and button lifecycle.
+    def _runSearch(self, seed_ub):
+        if self.refl_selector is None or self._running:
             return
         options_dialog = getattr(self.refl_selector, "autoBraggOptionsDialog", None)
         options = {} if options_dialog is None else options_dialog.get_options()
+        options.update(
+            status_callback=self.add_status, check_cancelled=self._checkCancelled
+        )
+        if seed_ub:
+            self.reset()
+        self._abort_requested = False
+        self._running = True
+        self.summaryLabel.setText("Automatic Bragg search running…")
         self.addCalculatedBtn.setEnabled(False)
         self.seedUBBtn.setEnabled(False)
+        self.resetBtn.setEnabled(False)
+        self.abortBtn.setEnabled(True)
+        title = "Cannot auto-find Bragg reflection"
         try:
-            self._addCalculatedFromDialog(options)
+            self._checkCancelled()
+            if seed_ub:
+                seed = self.refl_selector.orparent.autoFindBraggReference(**options)
+                self._checkCancelled()
+                if seed is None:
+                    self.add_status(
+                        "failed", message="No reliable Bragg reflection found."
+                    )
+                    qutils.warning_detailed_message(
+                        self, "No Bragg reflection found",
+                        "No reliable Bragg reflection candidate was found.", "",
+                    )
+                    return
+                self.add_status(
+                    "accepted", message=(
+                        f"Accepted seed hkl={seed.hkl} at image {seed.peak.imageno}, "
+                        f"xy=({seed.peak.xy[0]:.2f}, {seed.peak.xy[1]:.2f})."
+                    ),
+                )
+                self._checkCancelled()
+                if not self.autoAddAfterSeed.isChecked():
+                    return
+            title = "Cannot add calculated Bragg reflections"
+            added = self.refl_selector.orparent.autoAddCalculatedBraggReflections(
+                self._calculated_count(), **options,
+            )
+            self._checkCancelled()
+            self.add_status(
+                "accepted", message=f"Added {added} calculated Bragg reflection(s)."
+            )
+        except CancelledError:
+            self.add_status(
+                "aborted", message="Search aborted. Accepted reflections were kept."
+            )
+            self.summaryLabel.setText("Search aborted. " + self.summaryLabel.text())
         except Exception as e:
             self.add_status("error", message=f"Error: {e}")
             qutils.warning_detailed_message(
-                self,
-                "Cannot add calculated Bragg reflections",
-                f"Cannot add calculated Bragg reflections:\n{e}",
-                traceback.format_exc(),
+                self, title, f"{title}:\n{e}", traceback.format_exc(),
             )
-            return
         finally:
+            self._running = False
+            self.abortBtn.setEnabled(False)
+            self.resetBtn.setEnabled(True)
             self.addCalculatedBtn.setEnabled(True)
             self.seedUBBtn.setEnabled(True)
 
 
 class AutoBraggOptionsDialog(qt.QDialog):
-    """Configure automatic Bragg-search tolerances."""
+    """Configure automatic UB seeding and calculated reflection matching."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Automatic Bragg options")
-        layout = qt.QVBoxLayout()
+        layout = qt.QVBoxLayout(self)
+        basic = qt.QFormLayout()
+        layout.addLayout(basic)
 
-        first_peak_group, first_peak_layout = self._add_group(
-            layout, "1. Find and assign first Bragg peak"
-        )
-        row = 0
-        first_peak_layout.addWidget(qt.QLabel("HKL assignment:"), row, 0)
+        self.sampleHorizon = qt.QComboBox()
+        self.sampleHorizon.addItem("Include both sides", "none")
+        self.sampleHorizon.addItem("Exclude below (γ < 0)", "below")
+        self.sampleHorizon.addItem("Exclude above (γ > 0)", "above")
+        self.sampleHorizon.setToolTip("Peaks at γ = 0 qualify on either side.")
+        basic.addRow("Sample horizon:", self.sampleHorizon)
+
         self.hklMode = qt.QComboBox()
         self.hklMode.addItem("Detector position (fast)", "detector_position")
         self.hklMode.addItem("Q norm shell (slower)", "qnorm")
-        self.hklMode.setToolTip(
-            "Detector position is the default. Q norm shell tests more HKL "
-            "hypotheses and can take longer."
+        basic.addRow("HKL assignment:", self.hklMode)
+        self.qnormTolerance = self._number(
+            basic, "HKL search half-width:", 0.05, 0.0001, 10., " Å⁻¹",
+            "Search this far on either side of the measured Q norm in both HKL modes.",
         )
-        first_peak_layout.addWidget(self.hklMode, row, 1, 1, 3)
-
-        row += 1
-        self.qnormTolerance = self._add_double(
-            first_peak_layout,
-            row,
-            "Q shell half-width:",
-            0.05,
-            0.0001,
-            10.0,
-            " Angstrom^-1",
-            "Allowed local Q-norm shell around the measured peak.",
+        self.detectorTolerance = self._number(
+            basic, "Detector angle tolerance:", 0.10, 0.0001, 180., "°",
+            "Maximum difference along each of surface δ and γ for confirmation "
+            "and calculated additions. Initial detector-position assignment uses "
+            "a wider limit.",
         )
-        row += 1
-        self.assignmentPixelTolerance = self._add_double(
-            first_peak_layout,
-            row,
-            "Assignment pixel tolerance:",
-            30.0,
-            0.1,
-            10000.0,
-            " px",
-            "Maximum first-peak detector-position mismatch.",
+        self.rockingLabel = qt.QLabel("Rocking angle tolerance:")
+        self.rockingTolerance = self._number(
+            basic, self.rockingLabel, 0.30, 0.0001, 360., "°",
+            "Maximum scan-motor displacement between prediction and refined peak. "
+            "For first-peak assignment it weights the ranking.",
         )
-        row += 1
-        self.assignmentReflections = self._add_int(
-            first_peak_layout,
-            row,
-            "Assignment reflections:",
-            40,
-            1,
-            100000,
-            "",
-            "Maximum first-peak HKL hypotheses from the local Q shell.",
+        self.retryMultiplier = self._number(
+            basic, "Retry multiplier:", 3., 1., 100., "×",
+            "Multiply detector and rocking tolerances after repeated UB seed failures.",
         )
-        row += 1
-        self.maxSeedHypotheses = self._add_int(
-            first_peak_layout,
-            row,
-            "Seed hypotheses:",
-            12,
-            1,
-            100000,
-            "",
-            "Maximum seed HKL hypotheses sent to second-peak confirmation.",
-        )
-        first_peak_layout.setColumnStretch(3, 1)
-        layout.addWidget(first_peak_group)
-
-        confirmation_group, confirmation_layout = self._add_group(
-            layout, "2. Confirm trial UB with second peak"
-        )
-        row = 0
-        self.confirmationPixelTolerance = self._add_double(
-            confirmation_layout,
-            row,
-            "Confirmation pixel tolerance:",
-            8.0,
-            0.1,
-            10000.0,
-            " px",
-            "Maximum second-peak detector-position mismatch.",
-        )
-        row += 1
-        self.confirmationImageTolerance = self._add_int(
-            confirmation_layout,
-            row,
-            "Confirmation image tolerance:",
-            3,
-            0,
-            100000,
-            " images",
-            "Maximum image-index mismatch for second-peak confirmation.",
-        )
-        row += 1
-        self.confirmationReflections = self._add_int(
-            confirmation_layout,
-            row,
-            "Confirmation reflections:",
-            12,
-            1,
-            100000,
-            "",
-            "Maximum predicted strong reflections tested for confirmation.",
-        )
-        confirmation_layout.setColumnStretch(3, 1)
-        layout.addWidget(confirmation_group)
-
-        adaptive_group, adaptive_layout = self._add_group(
-            layout, "3. Broaden matching if early candidates fail"
-        )
-        row = 0
-        self.adaptiveAfterCandidates = self._add_int(
-            adaptive_layout,
-            row,
-            "Broaden after unmatched:",
-            5,
-            1,
-            100000,
-            " candidates",
-            "Switch to broader tolerances after this many refined candidates "
-            "fail HKL assignment or confirmation.",
-        )
-        row += 1
-        self.adaptiveQnormTolerance = self._add_double(
-            adaptive_layout,
-            row,
-            "Broader Q shell half-width:",
-            0.25,
-            0.0001,
-            10.0,
-            " Angstrom^-1",
-            "Q-norm shell used after the unmatched-candidate threshold.",
-        )
-        row += 1
-        self.adaptiveAssignmentPixelTolerance = self._add_double(
-            adaptive_layout,
-            row,
-            "Broader assignment tolerance:",
-            100.0,
-            0.1,
-            10000.0,
-            " px",
-            "First-peak delta/gamma detector-position tolerance used after "
-            "the unmatched-candidate threshold.",
-        )
-        row += 1
-        self.adaptiveConfirmationPixelTolerance = self._add_double(
-            adaptive_layout,
-            row,
-            "Broader confirmation tolerance:",
-            30.0,
-            0.1,
-            10000.0,
-            " px",
-            "Second-peak delta/gamma detector-position tolerance used after "
-            "the unmatched-candidate threshold.",
-        )
-        row += 1
-        self.adaptiveConfirmationImageTolerance = self._add_int(
-            adaptive_layout,
-            row,
-            "Broader confirmation image tolerance:",
-            8,
-            0,
-            100000,
-            " images",
-            "Second-peak image-index tolerance used after the "
-            "unmatched-candidate threshold.",
-        )
-        adaptive_layout.setColumnStretch(3, 1)
-        layout.addWidget(adaptive_group)
-
-        scale_group, scale_layout = self._add_group(
-            layout, "4. Estimate Q-scale during broad retry"
-        )
-        row = 0
-        scale_layout.addWidget(qt.QLabel("Scale-fit detector filter:"), row, 0)
-        self.adaptiveScaleDetectorFilter = qt.QCheckBox("enabled")
-        self.adaptiveScaleDetectorFilter.setChecked(True)
-        self.adaptiveScaleDetectorFilter.setToolTip(
-            "For detector-position HKL assignment, estimate the Q scale only "
-            "from reflections whose current-U detector prediction lands near "
-            "the observed candidate peak."
-        )
-        scale_layout.addWidget(self.adaptiveScaleDetectorFilter, row, 1)
-        self.adaptiveScaleDetectorFraction = self._add_double(
-            scale_layout,
-            row,
-            "region half-size:",
-            0.25,
-            0.001,
-            10.0,
-            " detector",
-            "Half-width and half-height of the accepted detector region as a "
-            "fraction of detector size.",
-            column=2,
-        )
-        row += 1
-        self.adaptiveScaleOutlierQTolerance = self._add_double(
-            scale_layout,
-            row,
-            "Scale-fit Q outlier tolerance:",
-            0.25,
-            0.0001,
-            10.0,
-            " Angstrom^-1",
-            "Maximum scaled Q-norm residual for provisional reflections used "
-            "in the adaptive scale-fit retry.",
-        )
-        self.adaptiveScaleOutlierAngleFraction = self._add_double(
-            scale_layout,
-            row,
-            "delta/gamma fraction:",
-            0.25,
-            0.001,
-            10.0,
-            " detector",
-            "Maximum delta/gamma residual as a fraction of the detector "
-            "angular range for provisional scale-fit reflections.",
-            column=2,
-        )
-        scale_layout.setColumnStretch(3, 1)
-        layout.addWidget(scale_group)
-
-        refinement_group, refinement_layout = self._add_group(
-            layout, "5. Refine each candidate peak"
-        )
-        row = 0
-        self.axisHalfWidth = self._add_double(
-            refinement_layout,
-            row,
-            "Peak search axis half-width:",
-            1.0,
-            0.001,
-            100000.0,
-            " deg",
-            "First-pass local 3D peak-search half-width on scan axis.",
-        )
-        row += 1
-        self.fineAxisHalfWidth = self._add_double(
-            refinement_layout,
-            row,
-            "Fine axis half-width:",
-            0.4,
-            0.001,
-            100000.0,
-            " deg",
-            "Second-pass local 3D peak-search half-width on scan axis.",
-        )
-        row += 1
-        self.roiVSize = self._add_int(
-            refinement_layout,
-            row,
-            "Peak search ROI vertical:",
-            80,
-            1,
-            100000,
-            " px",
-            "First-pass local peak-search vertical ROI size.",
-        )
-        self.roiHSize = self._add_int(
-            refinement_layout,
-            row,
-            "horizontal:",
-            80,
-            1,
-            100000,
-            " px",
-            "First-pass local peak-search horizontal ROI size.",
-            column=2,
-        )
-        row += 1
-        self.fineRoiVSize = self._add_int(
-            refinement_layout,
-            row,
-            "Fine ROI vertical:",
-            40,
-            1,
-            100000,
-            " px",
-            "Second-pass local peak-search vertical ROI size.",
-        )
-        self.fineRoiHSize = self._add_int(
-            refinement_layout,
-            row,
-            "horizontal:",
-            40,
-            1,
-            100000,
-            " px",
-            "Second-pass local peak-search horizontal ROI size.",
-            column=2,
-        )
-        refinement_layout.setColumnStretch(3, 1)
-        layout.addWidget(refinement_group)
-
-        intensity_group, intensity_layout = self._add_group(
-            layout, "6. Validate intensities"
-        )
-        row = 0
-        intensity_layout.addWidget(qt.QLabel("Intensity validation:"), row, 0)
-        self.intensityRatioCheck = qt.QCheckBox("match calculated |F|^2 ratio")
+        self.intensityRatioCheck = qt.QCheckBox("Match calculated |F|² ratio")
         self.intensityRatioCheck.setChecked(True)
         self.intensityRatioCheck.setToolTip(
-            "When enabled, require seed/confirmation integrated rocking "
-            "intensity ratio to match the calculated structure-factor "
-            "intensity ratio within 50%."
+            "Confirm the relative rocking intensities within 50%. Turning this off "
+            "uses peak prominence for seed confirmation."
         )
-        intensity_layout.addWidget(self.intensityRatioCheck, row, 1)
-        self.confirmationProminenceThreshold = self._add_double(
-            intensity_layout,
-            row,
-            "prominence fallback:",
-            6.0,
-            0.0,
-            100000.0,
-            " z",
-            "If calculated intensity-ratio matching is disabled, require both "
-            "rocking curves to exceed this robust side-band prominence.",
-            column=2,
-        )
-        intensity_layout.setColumnStretch(3, 1)
-        layout.addWidget(intensity_group)
+        basic.addRow("Intensity validation:", self.intensityRatioCheck)
 
+        self.advancedButton = qt.QPushButton("Advanced settings")
+        self.advancedButton.setCheckable(True)
+        layout.addWidget(self.advancedButton)
+        self.advancedTabs = qt.QTabWidget()
+        layout.addWidget(self.advancedTabs)
+        self.advancedTabs.hide()
+
+        self.matchingForm = self._advanced_form("Matching")
+        form = self.matchingForm
+        self.deltaTolerance = self._auto_angle(
+            form, "δ tolerance:", "Use the shared detector angle tolerance."
+        )
+        self.gammaTolerance = self._auto_angle(
+            form, "γ tolerance:", "Use the shared detector angle tolerance."
+        )
+        self.assignmentFactor = self._number(
+            form, "Initial assignment multiplier:", 4., 1., 100., "×",
+            "Multiply the detector limits when assigning the first HKL.",
+        )
+        self.assignmentReflections = self._number(
+            form, "Assignment reflections:", 40, 1, 100000
+        )
+        self.maxSeedHypotheses = self._number(
+            form, "Seed hypotheses:", 12, 1, 100000
+        )
+        self.confirmationReflections = self._number(
+            form, "Confirmation reflections:", 12, 1, 100000
+        )
+        self.additionalQTolerance = self._number(
+            form, "Calculated-add Q mismatch:", 0.25, 0.0001, 10., " Å⁻¹",
+            "Maximum absolute Q-norm mismatch when adding calculated reflections.",
+        )
+        self.confirmationProminenceThreshold = self._number(
+            form, "Confirmation prominence:", 6., 0., 100000., " z",
+            "Minimum rocking-curve prominence for both seed and confirmation.",
+        )
+
+        self.retryForm = self._advanced_form("Retry")
+        form = self.retryForm
+        self.adaptiveAfterCandidates = self._number(
+            form, "Broaden after unmatched:", 5, 1, 100000, " candidates"
+        )
+        self.adaptiveQnormTolerance = self._number(
+            form, "Broader HKL half-width:", 0.25, self.qnormTolerance.value(),
+            10., " Å⁻¹"
+        )
+        self.qnormTolerance.valueChanged.connect(self.adaptiveQnormTolerance.setMinimum)
+        retry_tip = "Use the normal half-width times the retry multiplier."
+        self.retryAssignmentDelta = self._auto_angle(form, "Assignment δ:", retry_tip)
+        self.retryAssignmentGamma = self._auto_angle(form, "Assignment γ:", retry_tip)
+        self.retryDelta = self._auto_angle(form, "Confirmation δ:", retry_tip)
+        self.retryGamma = self._auto_angle(form, "Confirmation γ:", retry_tip)
+        self.retryRocking = self._auto_angle(form, "Rocking:", retry_tip)
+
+        self.scaleForm = self._advanced_form("Q-scale estimation")
+        form = self.scaleForm
+        self.adaptiveScaleDetectorFilter = qt.QCheckBox("Limit detector region")
+        self.adaptiveScaleDetectorFilter.setChecked(True)
+        form.addRow("Scale-fit candidates:", self.adaptiveScaleDetectorFilter)
+        self.adaptiveScaleDetectorFraction = self._number(
+            form, "Region half-size:", 0.25, 0.001, 10., " detector",
+            "Fraction of detector width and height around the observed peak.",
+        )
+        self.adaptiveScaleOutlierQTolerance = self._number(
+            form, "Q outlier tolerance:", 0.25, 0.0001, 10., " Å⁻¹"
+        )
+        self.adaptiveScaleOutlierAngleFraction = self._number(
+            form, "δ/γ outlier tolerance:", 0.25, 0.001, 10., " detector",
+            "Allowed angular residual as a fraction of the detector angular range.",
+        )
+
+        form = self._advanced_form("Peak refinement")
+        self.axisHalfWidth = self._number(form, "Coarse rocking half-width:",
+                                          1., 0.001, 100000., "°")
+        self.fineAxisHalfWidth = self._number(form, "Fine rocking half-width:",
+                                              0.4, 0.001, 100000., "°")
+        self.roiVSize = self._number(form, "Coarse ROI height:", 80, 1, 100000, " px")
+        self.roiHSize = self._number(form, "Coarse ROI width:", 80, 1, 100000, " px")
+        self.fineRoiVSize = self._number(form, "Fine ROI height:", 40, 1, 100000, " px")
+        self.fineRoiHSize = self._number(form, "Fine ROI width:", 40, 1, 100000, " px")
+
+        self.advancedButton.toggled.connect(self._show_advanced)
+        self.hklMode.currentIndexChanged.connect(self._update_fields)
+        self.intensityRatioCheck.toggled.connect(self._update_fields)
+        self.adaptiveScaleDetectorFilter.toggled.connect(self._update_fields)
+        self._update_fields()
         buttons = qt.QDialogButtonBox(qt.QDialogButtonBox.Close)
-        buttons.button(qt.QDialogButtonBox.Close).clicked.connect(self.hide)
+        buttons.rejected.connect(self.hide)
         layout.addWidget(buttons)
-        self.setLayout(layout)
 
-    def _add_group(self, layout, title):
-        group = qt.QGroupBox(title)
-        group_layout = qt.QGridLayout()
-        group.setLayout(group_layout)
-        return group, group_layout
+    def _show_advanced(self, expanded):
+        self.advancedTabs.setVisible(expanded)
+        self.adjustSize()
 
-    def _add_double(
-        self,
-        layout,
-        row,
-        label,
-        value,
-        minimum,
-        maximum,
-        suffix,
-        tooltip,
-        column=0,
-    ):
-        layout.addWidget(qt.QLabel(label), row, column)
-        box = qt.QDoubleSpinBox()
-        box.setDecimals(4)
-        box.setRange(minimum, maximum)
-        box.setValue(value)
-        box.setSuffix(suffix)
-        box.setToolTip(tooltip)
-        layout.addWidget(box, row, column + 1)
-        return box
+    def _advanced_form(self, title):
+        page = qt.QWidget()
+        form = qt.QFormLayout(page)
+        self.advancedTabs.addTab(page, title)
+        return form
 
-    def _add_int(
-        self,
-        layout,
-        row,
-        label,
-        value,
-        minimum,
-        maximum,
-        suffix,
-        tooltip,
-        column=0,
-    ):
-        layout.addWidget(qt.QLabel(label), row, column)
-        box = qt.QSpinBox()
-        box.setRange(minimum, maximum)
-        box.setValue(value)
-        box.setSuffix(suffix)
-        box.setToolTip(tooltip)
-        layout.addWidget(box, row, column + 1)
-        return box
+    @staticmethod
+    def _number(form, label, value, minimum, maximum, suffix="", tooltip=""):
+        if isinstance(value, int):
+            field = qt.QSpinBox()
+        else:
+            field = qt.QDoubleSpinBox()
+            field.setDecimals(4)
+            field.setSingleStep(0.01 if value < 1. else 0.1)
+        field.setRange(minimum, maximum)
+        field.setValue(value)
+        field.setSuffix(suffix)
+        field.setToolTip(tooltip)
+        form.addRow(label, field)
+        return field
+
+    def _auto_angle(self, form, label, default_description):
+        field = self._number(form, label, 0., 0., 360., "°", default_description)
+        field.setSpecialValueText("Auto")
+        return field
+
+    def _update_fields(self):
+        detector_mode = self.hklMode.currentData() == "detector_position"
+        rows = (
+            (self.matchingForm, self.assignmentFactor, detector_mode),
+            (self.matchingForm, self.assignmentReflections, detector_mode),
+            (self.matchingForm, self.maxSeedHypotheses, not detector_mode),
+            (self.matchingForm, self.confirmationProminenceThreshold,
+             not self.intensityRatioCheck.isChecked()),
+            (self.retryForm, self.retryAssignmentDelta, detector_mode),
+            (self.retryForm, self.retryAssignmentGamma, detector_mode),
+            (self.scaleForm, self.adaptiveScaleDetectorFilter, detector_mode),
+            (self.scaleForm, self.adaptiveScaleDetectorFraction,
+             detector_mode and self.adaptiveScaleDetectorFilter.isChecked()),
+            (self.scaleForm, self.adaptiveScaleOutlierAngleFraction, detector_mode),
+        )
+        for form, field, visible in rows:
+            form.labelForField(field).setVisible(visible)
+            field.setVisible(visible)
+
+    def event(self, event):
+        """Refresh the motor label when opening or returning to this modeless dialog."""
+        if event.type() in (qt.QEvent.Show, qt.QEvent.WindowActivate):
+            gui = getattr(self.parent(), "orparent", None)
+            axis = getattr(getattr(gui, "fscan", None), "axisname", None)
+            suffix = f" ({axis})" if axis in ("mu", "th") else ""
+            self.rockingLabel.setText(f"Rocking angle tolerance{suffix}:")
+        return super().event(event)
 
     def get_options(self):
-        """Return options for ``orGUI.autoFindBraggReference``."""
+        """Return angular acceptance half-widths in degrees and refinement options."""
+        delta = self.deltaTolerance.value() or self.detectorTolerance.value()
+        gamma = self.gammaTolerance.value() or self.detectorTolerance.value()
+        rocking = self.rockingTolerance.value()
+        assignment = self.assignmentFactor.value()
+        retry = self.retryMultiplier.value()
+        retry_rocking = self.retryRocking.value() or retry * rocking
         return {
+            "exclude_horizon": self.sampleHorizon.currentData(),
             "hkl_candidate_mode": self.hklMode.currentData(),
             "qnorm_tolerance": self.qnormTolerance.value(),
-            "assignment_pixel_tolerance": (self.assignmentPixelTolerance.value()),
-            "confirmation_pixel_tolerance": (self.confirmationPixelTolerance.value()),
-            "confirmation_image_tolerance": (self.confirmationImageTolerance.value()),
-            "adaptive_after_candidates": (self.adaptiveAfterCandidates.value()),
-            "adaptive_qnorm_tolerance": (self.adaptiveQnormTolerance.value()),
-            "adaptive_assignment_pixel_tolerance": (
-                self.adaptiveAssignmentPixelTolerance.value()
+            "confirmation_angle_tolerances_deg": (delta, gamma, rocking),
+            "assignment_angle_tolerances_deg": (assignment * delta,
+                                                assignment * gamma, rocking),
+            "adaptive_confirmation_angle_tolerances_deg": (
+                self.retryDelta.value() or retry * delta,
+                self.retryGamma.value() or retry * gamma,
+                retry_rocking,
             ),
-            "adaptive_confirmation_pixel_tolerance": (
-                self.adaptiveConfirmationPixelTolerance.value()
+            "adaptive_assignment_angle_tolerances_deg": (
+                self.retryAssignmentDelta.value() or retry * assignment * delta,
+                self.retryAssignmentGamma.value() or retry * assignment * gamma,
+                retry_rocking,
             ),
-            "adaptive_confirmation_image_tolerance": (
-                self.adaptiveConfirmationImageTolerance.value()
-            ),
+            "additional_q_tolerance": self.additionalQTolerance.value(),
+            "adaptive_after_candidates": self.adaptiveAfterCandidates.value(),
+            "adaptive_qnorm_tolerance": self.adaptiveQnormTolerance.value(),
             "adaptive_scale_detector_filter": (
                 self.adaptiveScaleDetectorFilter.isChecked()
             ),
@@ -1776,10 +1631,7 @@ class AutoBraggOptionsDialog(qt.QDialog):
             "axis_half_width": self.axisHalfWidth.value(),
             "fine_axis_half_width": self.fineAxisHalfWidth.value(),
             "roi_size": (self.roiVSize.value(), self.roiHSize.value()),
-            "fine_roi_size": (
-                self.fineRoiVSize.value(),
-                self.fineRoiHSize.value(),
-            ),
+            "fine_roi_size": (self.fineRoiVSize.value(), self.fineRoiHSize.value()),
             "assignment_reflections": self.assignmentReflections.value(),
             "max_seed_hypotheses": self.maxSeedHypotheses.value(),
             "confirmation_reflections": self.confirmationReflections.value(),

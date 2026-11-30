@@ -64,8 +64,8 @@ The ``seed UB`` button performs the following sequence:
 5. Predict additional allowed Bragg reflections from the trial ``U`` matrix.
 6. Refine the predicted confirmation reflection by another local
    three-dimensional peak search.
-7. Accept the seed only if the confirmation peak is close enough in detector
-   position and scan image.
+7. Accept the seed only if the refined confirmation peak lies within the
+   detector and rocking angle tolerances of the predicted reflection.
 8. Validate the seed and confirmation intensities against the calculated
    structure-factor intensities, when intensity validation is enabled.
 9. Add the seed and confirmation reflections to the reference-reflection table,
@@ -81,11 +81,17 @@ intensity checks, and accepted reflections.
 Automatic Bragg Options
 -----------------------
 
-The gear button opens ``Automatic Bragg options``. The options are grouped
-below by the stage of the algorithm where they apply.
+The gear button opens ``Automatic Bragg options``. The same settings apply
+when adding calculated reflections after a successful seed and when running
+``Add calculated`` directly.
 
-HKL Assignment
-~~~~~~~~~~~~~~
+``Sample horizon``
+   Applies to both ``seed UB`` and ``Add calculated``. The default searches
+   both sides. Choose ``Exclude below`` to skip reflections with negative
+   surface-frame gamma, or ``Exclude above`` to skip positive gamma.
+   Reflections at zero gamma qualify in either mode. The UB search takes each
+   image maximum on the selected side using that frame's incidence and detector
+   arm angles. Both tools also check the final refined peak position.
 
 ``HKL assignment``
    Selects how the first refined peak is assigned to candidate Miller indices.
@@ -103,120 +109,31 @@ HKL Assignment
       detector position. It is useful when the current ``U`` matrix is too poor
       for detector-position prediction.
 
-``Q shell half-width``
-   The initial half-width, in :math:`\mathrm{\AA}^{-1}`, around the measured
-   peak Q norm used to select possible Bragg reflections.
+``HKL search half-width``
+   Both assignment modes start with the allowed reflections whose Q norms
+   lie within this half-width of the measured norm. The default is
+   :math:`0.05\,\mathrm{\AA}^{-1}`.
 
-``Assignment pixel tolerance``
-   Used in the detector-position assignment path. A first-peak candidate must
-   have a predicted detector position within this distance, in pixels, of the
-   observed refined peak.
+``Detector angle tolerance``
+   Maximum difference in surface-frame delta and gamma between a prediction
+   and its refined peak. Each angle must pass independently. Confirmation
+   and calculated additions use 0.10° by default. Initial detector-position
+   assignment allows four times that difference because the starting
+   orientation is approximate.
 
-``Assignment reflections``
-   Maximum number of first-peak reflection hypotheses taken from the local Q
-   shell before ranking and testing.
+``Rocking angle tolerance``
+   Maximum difference between predicted and measured scan motor angles for
+   confirmation and calculated additions. The default is 0.30°. For a
+   ``th`` scan, the predicted motor angle is minus omega. For a ``mu`` scan,
+   it is alpha. Initial detector-position assignment uses the rocking
+   difference to rank solutions. A calculated-add pass currently requires
+   a ``th`` scan.
 
-``Seed hypotheses``
-   Maximum number of first-peak ``hkl`` hypotheses sent to the confirmation
-   stage. In detector-position mode, same-Q ambiguity is considered before this
-   limit is applied.
-
-Confirmation Peak Search
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-After a one-reflection ``U`` matrix is calculated, orGUI predicts other allowed
-Bragg reflections and tries to verify one of them in the data.
-
-``Confirmation pixel tolerance``
-   Maximum allowed detector-position difference, in pixels, between the
-   predicted confirmation position and the refined confirmation peak.
-
-``Confirmation image tolerance``
-   Maximum allowed image-index difference between the predicted confirmation
-   image and the refined confirmation peak.
-
-``Confirmation reflections``
-   Maximum number of predicted strong reflections to test for confirmation of
-   one seed hypothesis. The predicted reflections are ordered by calculated
-   relative intensity.
-
-Adaptive Broadening and Q-Scale Estimation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-If early candidates fail because the configured lattice constants or orientation
-are not close enough, the search broadens the matching tolerances instead of
-stopping immediately.
-
-``Broaden after unmatched``
-   Number of refined candidates that may fail before the broader tolerances are
-   activated.
-
-``Broader Q shell half-width``
-   Q-shell half-width, in :math:`\mathrm{\AA}^{-1}`, used after broadening.
-   This broader range is also used when checking already observed peaks after
-   the seed has been confirmed.
-
-``Broader assignment tolerance``
-   Detector-position tolerance, in pixels, used for first-peak assignment after
-   broadening.
-
-``Broader confirmation tolerance``
-   Detector-position tolerance, in pixels, used for the second Bragg peak after
-   broadening.
-
-``Broader confirmation image tolerance``
-   Image-index tolerance used for the second Bragg peak after broadening.
-
-``Scale-fit detector filter``
-   Enables a broad detector-position filter when estimating whether the
-   configured reciprocal-lattice scale is systematically wrong. In detector
-   position mode, only provisional reflections whose current-``U`` prediction
-   lands in a broad region around the observed peak are used for the scale
-   estimate.
-
-``region half-size``
-   Half-width and half-height of that broad detector region, expressed as a
-   fraction of the detector size. For example, ``0.25 detector`` means a region
-   extending one quarter of the detector width and height around the observed
-   peak.
-
-``Scale-fit Q outlier tolerance``
-   Maximum scaled Q-norm residual, in :math:`\mathrm{\AA}^{-1}`, for
-   provisional reflections kept in the adaptive scale-fit retry.
-
-``delta/gamma fraction``
-   Maximum detector-angle residual for provisional scale-fit reflections,
-   expressed as a fraction of the detector angular range. This removes obvious
-   detector-position outliers before retrying validation with the tentative
-   scale.
-
-Peak Refinement Windows
-~~~~~~~~~~~~~~~~~~~~~~~
-
-Every candidate peak is refined by a local three-dimensional search. The same
-settings are used for the seed candidate, confirmation peak, already observed
-candidate peaks, and automatically added calculated reflections.
-
-``Peak search axis half-width``
-   Coarse half-width of the local scan-axis search window, usually in degrees
-   of the scan motor.
-
-``Fine axis half-width``
-   Fine half-width of the second local scan-axis search window around the
-   coarse result.
-
-``Peak search ROI vertical`` and ``horizontal``
-   Coarse detector ROI size in pixels.
-
-``Fine ROI vertical`` and ``horizontal``
-   Fine detector ROI size in pixels for the second pass.
-
-Larger windows are more tolerant of a poor prediction, but they require more
-image access and increase the chance that the local search locks onto the wrong
-feature.
-
-Intensity Validation
-~~~~~~~~~~~~~~~~~~~~
+``Retry multiplier``
+   After five unmatched refined peaks by default, the UB search widens
+   its detector and rocking angle tolerances by this factor (default 3).
+   The retry also uses a wider Q shell and can estimate a reciprocal-lattice
+   scale from the unmatched peaks.
 
 ``Intensity validation``
    When enabled, the seed and confirmation reflections must have integrated
@@ -236,10 +153,38 @@ Intensity Validation
    reflections are appended to the scale list before testing the next
    reflection.
 
-``prominence fallback``
-   Used only when calculated intensity-ratio matching is disabled. In that
-   mode, both the seed and confirmation rocking curves must have at least this
-   robust side-band prominence, in z-score units.
+   With intensity validation off, the prominence threshold determines how
+   far the seed and confirmation rocking peaks must stand above their
+   sidebands, in robust z-score units.
+
+Advanced Settings
+~~~~~~~~~~~~~~~~~
+
+Expand ``Advanced settings`` to adjust the following groups.
+
+* **Matching.** Adjust the delta and gamma limits separately and control
+  how many HKLs to try. The assignment-reflection count applies to
+  detector-position assignment. The seed-hypothesis count applies to Q-norm
+  assignment. The confirmation-reflection count applies to both.
+  The maximum Q mismatch for ``Add calculated`` is independent of the
+  UB retry shell and defaults to :math:`0.25\,\mathrm{\AA}^{-1}`.
+* **Retry.** Set how many unmatched peaks trigger broadening and the wider
+  Q-shell half-width. Each angular limit set to ``Auto`` follows the retry
+  multiplier. Enter a value in degrees to override that limit individually.
+* **Q-scale estimation.** Control the Q-residual cutoff for provisional
+  lattice-scale matches. Detector-position mode also offers a broad detector
+  region and a delta/gamma outlier cutoff. Both are fractions of the
+  detector extent.
+* **Peak refinement.** Set the coarse and fine local search windows for the
+  rocking axis (degrees) and detector ROI (vertical and horizontal pixels).
+  These windows determine where refinement can find a peak. The angular
+  matching tolerances determine whether the refined peak qualifies.
+
+For scripts, pass the dialog's ``get_options()`` result to use its angular
+settings. For example, ``confirmation_angle_tolerances_deg=(0.10, 0.10, 0.30)``
+sets the delta, gamma and rocking half-widths for confirmation and calculated
+addition. Existing calls that supply only pixel and image tolerances continue
+to use those units.
 
 Status Dialog and Additional Reflections
 ----------------------------------------
@@ -252,6 +197,13 @@ broadening, intensity tests, accepted reflections, and failures.
 ``seed UB``
    Starts the automatic max-trace peak search, one-reflection ``U`` seeding,
    confirmation-reflection search, and optional post-seed reflection addition.
+
+``Abort search``
+   Requests a stop during seeding or calculated reflection addition. An
+   image read or calculation already in progress can finish before control
+   returns. An unconfirmed trial orientation is discarded. Reflections
+   accepted before the abort and their orientation are retained. Closing the
+   status dialog during a run also requests an abort.
 
 ``add calculated after seed``
    When checked, orGUI automatically runs the calculated Bragg-reflection add
@@ -313,8 +265,8 @@ failure mode:
 
 ``no second Bragg peak confirmed``
    A seed candidate could be constructed, but its predicted confirmation peak
-   was not found within the detector/image tolerances. Check the geometry mode,
-   current ``U`` convention, and confirmation tolerances.
+   was not found within the detector and rocking angle tolerances. Check the
+   geometry mode, current ``U`` convention, and confirmation tolerances.
 
 ``intensity check failed``
    The geometry looked plausible, but the observed rocking-curve intensity was

@@ -72,6 +72,95 @@ def _peak(imageno, xy):
     return autoBraggSearch.RefinedPeak(candidate, candidate.xy, imageno, 0.0, 100.0)
 
 
+@pytest.mark.parametrize("excluded,sign,mode", [
+    ("below", 1, "detector_position"), ("above", -1, "qnorm"),
+])
+def test_horizon_search_finds_weaker_allowed_maximum(monkeypatch, excluded, sign, mode):
+    """Use frame geometry for maxima and recheck the peak after refinement."""
+    scan = SimulationScan((12, 12), 0., 19., 20, fixed=0.)
+    detector = _detector()
+    detector.setFit2D(400, 6, 6, pixelX=200, pixelY=200)
+    detector.detector.shape = (12, 12)
+    gui = _gui(scan, detector, mu=0.)
+    gui.background_image, gui.numberthreads = None, 2
+    gui.excludedImagesDialog = SimpleNamespace(getData=lambda: [])
+    mask = np.zeros((12, 12), dtype=bool)
+    mask[0, :] = True
+    gui.get_detector_mask = lambda: mask
+    gui.ubcalc.crystal.setEnergy = lambda _energy: None
+    workflow = AutoBraggWorkflow(gui)
+
+    # At the calibrated arm position this pixel is on the excluded side.
+    # The arm moves it across the horizon on both peak frames.
+    scan.gamma_arm = np.zeros(len(scan))
+    scan.gamma_arm[[7, 14]] = sign * 0.06
+    allowed_x, excluded_x = (4, 1) if sign == 1 else (7, 10)
+    scan.images[:] = 10.
+    scan.images[:, 6, [0, 11]] = 11.
+    for index in (7, 14):
+        scan.images[index, 0, allowed_x] = 900.
+        scan.images[index, 6, excluded_x] = 700.
+        scan.images[index, 6, allowed_x] = 500.
+
+    refined = []
+    ranked = []
+
+    def refine(_scan, candidate, **kwargs):
+        """Move the first candidate across the horizon during refinement."""
+        refined.append((candidate.imageno, list(candidate.xy)))
+        xy = [excluded_x, 6] if len(refined) == 1 else candidate.xy
+        return _peak(candidate.imageno, xy)
+
+    def rank(peak, **kwargs):
+        """Record which refined peaks reach HKL assignment."""
+        ranked.append(peak.imageno)
+        return []
+
+    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d", refine)
+    monkeypatch.setattr(workflow, "_rankAutomaticSeedsByDetectorPosition", rank)
+    monkeypatch.setattr(autoBraggSearch, "rank_ub_seeds",
+                        lambda peaks, *args, **kw: rank(peaks[0]))
+    workflow.autoFindBraggReference(exclude_horizon=excluded, hkl_candidate_mode=mode,
+                                    max_q=10, lookahead=1, history=4, min_history=4)
+    assert refined == [(7, [allowed_x, 6]), (14, [allowed_x, 6])]
+    assert ranked == [14]
+
+
+@pytest.mark.parametrize("excluded,sign", [("above", 1), ("below", -1)])
+def test_calculated_add_checks_predicted_and_refined_gamma(excluded, sign, monkeypatch):
+    """Skip the wrong prediction, reject a crossing and accept a horizon peak."""
+    gui, hkls, _positions, _peaks = _indexed_peaks()
+    gui.background_image, gui.numberthreads = None, 1
+    gui.get_detector_mask = lambda: None
+    gui.excludedImagesDialog = SimpleNamespace(getData=lambda: [])
+    candidates = [
+        SimpleNamespace(
+            hkl=hkl, xy=np.array([x, 6.]), imageno=0, predicted_gamma=sign * x,
+        )
+        for hkl, x in zip([hkls[0], hkls[0], hkls[1]], [1., -1., 0.])
+    ]
+    gui.reflectionSel.getBraggCandidates = lambda recalculate: candidates
+    gui.ubcalc.getReflectionMismatch = lambda *_: {
+        "angle_mismatch": [0.], "norm_mismatch": [0.],
+    }
+    workflow = AutoBraggWorkflow(gui)
+    workflow._automaticPeakAngles = lambda peak: np.array([0., 0., sign * peak.xy[0]])
+    workflow._recalculateAutomaticUFromReflections = lambda: None
+    attempts = []
+
+    def refine(_scan, candidate, **kwargs):
+        """Move negative predicted positions to the opposite side."""
+        attempts.append(candidate.xy[0])
+        return _peak(0, [abs(candidate.xy[0]), 6.])
+
+    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d", refine)
+    assert workflow.autoAddCalculatedBraggReflections(
+        1, exclude_horizon=excluded, intensity_ratio_check=False,
+    ) == 1
+    assert attempts == [-1., 0.]
+    np.testing.assert_array_equal(gui.reflectionSel.reflections[0].hkl, hkls[1])
+
+
 @pytest.mark.parametrize("metadata", ["missing", "missing_zero", "scalar",
                                       "array", "surface", "segmented"])
 def test_peak_q_uses_scan_arm_and_full_sample_rotation(metadata):
@@ -237,6 +326,29 @@ def test_seed_scoring_and_scale_estimation_follow_frame_arm(monkeypatch):
     assert len(position_seeds) == 1
     np.testing.assert_array_equal(position_seeds[0].hkl, hkls[1])
     np.testing.assert_allclose(position_seeds[0].U, ub.getU(), atol=1e-10)
+
+    # Only solution 2 meets the detector angle limits. Its rocking error is
+    # used for ranking even when it exceeds the confirmation rocking limit.
+    def predict(_hkl):
+        """Supply competing intersections with different angular errors."""
+        wrong_delta, nearby = np.tile(_positions[1], (2, 1))
+        wrong_delta[1] += np.deg2rad(.5)
+        nearby[3] += np.deg2rad(.6)
+        return {
+            "angles_1": wrong_delta, "angles_2": nearby,
+            "xy_1": peaks[1].xy, "xy_2": peaks[1].xy + 15.,
+            "imageno_1": 1, "imageno_2": 2,
+            "selectable_1": True, "selectable_2": True,
+        }
+
+    monkeypatch.setattr(gui, "searchPixelCoordHKL", predict)
+    angular_seeds = AutoBraggWorkflow(gui)._rankAutomaticSeedsByDetectorPosition(
+        peaks[1], q_tolerance=1e-7, pixel_tolerance=1e-5,
+        angle_limits=np.array([.1, .1, .3]),
+    )
+    assert len(angular_seeds) == 1
+    assert angular_seeds[0].score == pytest.approx(2.)
+    assert angular_seeds[0].position_mismatch > 15  # existing pixel diagnostic
     scale = autoBraggSearch.estimate_qnorm_scale(
         peaks, gui.ubcalc.detectorCal, gui.getMuOm, ub, ub.lattice,
         gui.ubcalc.chi, gui.ubcalc.phi, 1e-7, arm_resolver=gui.getArmAngles,
@@ -318,6 +430,150 @@ def test_confirmation_refinement_starts_at_frame_arm_prediction(monkeypatch):
         gui.ubcalc.detectorCal.qRangeAtArm(*gui.getArmAngles(index))[1]
         for index in range(len(gui.fscan))
     )], rtol=1e-14)
+
+
+def test_confirmation_checks_predicted_and_refined_horizon(monkeypatch):
+    """An excluded HKL leaves the single confirmation attempt for an eligible HKL."""
+    gui, hkls, _positions, peaks = _indexed_peaks()
+    gui.background_image, gui.numberthreads = None, 1
+    workflow = AutoBraggWorkflow(gui)
+    workflow._automaticReflectionIntensity = lambda _hkl: 1.
+    monkeypatch.setattr(autoBraggSearch, "allowed_bragg_with_intensity",
+                        lambda *_: (hkls, np.ones(3), np.ones(3)))
+    monkeypatch.setattr(autoBraggSearch, "estimate_rocking_intensity",
+                        lambda _: {"intensity": 10., "prominence_z": 10.})
+
+    def predict(hkl):
+        """Provide two predicted intersections for each HKL."""
+        gamma = -0.01 if np.array_equal(hkl, hkls[1]) else 0.
+        return {
+            "angles_1": [0., 0., gamma], "angles_2": [0., 0., gamma],
+            "xy_1": [1., 0.], "xy_2": [2., 0.],
+            "imageno_1": 1, "imageno_2": 2,
+            "selectable_1": True, "selectable_2": True,
+        }
+
+    gui.searchPixelCoordHKL = predict
+    attempts = []
+
+    def refine(_scan, candidate, **kwargs):
+        """Return measured peaks for the two eligible intersections."""
+        attempts.append(candidate.imageno)
+        return _peak(candidate.imageno, candidate.xy)
+
+    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d", refine)
+    workflow._automaticPeakAngles = lambda p: [0., 0., -0.01 if p.imageno == 1 else 0.]
+    seed = autoBraggSearch.UBSeed(np.eye(3), hkls[0], peaks[0], 0., 0.)
+    confirmation = workflow._confirmAutomaticBraggSeed(
+        seed, max_q=10., max_reflections=1, gamma_allowed=lambda gamma: gamma >= 0,
+    )
+    assert attempts == [1, 2]
+    assert confirmation["solution"] == 2
+    np.testing.assert_array_equal(confirmation["hkl"], hkls[2])
+
+
+@pytest.mark.parametrize("axis,rocking_index", [("th", 3), ("mu", 0)])
+def test_angular_confirmation_compares_unrounded_motor_solution(
+    monkeypatch, axis, rocking_index,
+):
+    """Two solutions can map to one image while only one fits the rocking tolerance."""
+    gui, hkls, positions, peaks = _indexed_peaks()
+    gui.fscan.axisname = axis
+    gui.background_image, gui.numberthreads = None, 1
+    workflow = AutoBraggWorkflow(gui)
+    workflow._automaticReflectionIntensity = lambda _: 1.
+    workflow._automaticPeakAngles = lambda _: positions[1]
+    monkeypatch.setattr(autoBraggSearch, "allowed_bragg_with_intensity",
+                        lambda *_: (hkls[1:2], np.ones(1), np.ones(1)))
+    monkeypatch.setattr(autoBraggSearch, "estimate_rocking_intensity",
+                        lambda _: {"intensity": 10., "prominence_z": 10.})
+    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d",
+                        lambda *args, **kwargs: peaks[1])
+    first, second = np.tile(positions[1], (2, 1))
+    first[rocking_index] += np.deg2rad(.4)
+    second[rocking_index] += np.deg2rad(.2)
+    second[1] += np.deg2rad(359.95)
+    gui.searchPixelCoordHKL = lambda _: {
+        "angles_1": first, "angles_2": second,
+        "xy_1": peaks[1].xy, "xy_2": peaks[1].xy + 15.,
+        "imageno_1": 1, "imageno_2": 1, "selectable_1": True, "selectable_2": True,
+    }
+    seed = autoBraggSearch.UBSeed(np.eye(3), hkls[0], peaks[0], 0., 0.)
+    confirmation = workflow._confirmAutomaticBraggSeed(
+        seed, max_q=10., pixel_tolerance=1., image_tolerance=0,
+        angle_limits=np.array([.1, .1, .3]),
+    )
+    assert confirmation["solution"] == 2
+    np.testing.assert_allclose(confirmation["angle_errors_deg"], [.05, 0., .2])
+
+
+def test_calculated_add_uses_angular_limits_and_independent_q_mismatch(monkeypatch):
+    """Try the second intersection of an HKL after the first misses the angle limit."""
+    gui, hkls, positions, peaks = _indexed_peaks()
+    gui.background_image, gui.numberthreads = None, 1
+    gui.get_detector_mask = lambda: None
+    gui.excludedImagesDialog = SimpleNamespace(getData=lambda: [])
+    predicted = positions.copy()
+    predicted[0, 2] += np.deg2rad(.15)
+    selector = gui.reflectionSel
+    selector.orparent = gui
+    selector.showBraggReflections = False
+    selector.clearPlotBraggReflections = lambda: None
+    selector.reflBragg = []
+    QReflectionSelector.setBraggReflections(
+        selector, [hkls[1], hkls[1]], [peaks[0].xy[::-1], peaks[1].xy[::-1] + 15.],
+        predicted[:2],
+    )
+    selector.getBraggCandidates = lambda recalculate: selector.reflBragg
+    gui.ubcalc.getReflectionMismatch = lambda *_: {
+        "angle_mismatch": [0.], "norm_mismatch": [.2],
+    }
+    workflow = AutoBraggWorkflow(gui)
+    workflow._recalculateAutomaticUFromReflections = lambda: None
+    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d",
+                        lambda _scan, candidate, **kwargs: peaks[candidate.imageno])
+    added = workflow.autoAddCalculatedBraggReflections(
+        1, confirmation_angle_tolerances_deg=(.1, .1, .3),
+        adaptive_qnorm_tolerance=.01, intensity_ratio_check=False,
+    )
+    assert added == 1
+    np.testing.assert_array_equal(gui.reflectionSel.reflections[0].hkl, hkls[1])
+    assert gui.reflectionSel.reflections[0].imageno == 1
+
+
+def test_retry_applies_angular_limits_to_assignment_and_confirmation(monkeypatch):
+    """After a failed seed, the retry uses its independently configured limits."""
+    gui, hkls, _positions, peaks = _indexed_peaks()
+    gui.background_image, gui.numberthreads = None, 1
+    mask = np.zeros(gui.ubcalc.detectorCal.detector.shape, bool)
+    gui.get_detector_mask = lambda: mask
+    gui.excludedImagesDialog = SimpleNamespace(getData=lambda: [])
+    gui.ubcalc.crystal.setEnergy = lambda _: None
+    workflow = AutoBraggWorkflow(gui)
+    monkeypatch.setattr(autoBraggSearch, "iter_sharp_peak_candidates",
+                        lambda *a, **kw: (peak.candidate for peak in peaks[:2]))
+    monkeypatch.setattr(autoBraggSearch, "refine_peak_3d",
+                        lambda _scan, candidate, **kw: peaks[candidate.imageno])
+    monkeypatch.setattr(autoBraggSearch, "estimate_qnorm_scale", lambda *a, **kw: None)
+    attempts = []
+
+    def rank(peak, **kwargs):
+        """Record the Q and angle half-widths used for each seed."""
+        attempts.append((kwargs["q_tolerance"], *kwargs["angle_limits"]))
+        return [autoBraggSearch.UBSeed(np.eye(3), hkls[0], peak, 0., 0.)]
+
+    def confirm(_seed, **kwargs):
+        """Reject both attempted seeds after recording their confirmation limits."""
+        attempts.append(tuple(kwargs["angle_limits"]))
+
+    monkeypatch.setattr(workflow, "_rankAutomaticSeedsByDetectorPosition", rank)
+    monkeypatch.setattr(workflow, "_confirmAutomaticBraggSeed", confirm)
+    workflow.autoFindBraggReference(
+        max_q=10., mask_distance=0, confirmation_angle_tolerances_deg=(.1, .2, .3),
+        adaptive_after_candidates=1, adaptive_assignment_angle_tolerances_deg=(1, 2, 3),
+        adaptive_confirmation_angle_tolerances_deg=(.5, .6, .7),
+    )
+    assert attempts == [(.05, .4, .8, .3), (.1, .2, .3), (.25, 1, 2, 3), (.5, .6, .7)]
 
 
 def test_calculated_candidates_include_reflections_beyond_calibration(monkeypatch):

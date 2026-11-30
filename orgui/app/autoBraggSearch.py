@@ -103,8 +103,9 @@ class UBSeed:
     :param RefinedPeak peak:
         Refined peak used to construct the seed.
     :param float score:
-        Lower is better. The score is the median reciprocal-space indexing
-        error across available observed peak candidates.
+        Lower is better. Q-norm assignment uses the median indexing error.
+        Angular detector-position assignment uses the norm of the delta,
+        gamma, and rocking residuals divided by their respective tolerances.
     :param float norm_mismatch:
         Absolute Q-norm mismatch in Angstrom^-1 for the seed peak.
     :param float position_mismatch:
@@ -210,6 +211,8 @@ def iter_sharp_peak_candidates(
     mask_distance=3,
     max_workers=1,
     prefetch=None,
+    maximum_mask_for_frame=None,
+    check_cancelled=None,
 ):
     """Yield sharp max-trace peak candidates while reading images sequentially.
 
@@ -253,6 +256,13 @@ def iter_sharp_peak_candidates(
     :param int prefetch:
         Maximum number of queued images. Defaults to
         ``max(lookahead + 1, max_workers)``.
+    :param callable maximum_mask_for_frame:
+        Optional image-index resolver returning the combined detector and
+        horizon mask for maximum selection. The proximity check always uses
+        the detector mask alone.
+    :param callable check_cancelled:
+        Optional caller-thread checkpoint that raises
+        :class:`concurrent.futures.CancelledError` to stop reading.
     :yields:
         :class:`ImageMaximum` candidates ordered by acquisition.
     """
@@ -274,7 +284,12 @@ def iter_sharp_peak_candidates(
         prefetch = max(int(lookahead) + 1, max_workers)
     prefetch = max(1, int(prefetch))
 
-    def read_maximum(index):
+    def maximum_mask(index):
+        if maximum_mask_for_frame is None or index in excluded:
+            return mask
+        return maximum_mask_for_frame(index)
+
+    def read_maximum(index, frame_mask):
         if index in excluded:
             return index, False, np.nan, np.nan, np.nan
         try:
@@ -282,7 +297,7 @@ def iter_sharp_peak_candidates(
             background = _compatible_background(background_image, image.shape)
             maximum = _peak_search_accel.masked_maximum(
                 image,
-                mask,
+                frame_mask,
                 background,
                 0,
             )
@@ -313,7 +328,10 @@ def iter_sharp_peak_candidates(
 
     if max_workers == 1:
         for imageno in range(n_images):
-            yield from candidates_from_result(read_maximum(imageno))
+            if check_cancelled is not None:
+                check_cancelled()
+            result = read_maximum(imageno, maximum_mask(imageno))
+            yield from candidates_from_result(result)
         for candidate in detector.finish():
             yield ImageMaximum(
                 int(candidate.index),
@@ -325,7 +343,8 @@ def iter_sharp_peak_candidates(
             )
         return
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    try:
         futures = {}
         completed = {}
         submit_index = 0
@@ -333,16 +352,22 @@ def iter_sharp_peak_candidates(
 
         def submit_until_full():
             nonlocal submit_index
-            while submit_index < n_images and len(futures) < prefetch:
-                future = executor.submit(read_maximum, submit_index)
+            while submit_index < n_images and submit_index - consume_index < prefetch:
+                if check_cancelled is not None:
+                    check_cancelled()
+                frame_mask = maximum_mask(submit_index)
+                future = executor.submit(read_maximum, submit_index, frame_mask)
                 futures[future] = submit_index
                 submit_index += 1
 
         submit_until_full()
         while consume_index < n_images:
+            if check_cancelled is not None:
+                check_cancelled()
             if consume_index not in completed:
                 done, _pending = concurrent.futures.wait(
                     futures,
+                    timeout=0.05 if check_cancelled is not None else None,
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
                 for future in done:
@@ -365,6 +390,8 @@ def iter_sharp_peak_candidates(
                 float(candidate.derivative_sharpness),
                 float(candidate.prominence),
             )
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
 
 
 def refine_peak_3d(
@@ -378,6 +405,7 @@ def refine_peak_3d(
     background_image=None,
     excluded_images=(),
     max_workers=1,
+    check_cancelled=None,
 ):
     """Refine one Bragg-peak candidate by detector COM and rocking COM.
 
@@ -404,6 +432,8 @@ def refine_peak_3d(
         Iterable of image indices to skip.
     :param int max_workers:
         Worker count used by the existing image-range peak search.
+    :param callable check_cancelled:
+        Optional caller-thread cancellation checkpoint during image reads.
     :returns:
         Refined peak.
     :rtype: RefinedPeak
@@ -412,6 +442,8 @@ def refine_peak_3d(
         "excluded_images": excluded_images,
         "max_workers": max_workers,
     }
+    if check_cancelled is not None:
+        kwargs["check_cancelled"] = check_cancelled
     if mask is not None:
         kwargs["mask"] = mask
     if background_image is not None:
@@ -750,6 +782,7 @@ def estimate_qnorm_scale(
     max_q=None,
     hkl_filter=None,
     arm_resolver=None,
+    check_cancelled=None,
 ):
     """Estimate systematic reciprocal-length scale from unmatched peaks.
 
@@ -775,6 +808,8 @@ def estimate_qnorm_scale(
         Optional vectorized predicate ``hkl_filter(peak, hkls, norms)`` that
         returns a boolean mask. If provided, only accepted reflections are used
         for the closest-Q tentative match.
+    :param callable check_cancelled:
+        Optional caller-thread cancellation checkpoint between peak matches.
     :param callable arm_resolver:
         Optional per-image primary-beam-frame arm angles in rad; see
         :func:`angles_from_peak`.
@@ -786,6 +821,8 @@ def estimate_qnorm_scale(
     ratios = []
     matches = []
     for peak in peaks:
+        if check_cancelled is not None:
+            check_cancelled()
         q_phi = q_phi_from_peak(
             peak, detector, angle_resolver, chi, phi, ub_calculator.getK(),
             arm_resolver=arm_resolver,
@@ -886,6 +923,7 @@ def rank_ub_seeds(
     max_q=None,
     qnorm_scale=1.0,
     arm_resolver=None,
+    check_cancelled=None,
 ):
     """Rank automatic UB seeds from refined Bragg-peak candidates.
 
@@ -913,6 +951,8 @@ def rank_ub_seeds(
     :param callable arm_resolver:
         Optional per-image primary-beam-frame arm angles in rad; see
         :func:`angles_from_peak`.
+    :param callable check_cancelled:
+        Optional caller-thread cancellation checkpoint between HKL hypotheses.
     :returns:
         Candidate UB seeds sorted by increasing score.
     :rtype: list[UBSeed]
@@ -939,6 +979,8 @@ def rank_ub_seeds(
             qnorm_scale=qnorm_scale,
         )
         for hkl, norm in zip(hkls, norms):
+            if check_cancelled is not None:
+                check_cancelled()
             try:
                 U = seed_u_from_single_reflection(ub_calculator, pos, hkl)
             except Exception:
