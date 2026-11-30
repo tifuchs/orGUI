@@ -8,8 +8,12 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 Other user-visible changes:
 
 - Automatic UB assignments require a significant rocking peak in raw photon
-  counts and a localized increase at the refined detector position. The
-  false-positive limit accounts for the rocking widths and apertures tested.
+  counts and a localized increase at the refined detector position. The count
+  test uses the fine centroid curve's pixels and frames before detector
+  background subtraction. The dialog uses the projected corners of the δ/γ
+  acceptance interval to size both detector ROIs by default, with a manual
+  pixel-size override under Peak refinement. The false-positive limit
+  accounts for the rocking widths and apertures tested.
   Matching the calculated structure-factor intensity ratio is now opt-in.
 - Automatic UB search and calculated Bragg reflection addition can exclude
   peaks above or below the sample horizon using surface-frame gamma.

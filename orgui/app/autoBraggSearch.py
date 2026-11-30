@@ -57,10 +57,10 @@ class RockingEvidence:
 
 def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1, *,
                        core_counts=None, core_trials=1, refined_offset=0):
-    """Test for a positive count excess around a fixed candidate frame.
+    """Test for a positive count excess around the supplied centre frame.
 
     :param counts: Independent raw photon counts in a fixed masked detector ROI.
-    :param offsets: Frame indices relative to the original candidate frame.
+    :param offsets: Frame indices relative to the centre of the signal window.
     :param exposure: Positive exposure times in seconds, or equal weights.
     :param int trials: Number of candidate windows for Bonferroni correction.
     :param half_width: Signal half-width in frames. With None, compare half-widths
@@ -504,15 +504,16 @@ def refine_peak_3d(
     fscan,
     candidate,
     axis_half_width=1.0,
-    roi_size=(80, 80),
+    roi_size=None,
     fine_axis_half_width=0.4,
-    fine_roi_size=(40, 40),
+    fine_roi_size=None,
     mask=None,
     background_image=None,
     excluded_images=(),
     max_workers=1,
     check_cancelled=None,
     peak_half_width=None,
+    roi_at_frame=None,
 ):
     """Refine one Bragg-peak candidate by detector COM and rocking COM.
 
@@ -543,6 +544,9 @@ def refine_peak_3d(
         Optional caller-thread cancellation checkpoint during image reads.
     :param peak_half_width: Optional fixed count-test half-width in frames.
         By default select the window from the raw rocking counts.
+    :param roi_at_frame: Optional callable returning half-open row and column
+        bounds for a frame and (x, y) pixel anchor. Explicit pixel sizes override
+        it per pass. Without either, the coarse/fine sizes are 80/40 pixels.
     :returns:
         Refined peak.
     :rtype: RefinedPeak
@@ -557,33 +561,30 @@ def refine_peak_3d(
         kwargs["mask"] = mask
     if background_image is not None:
         kwargs["background_image"] = background_image
-    axis0 = float(fscan.axis[candidate.imageno])
-    coarse = imagePeakFinder.find_COM_Image(
-        candidate.xy,
-        roi_size[1],
-        roi_size[0],
-        fscan,
-        [axis0 - axis_half_width, axis0 + axis_half_width],
-        count_roi=(candidate.xy, fine_roi_size),
-        **kwargs,
+    def refine_pass(frame, xy, half_width, size, default_size, collect_counts):
+        bounds = None
+        if size is None:
+            size = (default_size, default_size)
+            if roi_at_frame is not None:
+                bounds = roi_at_frame(frame, xy)
+                size = bounds[:, 1] - bounds[:, 0]
+        axis = fscan.axis[frame]
+        return imagePeakFinder.find_COM_Image(
+            xy, size[1], size[0], fscan, [axis - half_width, axis + half_width],
+            fixed_roi_bounds=bounds, return_rocking_curve=collect_counts,
+            return_rocking_counts=collect_counts, **kwargs,
+        )
+
+    coarse = refine_pass(candidate.imageno, candidate.xy, axis_half_width,
+                         roi_size, 80, False)
+    result = refine_pass(
+        coarse["com_frame"], coarse["xy"], fine_axis_half_width, fine_roi_size, 40, True
     )
-    result = imagePeakFinder.find_COM_Image(
-        coarse["xy"],
-        fine_roi_size[1],
-        fine_roi_size[0],
-        fscan,
-        [
-            coarse["axis_com"] - fine_axis_half_width,
-            coarse["axis_com"] + fine_axis_half_width,
-        ],
-        return_rocking_curve=True,
-        **kwargs,
-    )
-    imageno = int(np.argmin(np.abs(fscan.axis - result["axis_com"])))
-    evidence = _refined_count_evidence(
-        fscan, coarse, result["xy"], imageno, candidate.imageno,
-        excluded_images, peak_half_width,
-    )
+    imageno = result["com_frame"]
+    # A projected rectangle is determined by its integer pixel and frame.
+    # Extra round-to-even size variants only arise for explicit pixel spans.
+    evidence = _refined_count_evidence(fscan, result, excluded_images, peak_half_width,
+                                       () if fine_roi_size is None else fine_roi_size)
     return RefinedPeak(
         candidate=candidate,
         xy=np.asarray(result["xy"], dtype=float),
@@ -596,11 +597,12 @@ def refine_peak_3d(
     )
 
 
-def _refined_count_evidence(scan, coarse, xy, frame, predicted, excluded, half_width):
-    """Test the aperture nearest the measured position using the original raw reads."""
-    bounds = coarse["core_bounds"]
+def _refined_count_evidence(scan, fine, excluded, half_width, roi_size):
+    """Test the shared fine curve at its measured rocking and detector centroid."""
+    bounds = fine["core_bounds"]
     if bounds is None:
         return None
+    xy = fine["xy"]
     # Pixel coordinates denote centres. The physical edge is half a pixel
     # before either exclusive slice bound.
     inside = np.all((xy >= bounds[:, :2] - .5) & (xy < bounds[:, 2:] - .5), axis=1)
@@ -609,19 +611,24 @@ def _refined_count_evidence(scan, coarse, xy, frame, predicted, excluded, half_w
         return None
     centers = (bounds[indices, :2] + bounds[indices, 2:] - 1) / 2
     core = indices[np.argmin(np.linalg.norm(centers - xy, axis=1))]
-    counts = coarse["raw_counts"]
-    frames = coarse["first_frame"] + np.arange(len(counts))
+    counts = fine["raw_counts"]
+    frames = fine["first_frame"] + np.arange(len(counts))
     included = ~np.isin(frames, list(excluded))
     times = getattr(scan, "exposure_time", None)
     times = np.asarray(1. if times is None else times, dtype=float)
     if times.size != 1 and times.shape != (len(scan),):
         return None
     times = np.broadcast_to(times.reshape(-1), (len(scan),))
+    # The coarse COM picks the fine frame range, then the fine COM picks a
+    # centre within it. Count both choices in the scan-wide search bound.
+    # roiCoords rounds both pixel edges: an odd requested span can give three
+    # integer widths depending on whether its edges land on half-pixels.
+    shapes = 3 ** sum(int(size) % 2 for size in roi_size)
+    trials = len(scan) * fine["detector_pixels"] * len(frames) * shapes
     return rocking_count_test(
-        counts[included], frames[included] - predicted, times[frames[included]],
-        len(scan) * coarse["detector_pixels"], half_width,
-        core_counts=coarse["core_counts"][included, core], core_trials=len(bounds),
-        refined_offset=frame - predicted,
+        counts[included], frames[included] - fine["com_frame"], times[frames[included]],
+        trials, half_width, core_counts=fine["core_counts"][included, core],
+        core_trials=len(bounds),
     )
 
 

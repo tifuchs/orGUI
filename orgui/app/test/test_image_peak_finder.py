@@ -1,7 +1,35 @@
 import numpy as np
+import pytest
 
 from orgui.app import imagePeakFinder
 from orgui.backend.scans import SimulationScan
+
+
+@pytest.mark.parametrize("use_background", [False, True])
+def test_shared_curve_matches_existing_centroid_curve_at_clipped_roi(use_background):
+    """Both uses share odd-width ROI rounding, clipping, mask and excluded frames."""
+    scan = SimulationScan((8, 8), 0., 6., 7)
+    scan.images[:] = np.arange(64).reshape(8, 8) + 10
+    scan.images[3, 2, 0] += 500
+    scan.images[4, 1, 0] += .5  # Non-count data can locate a COM but cannot be tested.
+    mask = np.zeros((8, 8), bool)
+    mask[2, 1] = True
+    bg = np.arange(64).reshape(8, 8) / 4 if use_background else None
+    options = dict(mask=mask, excluded_images=[1], background_image=bg,
+                   return_rocking_curve=True)
+    args = ([.5, 2.5], 5, 3, scan, [0., 6.])
+    original = imagePeakFinder.find_COM_Image(*args, **options)
+    shared = imagePeakFinder.find_COM_Image(
+        *args, return_rocking_counts=True, **options,
+    )
+    np.testing.assert_allclose(shared["rocking_curve"], original["rocking_curve"])
+    np.testing.assert_allclose(shared["xy"], original["xy"])
+    assert shared["axis_com"] == original["axis_com"]
+    # roiCoords clips the x extent to [0,3) and rounds the y extent to [1,4).
+    usable = ~mask[1:4, :3]
+    expected = scan.images[:, 1:4, :3][:, usable].sum(axis=1)
+    expected[[1, 4]] = np.nan
+    np.testing.assert_allclose(shared["raw_counts"], expected)
 
 
 def test_calc_image_range_subtracts_background_for_max_sum_and_rocking_curve():

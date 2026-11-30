@@ -59,12 +59,12 @@ def test_rocking_test_requires_true_counts_exposure_and_both_sidebands(bad):
     assert autoBraggSearch.rocking_count_test(counts, offsets, 1.) is None
 
 
-def test_refinement_tests_original_raw_aperture_with_mask_and_exposure():
-    """Background subtraction, COM motion and exclusions preserve test counts."""
+def test_refinement_tests_same_fine_curve_after_recentering():
+    """The fine ROI follows the peak and supplies both the COM and raw evidence."""
     scan = SimulationScan((12, 12), 6., -6., 13)
     scan.images[:] = 10.
     scan.images[6, 5, 5] += 50
-    scan.images[6, 5, 8] += 2000  # Pull coarse COM away from the test aperture.
+    scan.images[6, 5, 8] += 2000  # Outside the fine ROI at the original prediction.
     scan.images[:, 5, 6] = 777.
     scan.images[1, 5, 5] += 500
     mask = np.zeros((12, 12), bool)
@@ -73,7 +73,7 @@ def test_refinement_tests_original_raw_aperture_with_mask_and_exposure():
     scan.exposure_time[5:8] = 2.
     options = dict(
         axis_half_width=6., fine_axis_half_width=3., roi_size=(10, 10),
-        fine_roi_size=(3, 3), mask=mask, excluded_images=[1], peak_half_width=1,
+        fine_roi_size=(3, 3), mask=mask, excluded_images=[1, 4], peak_half_width=1,
         background_image=np.full(mask.shape, 9.),
     )
     peak = autoBraggSearch.refine_peak_3d(
@@ -81,15 +81,20 @@ def test_refinement_tests_original_raw_aperture_with_mask_and_exposure():
         **options,
     )
     assert peak.xy[0] > 6
-    assert peak.evidence is None
-    scan.images[6, 5, 8] -= 2000
+    np.testing.assert_array_equal(peak.rocking_axis, scan.axis[3:10])
+    # Eight unmasked pixels contribute 10 raw or 1 corrected count per frame.
+    np.testing.assert_allclose(peak.rocking_curve, [8, np.nan, 8, 2008, 8, 8, 8])
+    result = peak.evidence
+    assert (result.on, result.off) == (3 * 80 + 2000, 2 * 80)
+    assert result.excess == pytest.approx(result.on - 6 / 2 * result.off)
+    assert result.scan_p < .01
+
+    # A narrower fine curve cannot borrow sidebands from the coarse search.
+    options["fine_axis_half_width"] = 2.
     peak = autoBraggSearch.refine_peak_3d(
         scan, autoBraggSearch.ImageMaximum(6, np.array([5, 5]), 60.), **options,
     )
-    result = peak.evidence
-    assert (result.on, result.off) == (3 * 80 + 50, 7 * 80)
-    assert result.excess == pytest.approx(result.on - 6 / 7 * result.off)
-    assert result.scan_p == 1.  # Negative temporal excess despite a local spot.
+    assert peak.evidence is None
 
 
 def test_reported_counts_distinguish_diffuse_excess_from_localized_spot():

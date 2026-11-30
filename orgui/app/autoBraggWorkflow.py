@@ -25,7 +25,7 @@
 
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
-from functools import lru_cache
+from functools import lru_cache, partial
 import logging
 
 import numpy as np
@@ -53,7 +53,7 @@ def _significant_peak(peak, alpha, status_callback):
     accepted = evidence is not None and evidence.scan_p <= alpha
     if evidence is None:
         reason = ("count test unavailable: check raw counts, exposure, both sidebands "
-                  "and whether the refined point is inside the tested ROI and window")
+                  "in the fine rocking window and the refined position in its ROI")
     else:
         spot = ""
         if evidence.core_counts is not None:
@@ -63,7 +63,8 @@ def _significant_peak(peak, alpha, status_callback):
                   f"on/off={evidence.on}/{evidence.off}, excess={evidence.excess:.4g} "
                   f"counts, rocking p={evidence.local_p:.3g}, "
                   f"{spot}scan p={evidence.scan_p:.3g} (limit {alpha:.3g})")
-    message = f"Rocking test at candidate image {peak.candidate.imageno}: {reason}."
+    message = (f"Rocking test at refined image {peak.imageno} "
+               f"(candidate {peak.candidate.imageno}): {reason}.")
     if status_callback is not None:
         event = "peak_significance" if accepted else "rejected"
         status_callback(event, message=message)
@@ -151,6 +152,45 @@ class AutoBraggWorkflow:
     def __getattr__(self, name):
         """Delegate unknown attributes to the wrapped ``orGUI`` instance."""
         return getattr(self.gui, name)
+
+    def _roi_resolver(self, limits):
+        if limits is None:
+            return None
+        return partial(self._project_detector_roi, np.deg2rad(limits[:2]))
+
+    def _project_detector_roi(self, half_widths, frame, xy):
+        """Return half-open (row, column) bounds of the four surface-angle corners."""
+        detector = self.ubcalc.detectorCal
+        shape = np.asarray(detector.detector.shape)
+        # A discrete anchor gives one possible aperture per frame and pixel for
+        # the scan-wide count test, including after data-driven recentering.
+        row, col = np.rint(xy[::-1])
+        if not (0 <= row < shape[0] and 0 <= col < shape[1]):
+            raise ValueError("Angular ROI centre is outside the detector")
+        mu, _ = self.getMuOm(frame)
+        arm = self.getArmAngles(frame)
+        gamma, delta = detector.surfaceAnglesPoint(
+            np.array([row]), np.array([col]), mu, *arm,
+        )
+        d_delta, d_gamma = half_widths
+        gammas = gamma[0] + d_gamma * np.array([-1, -1, 1, 1])
+        deltas = delta[0] + d_delta * np.array([-1, 1, -1, 1])
+        # The calibration reports principal surface angles. A very wide
+        # interval must not fold back onto the detector through the inverse.
+        if np.any(np.abs(gammas) >= np.pi / 2) or np.any(np.abs(deltas) >= np.pi / 2):
+            grange, drange = detector.rangegamdel(mu, *arm)
+            gammas = np.clip(gammas, *grange)
+            deltas = np.clip(deltas, *drange)
+        corners = detector.pixelsSurfaceAngles(gammas, deltas, mu, *arm)
+        if not np.isfinite(corners).all():
+            raise ValueError("Cannot project the angular ROI onto the detector")
+        # Integer coordinates denote pixel centres. Include the pixel touched
+        # by each extremum and clip the half-open slices to the measured image.
+        lo = np.clip(np.floor(corners.min(axis=0) + .5), 0, shape).astype(int)
+        hi = np.clip(np.floor(corners.max(axis=0) + .5) + 1, 0, shape).astype(int)
+        if not np.all((lo <= (row, col)) & ((row, col) < hi)):
+            raise ValueError("Projected angular ROI does not contain its centre")
+        return np.column_stack((lo, hi))
 
     def _horizon_mask_resolver(self, gamma_allowed, detector_mask):
         """Resolve a maximum-search mask from each frame's incidence and arm angles."""
@@ -321,8 +361,8 @@ class AutoBraggWorkflow:
             )
         axis_half_width = kwargs.get("axis_half_width", 1.0)
         fine_axis_half_width = kwargs.get("fine_axis_half_width", 0.4)
-        roi_size = kwargs.get("roi_size", (80, 80))
-        fine_roi_size = kwargs.get("fine_roi_size", (40, 40))
+        roi_size = kwargs.get("roi_size")
+        fine_roi_size = kwargs.get("fine_roi_size")
 
         mask = self.get_detector_mask()
         if mask is None:
@@ -739,10 +779,17 @@ class AutoBraggWorkflow:
                     message=(f"Stopped after {max_candidates} rejected candidates."),
                 )
                 return None
+            if hkl_candidate_mode == "detector_position":
+                seed_limits = (retry_assignment_limits if adaptive_matching
+                               else assignment_limits)
+            else:
+                seed_limits = (retry_confirmation_limits if adaptive_matching
+                               else confirmation_limits)
             try:
                 peak = autoBraggSearch.refine_peak_3d(
                     self.fscan,
                     maximum,
+                    roi_at_frame=self._roi_resolver(seed_limits),
                     axis_half_width=axis_half_width,
                     peak_half_width=peak_half_width,
                     roi_size=roi_size,
@@ -1400,8 +1447,9 @@ class AutoBraggWorkflow:
         mask=None,
         axis_half_width=1.0,
         fine_axis_half_width=0.4,
-        roi_size=(80, 80),
-        fine_roi_size=(40, 40),
+        roi_size=None,
+        fine_roi_size=None,
+        roi_at_frame=None,
     ):
         """Return observed/calculated intensity scale for one reflection."""
         candidate = autoBraggSearch.ImageMaximum(
@@ -1412,6 +1460,7 @@ class AutoBraggWorkflow:
         peak = autoBraggSearch.refine_peak_3d(
             self.fscan,
             candidate,
+            roi_at_frame=roi_at_frame,
             axis_half_width=axis_half_width,
             roi_size=roi_size,
             fine_axis_half_width=fine_axis_half_width,
@@ -1476,8 +1525,9 @@ class AutoBraggWorkflow:
         intensity_ratio_tolerance = kwargs.get("intensity_ratio_tolerance", 0.5)
         axis_half_width = kwargs.get("axis_half_width", 1.0)
         fine_axis_half_width = kwargs.get("fine_axis_half_width", 0.4)
-        roi_size = kwargs.get("roi_size", (80, 80))
-        fine_roi_size = kwargs.get("fine_roi_size", (40, 40))
+        roi_size = kwargs.get("roi_size")
+        fine_roi_size = kwargs.get("fine_roi_size")
+        roi_at_frame = self._roi_resolver(angle_limits)
         pixel_tolerance = kwargs.get(
             "additional_pixel_tolerance",
             kwargs.get("confirmation_pixel_tolerance", 8.0),
@@ -1507,6 +1557,7 @@ class AutoBraggWorkflow:
                 try:
                     scale, _peak = self._automaticReflectionIntensityScale(
                         refl,
+                        roi_at_frame=roi_at_frame,
                         mask=mask,
                         axis_half_width=axis_half_width,
                         fine_axis_half_width=fine_axis_half_width,
@@ -1573,6 +1624,7 @@ class AutoBraggWorkflow:
                     peak = autoBraggSearch.refine_peak_3d(
                         self.fscan,
                         maximum,
+                        roi_at_frame=roi_at_frame,
                         axis_half_width=axis_half_width,
                         peak_half_width=peak_half_width,
                         roi_size=roi_size,
@@ -1767,8 +1819,8 @@ class AutoBraggWorkflow:
         max_q=None,
         axis_half_width=1.0,
         fine_axis_half_width=0.4,
-        roi_size=(80, 80),
-        fine_roi_size=(40, 40),
+        roi_size=None,
+        fine_roi_size=None,
         pixel_tolerance=8.0,
         image_tolerance=3,
         max_reflections=12,
@@ -1842,6 +1894,7 @@ class AutoBraggWorkflow:
                         peak = autoBraggSearch.refine_peak_3d(
                             self.fscan,
                             candidate,
+                            roi_at_frame=self._roi_resolver(angle_limits),
                             axis_half_width=axis_half_width,
                             peak_half_width=peak_half_width,
                             roi_size=roi_size,

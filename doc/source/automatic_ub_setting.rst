@@ -57,7 +57,7 @@ The ``seed UB`` button performs the following sequence:
    Images are read only until a sharp candidate is detected and validated.
 2. Refine the candidate by a local three-dimensional peak search over detector
    position and scan-axis position.
-3. Test the raw rocking counts at the original candidate position. For a
+3. Test the raw counts from the fine centroid's pixel ROI and rocking frames. For a
    significant excess, convert the refined peak to a measured momentum-transfer
    norm and generate candidate ``hkl`` assignments.
 4. For each candidate ``hkl``, calculate a one-reflection ``U`` matrix using
@@ -65,8 +65,8 @@ The ``seed UB`` button performs the following sequence:
 5. Predict additional allowed Bragg reflections from the trial ``U`` matrix.
 6. Refine the predicted confirmation reflection by another local
    three-dimensional peak search.
-7. Require a significant count excess at the predicted confirmation position
-   and a refined peak within its detector and rocking angle tolerances.
+7. Require a significant count excess on the confirmation peak's fine curve
+   and a refined position within the detector and rocking angle tolerances.
 8. Validate the seed and confirmation intensities against the calculated
    structure-factor intensities, when intensity validation is enabled.
 9. Add the seed and confirmation reflections to the reference-reflection table,
@@ -142,7 +142,8 @@ when adding calculated reflections after a successful seed and when running
    near the refined pixel than in its rocking sidebands (one-sided Fisher exact
    probability :math:`p_s`).
    Accept when :math:`\min(1,MK\min_w\max(p_{r,w},A p_{s,w}))\le\alpha`, where
-   :math:`M` is pixels times frames, :math:`K` counts candidate widths, :math:`A`
+   :math:`M` bounds the pixel ROI placements, fine frame ranges and peak
+   centres searched, :math:`K` counts candidate widths, :math:`A`
    counts detector apertures, and the default :math:`\alpha` is 1%.
 
 ``Also require calculated |F|² match``
@@ -182,16 +183,19 @@ Expand ``Advanced settings`` to adjust the following groups.
   lattice-scale matches. Detector-position mode also offers a broad detector
   region and a delta/gamma outlier cutoff. Both are fractions of the
   detector extent.
-* **Peak refinement.** Set the coarse and fine local search windows for the
-  rocking axis (degrees) and detector ROI (vertical and horizontal pixels).
-  These windows determine where refinement can find a peak. The angular
-  matching tolerances determine whether the refined peak qualifies.
+* **Peak refinement.** Each pass projects the four corners
+  :math:`(\delta_0 \pm t_\delta,\gamma_0 \pm t_\gamma)` around the nearest
+  detector pixel at its centre frame and uses the enclosing pixel rectangle,
+  clipped to the detector. Select **Override detector ROI size in pixels**
+  to enter coarse and fine heights and widths (initially 80 × 80 and 40 × 40
+  pixels), and allow background on both sides of the peak when setting the fine
+  rocking half-width.
 
 For scripts, pass the dialog's ``get_options()`` result to use its angular
 settings. For example, ``confirmation_angle_tolerances_deg=(0.10, 0.10, 0.30)``
 sets the delta, gamma and rocking half-widths for confirmation and calculated
-addition. Existing calls that supply only pixel and image tolerances continue
-to use those units.
+addition. Scripts can override either projected ROI with an explicit
+``roi_size`` or ``fine_roi_size`` in (height, width) pixels.
 
 Status Dialog and Additional Reflections
 ----------------------------------------

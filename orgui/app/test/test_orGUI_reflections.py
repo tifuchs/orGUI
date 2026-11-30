@@ -222,8 +222,19 @@ def test_auto_bragg_options_show_shared_controls_and_contextual_advanced_fields(
     )
     assert options["additional_q_tolerance"] == pytest.approx(.25)
     assert options["adaptive_after_candidates"] == 5
-    assert options["roi_size"] == (80, 80)
-    assert options["fine_roi_size"] == (40, 40)
+    assert "roi_size" not in options and "fine_roi_size" not in options
+    fields = (dialog.roiVSize, dialog.roiHSize,
+              dialog.fineRoiVSize, dialog.fineRoiHSize)
+    assert not any(field.isEnabled() for field in fields)
+    dialog.manualRoiGroup.setChecked(True)
+    assert all(field.isEnabled() for field in fields)
+    assert [field.value() for field in fields] == [80, 80, 40, 40]
+    for field, value in zip(fields, (70, 90, 24, 36)):
+        field.setValue(value)
+    expected = dict(options, roi_size=(70, 90), fine_roi_size=(24, 36))
+    assert dialog.get_options() == expected
+    dialog.manualRoiGroup.setChecked(False)
+    assert dialog.get_options() == options
     for index, excluded in enumerate(("below", "above"), start=1):
         dialog.sampleHorizon.setCurrentIndex(index)
         assert dialog.get_options()["exclude_horizon"] == excluded

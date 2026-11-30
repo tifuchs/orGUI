@@ -1419,9 +1419,8 @@ class AutoBraggOptionsDialog(qt.QDialog):
         )
         self.detectorTolerance = self._number(
             basic, "Detector angle tolerance:", 0.10, 0.0001, 180., "°",
-            "Maximum difference along each of surface δ and γ for confirmation "
-            "and calculated additions. Initial detector-position assignment uses "
-            "a wider limit.",
+            "Half-width along surface δ and γ for the detector ROI and angular "
+            "match. Initial detector-position assignment uses a wider limit.",
         )
         self.rockingLabel = qt.QLabel("Rocking angle tolerance:")
         self.rockingTolerance = self._number(
@@ -1517,10 +1516,18 @@ class AutoBraggOptionsDialog(qt.QDialog):
                                           1., 0.001, 100000., "°")
         self.fineAxisHalfWidth = self._number(form, "Fine rocking half-width:",
                                               0.4, 0.001, 100000., "°")
-        self.roiVSize = self._number(form, "Coarse ROI height:", 80, 1, 100000, " px")
-        self.roiHSize = self._number(form, "Coarse ROI width:", 80, 1, 100000, " px")
-        self.fineRoiVSize = self._number(form, "Fine ROI height:", 40, 1, 100000, " px")
-        self.fineRoiHSize = self._number(form, "Fine ROI width:", 40, 1, 100000, " px")
+        self.manualRoiGroup = qt.QGroupBox("Override detector ROI size in pixels")
+        self.manualRoiGroup.setCheckable(True)
+        self.manualRoiGroup.setChecked(False)
+        self.manualRoiGroup.setToolTip(
+            "When unchecked, the δ and γ tolerances determine the detector ROI."
+        )
+        form.addRow(self.manualRoiGroup)
+        roi_form = qt.QFormLayout(self.manualRoiGroup)
+        self.roiVSize = self._number(roi_form, "Coarse height:", 80, 1, 100000, " px")
+        self.roiHSize = self._number(roi_form, "Coarse width:", 80, 1, 100000, " px")
+        self.fineRoiVSize = self._number(roi_form, "Fine height:", 40, 1, 100000, " px")
+        self.fineRoiHSize = self._number(roi_form, "Fine width:", 40, 1, 100000, " px")
 
         self.advancedButton.toggled.connect(self._show_advanced)
         self.hklMode.currentIndexChanged.connect(self._update_fields)
@@ -1594,7 +1601,7 @@ class AutoBraggOptionsDialog(qt.QDialog):
         assignment = self.assignmentFactor.value()
         retry = self.retryMultiplier.value()
         retry_rocking = self.retryRocking.value() or retry * rocking
-        return {
+        options = {
             "exclude_horizon": self.sampleHorizon.currentData(),
             "hkl_candidate_mode": self.hklMode.currentData(),
             "qnorm_tolerance": self.qnormTolerance.value(),
@@ -1628,14 +1635,18 @@ class AutoBraggOptionsDialog(qt.QDialog):
             ),
             "axis_half_width": self.axisHalfWidth.value(),
             "fine_axis_half_width": self.fineAxisHalfWidth.value(),
-            "roi_size": (self.roiVSize.value(), self.roiHSize.value()),
-            "fine_roi_size": (self.fineRoiVSize.value(), self.fineRoiHSize.value()),
             "assignment_reflections": self.assignmentReflections.value(),
             "max_seed_hypotheses": self.maxSeedHypotheses.value(),
             "confirmation_reflections": self.confirmationReflections.value(),
             "intensity_ratio_check": self.intensityRatioCheck.isChecked(),
             "peak_alpha": self.peakAlphaPercent.value() / 100.,
         }
+        if self.manualRoiGroup.isChecked():
+            options["roi_size"] = (self.roiVSize.value(), self.roiHSize.value())
+            options["fine_roi_size"] = (
+                self.fineRoiVSize.value(), self.fineRoiHSize.value()
+            )
+        return options
 
 
 class PeakReflDialog(qt.QDialog):

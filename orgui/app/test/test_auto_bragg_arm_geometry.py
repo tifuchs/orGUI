@@ -75,6 +75,70 @@ def _peak(imageno, xy):
     )
 
 
+@pytest.mark.parametrize("xy", [(530, 350), (1, 1098)])
+def test_angular_roi_bounds_enclose_four_corners_at_measured_arm(xy):
+    detector = _detector()
+    scan = SimulationScan((1, 1), 1., 4., 4, axis="mu", fixed=3.)
+    scan.gamma_arm = np.array([0., 5., 10., 15.])
+    scan.delta_arm = np.array([0., 12., 24., 36.])
+    gui = _gui(scan, detector)
+    frame = 3
+    bounds = AutoBraggWorkflow(gui)._roi_resolver((.45, .12, .3))(frame, xy)
+    mu, _ = gui.getMuOm(frame)
+    arm = gui.getArmAngles(frame)
+    g, d = detector.surfaceAnglesPoint(np.array([xy[1]]), np.array([xy[0]]), mu, *arm)
+    corners = np.vstack([
+        detector.pixelsSurfaceAngles(g + np.deg2rad(dg), d + np.deg2rad(dd), mu, *arm)
+        for dg in (-.12, .12) for dd in (-.45, .45)
+    ])
+    corner_pixels = np.floor(corners + .5).astype(int)
+    np.testing.assert_array_equal(bounds[:, 0], corner_pixels.min(axis=0).clip(min=0))
+    np.testing.assert_array_equal(bounds[:, 1], np.minimum(
+        detector.detector.shape, corner_pixels.max(axis=0) + 1,
+    ))
+
+
+def test_wide_angular_roi_spans_detector():
+    detector = _detector()
+    scan = SimulationScan((1, 1), 0., 1., 2)
+    project = AutoBraggWorkflow(_gui(scan, detector))._roi_resolver((180., 180., .3))
+    np.testing.assert_array_equal(project(0, (450, 300)), [[0, 1100], [0, 800]])
+
+
+def test_projected_fine_roi_supplies_centroid_and_poisson_counts():
+    shape = (48, 64)
+    detector = _detector()
+    detector.setFit2D(400, 30, 24, tilt=8, tiltPlanRotation=25,
+                      pixelX=200, pixelY=150)
+    detector.detector.shape = shape
+    scan = SimulationScan(shape, -6., 6., 13)
+    scan.images[:] = 2.
+    scan.images[7, 24, 4] += 2000
+    scan.images[7, 15, 0] += 8000  # Outside the angular box.
+    project = AutoBraggWorkflow(_gui(scan, detector))._roi_resolver((.14, .09, .3))
+    passes = []
+
+    def project_and_record(frame, xy):
+        bounds = project(frame, xy)
+        passes.append((frame, bounds))
+        return bounds
+
+    peak = autoBraggSearch.refine_peak_3d(
+        scan, autoBraggSearch.ImageMaximum(6, np.array([1., 24.]), 2.),
+        axis_half_width=6., fine_axis_half_width=3., roi_at_frame=project_and_record,
+        background_image=np.full(shape, 2.), peak_half_width=0,
+    )
+    assert [frame for frame, _ in passes] == [6, 7]
+    assert passes[0][1][1, 0] == 0
+    assert not np.array_equal(passes[0][1], passes[1][1])
+    np.testing.assert_allclose(peak.xy, [4, 24])
+    np.testing.assert_allclose(peak.rocking_curve, [0, 0, 0, 2000, 0, 0, 0])
+    pixels = np.prod(np.diff(passes[1][1], axis=1))
+    assert peak.evidence.on == 2000 + 2 * pixels
+    assert peak.evidence.off == 4 * 2 * pixels
+    assert peak.evidence.scan_p < .01
+
+
 @pytest.mark.parametrize("excluded,sign,mode", [
     ("below", 1, "detector_position"), ("above", -1, "qnorm"),
 ])
