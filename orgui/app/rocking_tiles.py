@@ -163,7 +163,7 @@ class _FrameRuns:
             dataset, "dtype"
         ):
             dataset = np.asarray(dataset)
-        prefix = () if rows == () else (rows,)
+        prefix = () if isinstance(rows, tuple) and not rows else (rows,)
         parts = [
             dataset[prefix + (slice(a, b),)]
             for a, b in zip(self.starts, self.stops, strict=True)

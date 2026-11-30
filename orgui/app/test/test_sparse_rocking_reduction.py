@@ -395,7 +395,11 @@ def test_sparse_api_dense_shape_and_plot_reads(tmp_path, monkeypatch):
             plotted.update(axis=x, curve=y, errors=kwargs["yerror"])
             return "row"
 
-        reader._currentRoInfo.update(type="static", HKL_pk=[[1, 2, 3]], s=[0])
+        g["integration/sig/anchor"] = [True, False]
+        g["integration/bg/anchor"] = [False, True]
+        reader._currentRoInfo.update(
+            type="static", HKL_pk=[[1, 2, 3], [2, 3, 4]], s=[0, 1]
+        )
         reader.plotROIselect = SimpleNamespace(
             setGraphTitle=lambda t: None,
             clear=lambda: None,
@@ -407,9 +411,14 @@ def test_sparse_api_dense_shape_and_plot_reads(tmp_path, monkeypatch):
         reader.curveSlider.setIndex = lambda i: None
         reader.get_roi1D_info = lambda i: {}
         reader.autozoom_checkbox = SimpleNamespace(isChecked=lambda: False)
-        reader.plotRoCurve(0)
+        reader._idx = 1
+        reader.onToPreviousAnchor()
+        assert reader._idx == 0
         np.testing.assert_equal(plotted["axis"], [1, 2, 3, np.nan, 6, 7, 8])
         assert np.isnan(plotted["curve"][3]) and np.isnan(plotted["errors"][3])
+        reader.onToNextAnchor()
+        assert reader._idx == 1
+        assert all(values.size == 0 for values in plotted.values())
 
 
 @pytest.mark.parametrize(
