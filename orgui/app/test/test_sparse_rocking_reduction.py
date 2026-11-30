@@ -51,6 +51,8 @@ def _aperture_span(detector, center, y_edges, x_edges, alpha):
 
 class _Reader(RockingPeakIntegrator):
     def __init__(self, h5, axis):
+        _Reader._app = qt.QApplication.instance() or qt.QApplication([])
+        qt.QMainWindow.__init__(self)
         # The scientific adapter uses only these captured settings.
         self.database = SimpleNamespace(nxfile=h5, config_target=SimpleNamespace())
         self._currentRoInfo = {
