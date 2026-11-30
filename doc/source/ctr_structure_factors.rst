@@ -1849,11 +1849,21 @@ is resolved from the stack at evaluation time, including after a round trip.
 An empty explicit ``films=()`` is rejected rather than treated as unrestricted.
 
 Finite dissolution currently requires one rough surface, unit component
-weights and common outer domains within the dissolving stack, and ordered
-interface-front heights. Configurations
-with nonmonotonic front heights, attached water or depth-dependent
-crystallinity are unsupported and raise errors. Existing models using these
-features can retain their surface-correction behavior with ``boundary=LegacySurfaceBoundary()``.
+weights and common outer domains within the dissolving stack. Configurations
+with attached water or depth-dependent crystallinity are unsupported and raise
+errors. Existing models using these features can retain their
+surface-correction behavior with ``boundary=LegacySurfaceBoundary()``.
+
+The discrete front states remove material by height, one structural index per
+step. Each index, including both sides of an interface layer, has an
+occupancy-weighted plane height in Angstrom; state ``k`` retains every atomic
+plane below the midpoint between its last retained and first removed index
+plane, so no state keeps material above removed material. With coincident
+interface sides, for example at full strain coupling, this is exactly the
+structural-index order. Weakly strain-coupled interfaces between mismatched
+lattices place the two sides of one index at different heights; far from the
+registry they can sit a layer or more apart, and such interfaces now dissolve
+by height instead of being rejected.
 
 Native overlayers above the target surface remain outside the removable
 inventory. They are stacked at the realized mean front height in Angstrom and

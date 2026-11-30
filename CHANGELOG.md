@@ -1219,6 +1219,15 @@ Scientific correctness and performance fixes:
   conversion as `flux_factor`, on DWBA results and terrace/dissolution
   ensemble results.
 
+- Finite-film dissolution now removes material by height through relaxed
+  (weakly strain-coupled) interfaces between mismatched lattices, where the two
+  sides of one structural index can sit layers apart. Depending on the drift
+  direction, such stacks were either rejected as having unordered front
+  heights, and now evaluate, or accepted while keeping atomic planes above
+  removed material; the states, CTRs and front statistics of the latter change,
+  and affected dissolution fits need reevaluation. Coupled interfaces and
+  matched lattices keep exactly the previous states.
+
 A ***critical bug*** was fixed that affects rocking-scan ROI integration:
 
 - Versions up to and including v1.5.0 under-subtracted background when more

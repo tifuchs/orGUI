@@ -446,14 +446,15 @@ def test_default_requires_an_explicit_finite_inventory():
         crystal.F(*_hkl())
 
 
-def test_inferred_selection_does_not_hide_unordered_interface_fronts():
+def test_inferred_selection_does_not_hide_topology_errors():
     """Automatic selection preserves topology validation instead of falling back."""
     from .test_CTRinterface_anchors import _stack
 
     crystal = _stack(width=64.25, registry=2, coupling=0., mismatch=.85,
                      offset=.2, interface_width=.5)
     crystal.setParameters([0.])
+    crystal.weights[[c.name for c in crystal.uc_surface_list].index("film")] = .5
     crystal["surface"].boundary = FiniteFilmBoundary()
     crystal["surface"].height_support = HeightSupport()
-    with pytest.raises(ValueError, match="front heights are not ordered"):
+    with pytest.raises(ValueError, match="unit component weights"):
         crystal.F(*_hkl())

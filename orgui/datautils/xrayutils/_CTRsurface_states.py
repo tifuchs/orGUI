@@ -246,27 +246,57 @@ class _SurfaceStatePlan:
         removable = [r for r in removable if r.weight > 0]
         if not removable:
             raise ValueError("Selected Films have no represented material")
-        intervals = {}
+        # Discrete front states remove material by height, one structural
+        # index per step. Each index (both sides of an interface layer share
+        # one) has an occupancy-weighted plane height in Angstrom; sorting
+        # those gives the ladder of front positions. A record is retained in
+        # state ``keep`` when its plane lies below the midpoint between the
+        # last retained and the first removed ladder plane. Coincident
+        # interface sides give exactly the index order. Weakly strain-coupled,
+        # mismatched sides can sit layers apart; ordering them by index would
+        # remove material beneath retained layers.
+        blocks = {}
         for r in removable:
-            low, high = intervals.get(r.interval, (np.inf, -np.inf))
-            intervals[r.interval] = min(low, r.lower_A), max(high, r.upper_A)
-        self._intervals = sorted(intervals, key=lambda key: intervals[key][0])
-        self._rank = {key: i for i, key in enumerate(self._intervals)}
+            blocks.setdefault(r.interval, []).append(r)
+        planes = {key: float(np.average([r.lower_A for r in group],
+                                        weights=[r.weight for r in group]))
+                  for key, group in blocks.items()}
+        self._intervals = sorted(blocks, key=lambda key: planes[key])
+        ladder = [planes[key] for key in self._intervals]
+        cuts = np.array([-np.inf, *(.5*(a+b) for a, b in zip(ladder, ladder[1:])),
+                         np.inf])
+        block_rank = {key: i for i, key in enumerate(self._intervals)}
+
+        def step(record):
+            # A record keeps its own index's step unless its plane lies
+            # outside that step's height range. The tolerance keeps distinct
+            # indices at one height (merged interface sides) in index order.
+            own = block_rank[record.interval]
+            if cuts[own] - 1e-9 <= record.lower_A < cuts[own+1] + 1e-9:
+                return own
+            return int(np.searchsorted(cuts[1:-1], record.lower_A, side="right"))
+
+        # Aligned with ``removable``: a record with rank r is retained in every
+        # state with keep > r, so retained sets are nested prefixes.
+        self._ranks = tuple(step(r) for r in removable)
         self.minimum = -len(self._intervals)
         self.nominal_height_A = float(self.surface.below_H)
-        self._heights = [intervals[self._intervals[0]][0]]
-        self._heights.extend(intervals[key][1] for key in self._intervals)
-        if np.any(np.diff(self._heights) < -1e-9):
-            raise ValueError("Interface front heights are not ordered")
+        self._slot_records = [
+            tuple(r for r, k in zip(removable, self._ranks) if k == slot)
+            for slot in range(len(self._intervals))]
+        # Front coordinate of state keep: top of the retained material. It is
+        # monotone because retained sets are nested.
+        self._heights = [min(r.lower_A for r in removable)]
+        top = -np.inf
+        for slot in self._slot_records:
+            top = max([top, *(r.upper_A for r in slot)])
+            self._heights.append(max(top, self._heights[0]))
         self._heights[-1] = self.nominal_height_A
         self.protected_owner = (available[-len(self.films)-1]
                                 if len(available) > len(self.films) else "__bulk__")
         self.records = tuple(protected + removable)
         self._protected = tuple(protected)
         self._removable = tuple(removable)
-        self._interval_records = {
-            key: tuple(r for r in removable if r.interval == key)
-            for key in self._intervals}
         self.initial_inventory = self._selected_material(0)[3]
         self._overlayers = []
         if len(overlayer_indices):
@@ -328,7 +358,7 @@ class _SurfaceStatePlan:
             rank = len(self._intervals) + index
             if rank < 0:
                 return False
-            records = self._interval_records[self._intervals[rank]]
+            records = self._slot_records[rank]
             if len(records) != 1:
                 return False
             record = records[0]
@@ -427,7 +457,7 @@ class _SurfaceStatePlan:
             raise ValueError("State index is below exhaustion or is not integer")
         index = int(index)
         keep = len(self._intervals) + min(index, 0)
-        retained = [r for r in self._removable if self._rank[r.interval] < keep]
+        retained = [r for r, k in zip(self._removable, self._ranks) if k < keep]
         extra = self._extra_records(index)
         records = [*self._protected, *retained, *extra]
         inventory = _inventory(records, self.source.reference_area)
@@ -505,8 +535,7 @@ class _SurfaceStatePlan:
         previous_keep = previous_growth = 0
         for index, keep, extra in selections:
             for rank in range(previous_keep, keep):
-                retained_amplitude += _amplitude(
-                    self._interval_records[self._intervals[rank]])
+                retained_amplitude += _amplitude(self._slot_records[rank])
             growth_amplitude += _amplitude(
                 r for r in extra if r.role == "growth"
                 and r.interval[1] >= previous_growth)
@@ -531,8 +560,9 @@ class _SurfaceStatePlan:
         index = int(index)
         records = [*self._protected, *retained, *extra]
         height = self._front_height(index)
-        exposed = (tuple(sorted({r.owner for r in retained
-                                 if self._rank[r.interval] == keep-1}))
+        # Owners of the topmost non-empty retained step form the exposed front.
+        top = next((slot for slot in reversed(self._slot_records[:keep]) if slot), ())
+        exposed = (tuple(sorted({r.owner for r in top}))
                    if keep else (self.protected_owner,))
         if index > 0:
             exposed = (self.top_film.name,)
@@ -554,7 +584,7 @@ class _SurfaceStatePlan:
             if probability == 0:
                 continue
             keep = len(self._intervals) + min(int(index), 0)
-            selected = [*(r for r in self._removable if self._rank[r.interval] < keep),
+            selected = [*(r for r, k in zip(self._removable, self._ranks) if k < keep),
                         *self._extra_records(int(index))]
             records.extend(_MaterialRecord(
                 r.owner, r.role, r.cell, r.matrix, r.weight*probability,
