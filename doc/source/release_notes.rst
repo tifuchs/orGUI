@@ -12,7 +12,12 @@ Other user-visible changes:
 - CTR measurement schema 4 publishes correction-named ROI counters, their one-sigma errors and the applied divisors under each measurement. Scripts reading ``ctr_curve_v3`` should use ``structure_factor_input`` and the result's normalization and illumination groups. New rocking data require a v4 reader.
 - New ``F2_hkl`` values use a relative scale. Calibrated results can also provide bare photon yield (``croibg_q``) and canonical flux reflectivity (``R_hkl``). Rocking points require valid detector acceptance for F² and R.
 
-- Rocking reductions use the clipped detector ROI edges for the CTR acceptance correction. They track validity per point so a missing or invalid angular width leaves neighboring points usable for absolute reflectivity.
+- Stationary structure factors and flux reflectivity use the physical glancing angles for tilted surfaces. Detector NaNs are excluded from measured pixel counts, and strip-scaled reference backgrounds propagate their own counting uncertainties.
+- Rocking reductions use the extraction's detector calibration and all four clipped ROI edges for the CTR acceptance. Incomplete motor windows and invalid widths are flagged per point. Full fixed-pixel curves can be reopened and integrated by pixel ROI index.
+- Rocking reductions flag windows spanning a motor reversal or a missing motor position. Window normalization summaries report the frame divisors actually used. Fixed-pixel flux reflectivity uses the external detector ray.
+- ROI subtraction marks the signal and its error as missing when requested background strips contain no usable pixels. Moving-arm pixel polarization uses the extracted ROI bounds. An undefined polarization correction leaves the measured photon yield available.
+- Calibrated stationary reflectivity plots for schema-3 files recover the photon yield using the geometry factors applied by the historical writer.
+- Database Save As copies the values of externally backed virtual datasets into the destination file. Same-file virtual datasets retain their layout. Failed integration writes and window replacements preserve previous results, and deleting the default result selects an available sibling.
 
 - Calibrated stationary and integrated rocking results now offer **Plot absolute reflectivity** in the database, with propagated counting errors.
 

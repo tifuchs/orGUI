@@ -28,6 +28,27 @@ from silx.gui import qt
 context = extraction_tests.context
 
 
+def _aperture_span(detector, center, y_edges, x_edges, alpha):
+    """Independent scalar intersection on each of four detector edges."""
+    from scipy.optimize import brentq
+
+    def angles(r, c):
+        return np.asarray(detector.surfaceAnglesPoint(r, c, alpha, 0.0, 0.0)).reshape(2)
+
+    azimuth = angles(*center)[1]
+    lo, hi = y_edges
+    left, right = x_edges
+    corners = np.array([(lo, left), (hi, left), (hi, right), (lo, right)])
+    gammas = []
+    for a, b in zip(corners, np.roll(corners, -1, axis=0), strict=True):
+        def offset(t):
+            return angles(*(a + t * (b - a)))[1] - azimuth
+        if offset(0.0) * offset(1.0) <= 0:
+            t = brentq(offset, 0.0, 1.0)
+            gammas.append(angles(*(a + t * (b - a)))[0])
+    return np.ptp(gammas)
+
+
 class _Reader(RockingPeakIntegrator):
     def __init__(self, h5, axis):
         # The scientific adapter uses only these captured settings.
@@ -42,6 +63,51 @@ class _Reader(RockingPeakIntegrator):
 
     def _rocking_normalization(self, aux, size):
         return aux["monitor"], ("monitor",)
+
+
+def test_full_fixed_pixel_windows_survive_failed_replacement(context, monkeypatch):
+    """Open a full pixel scan, supply manual bands and reduce it by ROI index."""
+    ctx, scan, file = context
+    entry = extraction_tests._prepared_line(ctx)
+    entry["reflections"] = {"xy_1": entry["xy"]}
+    saved = scan_integration.integrate_rocking_scan(ctx, lines=[entry])
+    assert saved["status"] == "success", saved
+    path, = saved["paths"]
+    source = file[path]
+    assert "coverage" not in source and "s" not in source["rois"]
+    reader = _Reader(file, scan.axis)
+    reader._currentRoInfo = reader.get_rocking_scan_info(path)
+    assert reader._currentRoInfo["type"] == "fixed_pixel"
+    reader._idx = 0
+    reader.plotRoCurve = lambda idx: None
+    reader._refreshReductionCorrectionStatus = lambda: None
+    bands = {"peakpos": [3.], "sig_1": {"from": [1.], "to": [4.], "anchor": [True]}}
+    reader.setROIinfo(bands)
+    original = source["integration"]
+    with pytest.raises(KeyError, match="anchor"):
+        reader.setROIinfo({"peakpos": [3.], "sig_1": {"from": [2.], "to": [5.]}})
+    assert original.id == source["integration"].id
+    with monkeypatch.context() as patch:
+        def failed_write(*args, **kwargs):
+            raise OSError("window write interrupted")
+        patch.setattr("orgui.app.peak1Dintegr.dictdump.dicttonx", failed_write)
+        with pytest.raises(OSError, match="interrupted"):
+            reader.setROIinfo(bands)
+    assert original.id == source["integration"].id
+    assert "_orgui_integration_work" not in file
+    reader.setROIinfo({**bands, "bg_1": {"from": [5.], "to": [6.], "anchor": [False]}})
+    assert reader.get_roi1D_info(0)["bg_1"]["type"] == "background"
+    reader.lorentzButton = SimpleNamespace(isChecked=lambda: False)
+    reader.footprintAction = SimpleNamespace(currentData=lambda: "keep")
+    reader._rocking_normalization = MethodType(
+        RockingPeakIntegrator._rocking_normalization, reader
+    )
+    monkeypatch.setattr(ConfigData, "from_gui", lambda target: ctx.config_snapshot)
+    reader.integrate()
+    result, = source["measurement"].values()
+    assert result.attrs["axes"] == "point_index"
+    assert np.isfinite(result[result.attrs["signal"]][()]).all()
+    assert "F2_hkl" not in result["counters"]
 
 
 @pytest.mark.parametrize("axisname,peak_motor", [("th", "theta"), ("mu", "alpha")])
@@ -103,7 +169,6 @@ def test_fixed_pixel_extraction_then_select_and_reduce(
     reader._rocking_normalization = MethodType(
         RockingPeakIntegrator._rocking_normalization, reader
     )
-    from orgui.datautils.xrayutils.corrections.acceptance import out_of_plane_acceptance
     detector = _solid_angle_detector()
     reader._stored_detector = lambda obj: detector
     reader.lorentzButton = SimpleNamespace(isChecked=lambda: True)
@@ -119,10 +184,8 @@ def test_fixed_pixel_extraction_then_select_and_reduce(
     np.testing.assert_equal(reduced["sixc_angles/" + peak_motor][:], [3.0])
     assert np.isnan(reduced["hkl/h"][:]).all()
     assert np.isfinite(reduced[reduced.attrs["signal"]][:]).all()
-    expected = out_of_plane_acceptance(
-        detector, [2.5], [3], [2], np.deg2rad(incidence[3]),
-        gamma_arm=0.0, delta_arm=0.0,
-    )
+    expected = _aperture_span(
+        detector, (3, 3), (1.5, 3.5), (1.5, 3.5), np.deg2rad(incidence[3]))
     np.testing.assert_allclose(reduced["reduction/detector_acceptance"][:], expected)
 
 
@@ -400,10 +463,9 @@ def test_save_mixed_acceptance_across_tiles(tmp_path, monkeypatch, sparse, histo
         else:
             assert reduction.attrs["detector_acceptance_bounds"] == "stored"
             edge_rows = [27.5, 37.5]
-        angles, _ = detector.surfaceAnglesPoint(
-            np.array(edge_rows), np.ones(2), np.deg2rad(1.0), 0.0, 0.0,
-        )
-        expected_width = abs(np.diff(angles)[0])
+        edge_cols = (0.5, 1.5) if historical else (-0.5, 1.5)
+        expected_width = _aperture_span(
+            detector, (30, 1), edge_rows, edge_cols, np.deg2rad(1.0))
         assert reduction["detector_acceptance"][1] == pytest.approx(expected_width)
         assert not reduction.attrs["acceptance_applied"]
         np.testing.assert_equal(

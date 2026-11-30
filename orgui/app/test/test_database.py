@@ -576,3 +576,132 @@ def test_save_database_pins_display_and_sparse_sources(database, tmp_path):
     assert result["display"].id == result["rois/counts"].id
     assert result["angle"].is_virtual
     np.testing.assert_array_equal(result["angle"][()], [2., 3., 4.])
+
+
+def test_save_as_captures_external_virtual_axis(database, tmp_path):
+    raw = tmp_path / "motor.h5"
+    with h5py.File(raw, "w") as file:
+        file["axis"] = [1., 2., 3.]
+    database.createNewDBFile(str(tmp_path / "input.h5"))
+    file = database.nxfile
+    layout = h5py.VirtualLayout(shape=(3,), dtype=float)
+    layout[:] = h5py.VirtualSource(raw.name, "/axis", shape=(3,))
+    axis = file.create_virtual_dataset("axis", layout, fillvalue=-999)
+    axis.attrs["units"] = "deg"
+    file["display/axis"] = axis
+    file["axis_ref"] = np.array([axis.ref], dtype=h5py.ref_dtype)
+    file.attrs["axis_region"] = axis.regionref[1:]
+    axis.make_scale("motor")
+    file["counts"] = [4, 5, 6]
+    file["counts"].dims[0].attach_scale(axis)
+    folder = tmp_path / "export"
+    folder.mkdir()
+    database.saveDBFile(folder / "saved.h5")
+    with h5py.File(folder / "saved.h5", "r") as saved:
+        assert saved["axis"].id == saved["display/axis"].id
+        assert saved["axis"].attrs["units"] == "deg"
+        np.testing.assert_equal(saved["axis"][()], [1., 2., 3.])
+        assert saved[saved["axis_ref"][0]].id == saved["axis"].id
+        region = saved.attrs["axis_region"]
+        assert saved[region].id == saved["axis"].id
+        np.testing.assert_equal(saved["axis"][region], [2., 3.])
+        assert saved["counts"].dims[0][0].id == saved["axis"].id
+
+
+def _stationary(name):
+    return {"scan": {
+        "@orgui_meta": "scan", "@default": "measurement",
+        "auxillary": {"ic": [5., 5., 5.], "ic@units": "adu"},
+        "measurement": {"@default": name, name: {
+            "@orgui_schema_version": 4, "@NX_class": "NXdata",
+            "@signal": "croibg", "@axes": "s",
+            ">croibg": "counters/croibg", ">s": "trajectory/s",
+            "trajectory": {"s": [1.]},
+            "counters": {"croibg": [5.], "croibg_errors": [1.]},
+        }},
+    }}
+
+
+def test_stationary_publication_is_atomic_and_updates_default(database, monkeypatch):
+    file = database.nxfile
+    scan = file.create_group("scan")
+    scan["auxillary/ic"] = 5.
+    scan["auxillary/ic"].attrs["description"] = "ion chamber"
+    create = h5py.Group.create_dataset
+
+    def fail_errors(group, name, *args, **kwargs):
+        if str(name).endswith("croibg_errors"):
+            raise OSError("injected write failure")
+        return create(group, name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h5py.Group, "create_dataset", fail_errors)
+        with pytest.raises((OSError, ValueError)):
+            database.add_nxdict(_stationary("first"))
+    assert "measurement" not in scan
+    assert scan["auxillary/ic"].shape == ()
+    assert "_orgui_integration_work" not in file
+    flush = file.flush
+
+    def fail_public_link():
+        if "measurement/first" in scan:
+            raise OSError("injected stationary commit failure")
+        return flush()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file, "flush", fail_public_link)
+        with pytest.raises(OSError, match="stationary commit"):
+            database.add_nxdict(_stationary("first"))
+    assert "measurement" not in scan
+    assert scan["auxillary/ic"].shape == ()
+    assert "default" not in scan.attrs
+    assert "_orgui_integration_work" not in file
+    database.add_nxdict(_stationary("first"))
+    np.testing.assert_equal(scan["auxillary/ic"][()], [5., 5., 5.])
+    assert scan["auxillary/ic"].attrs["description"] == "ion chamber"
+    assert scan["auxillary/ic"].attrs["units"] == "adu"
+    database.add_nxdict(_stationary("second"))
+    measurement = scan["measurement"]
+    assert measurement.attrs["default"] == "second"
+    database.delete_node(measurement["second"])
+    assert measurement.attrs["default"] == "first"
+    database.delete_node(measurement["first"])
+    assert "default" not in measurement.attrs
+    missing_branch = _stationary("survivor")
+    missing_branch["scan"]["measurement"]["@default"] = "masked"
+    database.add_nxdict(missing_branch)
+    assert measurement.attrs["default"] == "survivor"
+
+
+def test_dense_publication_rolls_back_flush_and_can_retry(database, monkeypatch):
+    from orgui.app.database import RockingBatchWriter
+
+    file = database.nxfile
+    scan = file.create_group("scan")
+    scan["auxillary/ic"] = 5.
+    scan.create_group("measurement/old")
+    scan["measurement"].attrs["default"] = "old"
+    writer = RockingBatchWriter(database, 3, 1)
+    writer.group["committed_frames"][:] = True
+    writer.append_tile("new", {"rois": {"croibg": [[1., 2., 3.]]}})
+    metadata = {"scan": {"auxillary": {"ic": [5., 5., 5.]}, "measurement": {}}}
+    original_flush = file.flush
+
+    def fail_new_result():
+        if "measurement/new" in scan:
+            raise OSError("injected last flush")
+        return original_flush()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file, "flush", fail_new_result)
+        with pytest.raises(OSError, match="last flush"):
+            writer.publish("scan", "new", scan_metadata=metadata)
+    assert database.isOpen()
+    assert not writer.published
+    assert set(scan["measurement"]) == {"old"}
+    assert scan["measurement"].attrs["default"] == "old"
+    assert scan["auxillary/ic"].shape == ()
+    writer.publish("scan", "new", scan_metadata=metadata)
+    writer.close()
+    assert scan["measurement"].attrs["default"] == "new"
+    np.testing.assert_equal(scan["auxillary/ic"][()], [5., 5., 5.])

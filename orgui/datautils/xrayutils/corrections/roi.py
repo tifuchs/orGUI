@@ -65,7 +65,7 @@ class CorrectionFactors(dict):
         return product
 
 
-def roi_mean_correction(correction_sum, pixel_count):
+def roi_mean_correction(correction_sum, pixel_count, *, empty=0.0):
     """Mean per-pixel correction over one region of interest.
 
     The ROI summing accumulates the correction array over the same pixels it
@@ -82,7 +82,9 @@ def roi_mean_correction(correction_sum, pixel_count):
 
     :param correction_sum: Summed correction array over the ROI.
     :param pixel_count: Number of valid pixels contributing to that sum.
-    :returns: The mean correction, and 0 where no pixel was valid.
+    :param empty: Result for a region without usable correction samples.
+        Use NaN for an enabled inverse correction that could not be measured.
+    :returns: The mean correction.
     :rtype: numpy.ndarray
     """
     correction_sum = np.asarray(correction_sum, dtype=np.float64)
@@ -90,7 +92,7 @@ def roi_mean_correction(correction_sum, pixel_count):
     return np.divide(
         correction_sum,
         pixel_count,
-        out=np.zeros_like(correction_sum),
+        out=np.full_like(correction_sum, empty),
         where=pixel_count > 0,
     )
 
@@ -122,15 +124,17 @@ def roi_difference_variance(signal_variance, background_variance,
 
 
 def reduce_roi_counters(signal, signal_pixels, background, background_pixels,
-                        nominal_pixels, *, background_image=None, moments=None):
+                        nominal_pixels, *, use_background_strips=None,
+                        background_image=None, moments=None):
     """Reduce one ROI's frame counters to intensities and one-sigma count errors.
 
     The four frame vectors hold center and background-strip sums (counts)
     and their valid pixel counts. The clipped nominal center area in pixels
-    may be a scalar or one value per frame. Strip and reference-image
-    availability are evaluated over this curve. Missing pixels within a
-    curve with available strips retain the original division semantics.
+    may be a scalar or one value per frame.
 
+    :param use_background_strips: Whether subtraction of measured strips was
+        requested. Each such frame requires a positive strip pixel count.
+        Omit only for older callers that have counts but no ROI configuration.
     :param background_image: Optional tuple of the same four counters from
         the reference background image. Its counting error is neglected.
     :param moments: Optional center variance, strip variance and covariance
@@ -146,24 +150,38 @@ def reduce_roi_counters(signal, signal_pixels, background, background_pixels,
     if signal.ndim != 1:
         raise ValueError("Expected frame counters from a single ROI")
 
-    area_scale = nominal_pixels / signal_pixels
-    has_strips = np.any(background_pixels)
-    has_image = background_image is not None and np.any(background_image[1])
+    area_scale = nominal_pixels / np.where(signal_pixels > 0, signal_pixels, np.nan)
+    has_strips = (np.any(background_pixels) if use_background_strips is None
+                  else use_background_strips)
+    has_image = background_image is not None and (
+        use_background_strips is not None or np.any(background_image[1])
+    )
     net_signal = signal
     net_background = background
     alternate = alternate_error = None
     if has_image:
         image_signal, image_pixels, image_background, image_bg_pixels = background_image
-        reference_center = image_signal * (signal_pixels / image_pixels)
+        reference_center = image_signal * (
+            signal_pixels / np.where(image_pixels > 0, image_pixels, np.nan)
+        )
         net_signal = signal - reference_center
         if has_strips:
-            reference_strips = image_background * (background_pixels / image_bg_pixels)
+            reference_strips = image_background * (
+                background_pixels
+                / np.where(image_bg_pixels > 0, image_bg_pixels, np.nan)
+            )
             net_background = background - reference_strips
-            reference_scale = background / reference_strips
-            alternate = (signal - reference_scale * reference_center) * area_scale
+            # The reference is fixed. Its center-to-strip ratio multiplies the
+            # measured strip sum, and its square multiplies the strip variance.
+            reference_ratio = reference_center / np.where(
+                reference_strips != 0, reference_strips, np.nan
+            )
+            alternate = (signal - reference_ratio * background) * area_scale
 
     if has_strips:
-        strip_scale = signal_pixels / background_pixels
+        strip_scale = signal_pixels / np.where(
+            background_pixels > 0, background_pixels, np.nan
+        )
         net_signal = net_signal - strip_scale * net_background
     intensity = net_signal * area_scale
 
@@ -171,16 +189,16 @@ def reduce_roi_counters(signal, signal_pixels, background, background_pixels,
         variance = signal + strip_scale**2 * background if has_strips else signal
         error = np.sqrt(variance) * area_scale
         if alternate is not None:
-            # Historical Poisson estimate also used for scaled reference
-            # images; its reference_scale uncertainty is not propagated.
-            alternate_error = error.copy()
+            alternate_error = (
+                np.sqrt(signal + reference_ratio**2 * background) * area_scale
+            )
     else:
-        scale = roi_mean_correction(signal_pixels, background_pixels)
+        scale = strip_scale if has_strips else 0.0
         variance = roi_difference_variance(*moments, scale)
         valid_area_scale = np.where(signal_pixels > 0, area_scale, np.nan)
         error = np.sqrt(variance) * valid_area_scale
         if alternate is not None:
-            scale = roi_mean_correction(reference_center, reference_strips)
-            variance = roi_difference_variance(*moments, scale)
+            variance = roi_difference_variance(*moments, reference_ratio)
             alternate_error = np.sqrt(variance) * valid_area_scale
+    error = np.where(np.isfinite(intensity), error, np.nan)
     return intensity, error, alternate, alternate_error

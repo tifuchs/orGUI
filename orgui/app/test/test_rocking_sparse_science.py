@@ -12,9 +12,9 @@ from orgui.app.rocking_schedule import prepare_rocking_schedule
 from orgui.app.rocking_sparse_science import (
     _finalize_sparse_rocking_line,
     _peak_frame_geometry,
-    _possible_fits,
     _row_fields,
 )
+from orgui.app.rocking_geometry import background_strip_support
 from orgui.app.rocking_sparse_writer import _SparseRockingWriter
 from orgui.app.test import test_scan_integration as dense_tests
 from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
@@ -155,9 +155,10 @@ def test_covered_science_and_peak_metadata(context, ambiguous):
             rois["fitted_background_ambiguous"][:], [True, False]
         )
         assert np.isnan(rois["croibg"][0, :]).all()
+        assert np.isnan(rois["croibg_errors"][0, :]).all()
     else:
         np.testing.assert_equal(rois["croibg"][0, mask], np.zeros(5))
-    assert np.isfinite(rois["croibg_errors"][0, mask]).all()
+        assert np.isfinite(rois["croibg_errors"][0, mask]).all()
 
 
 def test_peak_arm_selection_preserves_return_visits_and_invalid_rows(context):
@@ -183,10 +184,11 @@ def test_impossible_fit_from_clipping_or_detector_mask():
     rects[2, 2] = [[2, 3], [1, 2]]
     rows = np.arange(3)
     np.testing.assert_equal(
-        _possible_fits({"rectangles": rects}, rows, mask), [False, False, True]
+        background_strip_support({"rectangles": rects}, rows, mask),
+        [False, False, True],
     )
     np.testing.assert_equal(
-        _possible_fits({"rectangles": rects}, rows, None), [False, True, True]
+        background_strip_support({"rectangles": rects}, rows, None), [False, True, True]
     )
 
 
@@ -275,7 +277,7 @@ def test_detector_background_correction_and_zero_fills(context, calibrated):
     rois = f["scan/measurement/sparse/rois"]
     assert rois["croibg"][0, 0] == 6.0
     assert rois["croibg_bgimg"][0, 0] == 8.0
-    assert rois["croibg_bgimg_errors"][0, 0] == pytest.approx(np.sqrt(20.0))
+    assert rois["croibg_bgimg_errors"][0, 0] == pytest.approx(np.sqrt(12 + 0.5**2 * 8))
     assert np.isnan(rois["croibg_bgimg"][1]).all()
     if calibrated:
         relative = scan.exposure_time * scan.ic2

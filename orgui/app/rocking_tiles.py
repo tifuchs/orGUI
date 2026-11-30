@@ -106,16 +106,25 @@ class _BandAxis:
     """Nearest finite motor positions, in original acquisition order."""
 
     def __init__(self, axis):
-        self.indices = np.flatnonzero(np.isfinite(axis))
-        self.values = np.asarray(axis)[self.indices]
+        self.axis = np.asarray(axis, dtype=float)
+        self.indices = np.flatnonzero(np.isfinite(self.axis))
+        self.values = self.axis[self.indices]
+        self.minimum = np.min(self.values) if self.values.size else np.nan
+        self.maximum = np.max(self.values) if self.values.size else np.nan
 
     def bounds(self, low, high):
-        """Return the inclusive endpoints as a half-open original-frame slice."""
-        if not self.values.size or not (np.isfinite(low) and np.isfinite(high)):
+        """Locate one continuous monotonic passage between the nearest endpoints."""
+        if not (self.minimum <= low <= self.maximum
+                and self.minimum <= high <= self.maximum):
             return None
         a = self.indices[np.argmin(np.abs(self.values - low))]
         b = self.indices[np.argmin(np.abs(self.values - high))]
-        return slice(min(a, b), max(a, b) + 1)
+        section = slice(min(a, b), max(a, b) + 1)
+        steps = np.diff(self.axis[section])
+        if not (np.all(np.isfinite(steps)) and
+                (np.all(steps >= 0) or np.all(steps <= 0))):
+            return None
+        return section
 
 
 class _FrameRuns:

@@ -21,12 +21,14 @@ def _expected(mask, fields, rois):
     rows = []
     for rectangles in zip(*rois):
         row = []
-        for field in fields:
+        for index, field in enumerate(fields):
             sums = []
             counts = []
             for (x0, x1), (y0, y1) in rectangles:
-                valid = ~mask[y0:y1, x0:x1]
-                sums.append(np.nansum(field[y0:y1, x0:x1][valid]))
+                coverage = fields[0] if index == 1 else field
+                valid = ~mask[y0:y1, x0:x1] & np.isfinite(coverage[y0:y1, x0:x1])
+                values = field[y0:y1, x0:x1]
+                sums.append(np.sum(values, where=valid & np.isfinite(values)))
                 counts.append(valid.sum())
             row.extend((sums[0], counts[0], sum(sums[1:]), sum(counts[1:])))
         rows.append(row)

@@ -187,7 +187,7 @@ private:
             width_, roi_ptr(center_info), center_info, n, repair_values) : sum_roi(
             data, correction_data, nullptr, mask_data, width_,
             roi_ptr(center_info), center_info, n);
-        if (repaired_data && center.pixels != row->center_pixels) {
+        if (center.pixels != row->center_pixels) {
             fallback = prepare(data, center_info, background, n, repaired_data);
             row = &fallback;
         }
@@ -262,18 +262,16 @@ private:
                 for (auto x = rectangle.x0; x < rectangle.x1;
                      ++x, xn += row.inverse_scale) {
                     const auto index = y * width_ + x;
-                    if (!std::isnan(correction[index])) {
-                        sums.correction += correction[index];
-                    }
                     if (mask[index]) {
                         continue;
                     }
-                    sums.pixels += 1.0;
                     const double value = data[index];
-                    if (std::isnan(value)) {
+                    if (!std::isfinite(value)) {
                         sums.missing = true;
                         continue;
                     }
+                    sums.pixels += 1.0;
+                    if (std::isfinite(correction[index])) sums.correction += correction[index];
                     double weight = coefficients[degree];
                     for (int j = degree - 1; j >= 0; --j) {
                         weight = weight * xn + coefficients[j];
@@ -335,7 +333,8 @@ private:
         for (auto y = y0; y < y1; ++y) {
             for (auto x = x0; x < x1; ++x) {
                 const auto index = y * width_ + x;
-                row.center_pixels += !mask[index] || (repaired && repaired[index]);
+                row.center_pixels += (!mask[index] && (!data || std::isfinite(data[index])))
+                    || (repaired && repaired[index]);
             }
         }
         const auto fit = fit_local_polynomial_background(

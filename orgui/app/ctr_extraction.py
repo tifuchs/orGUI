@@ -269,7 +269,7 @@ def public_extraction(
         unit = (
             "counts/photon"
             if calibrated
-            else "counts/relative_fluence"
+            else "counts/" + norm["divisor_unit"]
             if normalized
             else "counts"
         )
@@ -325,6 +325,7 @@ def public_extraction(
                     )
     if rocking:
         counters["@NX_class"] = "NXdata"
+        counters["@gamma_angle_frame"] = "external"
         counters["@signal"] = recipes["croibg"][0]
         counters["@axes"] = _strings([".", "frame_angle"])
         counters["@frame_angle_indices"] = 1
@@ -346,10 +347,39 @@ def public_extraction(
     return data
 
 
-def stationary_observables(data, options):
-    """Publish the relative F2 and calibrated flux at the saved reflection."""
+def _external_exit(gamma, index):
+    """Convert the stored crystal exit circle to external radians."""
     from ..datautils.xrayutils.HKLVlieg import vacAngles_singleArray
 
+    if index == 1:
+        return gamma
+    # Internal zero has no unique external ray below the critical angle.
+    gamma = np.asarray(gamma, dtype=float)
+    valid = np.isfinite(gamma) & (gamma != 0)
+    return np.where(valid, vacAngles_singleArray(gamma, index), np.nan)
+
+
+def rocking_refraction_index(source):
+    """Return the sample index recorded by the rocking extraction, or vacuum."""
+    index = source.get("absolute_scale/refraction_index")
+    if index is None:
+        index = source.get("configuration/orgui/refraction_index")
+    return 1.0 if index is None else index[()]
+
+
+def external_rocking_gamma(source, gamma):
+    """Read a rocking ROI exit circle in external radians for angular corrections.
+
+    :param source: Saved extraction containing the per-frame ROI angles.
+    :param gamma: Selected samples of `rois/gamma`, already converted to radians.
+    """
+    if source["rois"].attrs.get("gamma_angle_frame") == "external":
+        return gamma
+    return _external_exit(gamma, rocking_refraction_index(source))
+
+
+def stationary_observables(data, options):
+    """Publish the relative F2 and calibrated flux at the saved reflection."""
     counters = data["counters"]
     f2 = counters.get("F2_hkl")
     if f2 is None:
@@ -361,6 +391,8 @@ def stationary_observables(data, options):
             or data["normalization"]["@status"] != "applied"
         ):
             reason = "missing_frame_fluence"
+        elif data.get("@structure_factor_unavailable_reason"):
+            return
         else:
             reason = "missing_total_flux_illumination"
         data["@structure_factor_unavailable_reason"] = reason
@@ -398,11 +430,8 @@ def stationary_observables(data, options):
         np.deg2rad(angles[key])
         for key in ("alpha", "gamma", "delta", "omega", "chi", "phi")
     ]
-    index = absolute["refraction_index"]
-    if index != 1:
-        # The Ewald solution uses the crystal exit angle. Internal zero can
-        # correspond to a range of external angles below the critical angle.
-        gamma = np.where(gamma != 0, vacAngles_singleArray(gamma, index), np.nan)
+    if angles.get("@gamma_angle_frame") != "external":
+        gamma = _external_exit(gamma, absolute["refraction_index"])
     from ..datautils.xrayutils.corrections.measurement import (
         relative_f2_flux_multiplier,
     )
@@ -534,18 +563,28 @@ def _roi_estimator_attributes(metadata, present, options, owner):
             # arm polarization factor. The saved sum alone is not the factor.
             metadata[combined + "@units"] = "1"
             metadata[combined + "@statistic"] = "mean_with_arm_factor"
-            if denominator in present:
+            if options["polarization"] and not options["solid_angle"]:
+                metadata[combined + "@source"] = owner + "/Pfactor_" + region
+            elif denominator in present:
                 metadata[combined + "@mean_denominator"] = owner + "/" + denominator
         polarization = "Pfactor_" + region
         if polarization in present:
             statistic = "unity"
             if options["polarization"]:
                 statistic = (
-                    "center_pixel" if options.get("polarization_mode") == "center"
+                    "center_pixel"
+                    if options.get("polarization_mode") == "center"
                     else "mean_with_arm_factor"
                 )
             metadata[polarization + "@units"] = "1"
             metadata[polarization + "@statistic"] = statistic
+            if options["polarization"]:
+                metadata[polarization + "@pixel_selection"] = (
+                    "center_pixel"
+                    if statistic == "center_pixel"
+                    else "calibrated_roi_mask"
+                )
+                metadata[polarization + "@arm_correction_region"] = "center_roi"
     for name in ("croi_variance", "bgroi_variance", "raw_croibg_variance",
                  "croi_bgroi_covariance"):
         if name in present:

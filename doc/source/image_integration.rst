@@ -414,13 +414,33 @@ For fixed detector pixels, pass one predicted motor position per ROI in
 detector acceptance uses the incidence measured at the nearest source motor
 position. The dataset ``rois/alpha_at_peak_deg`` stores that incidence in
 degrees. When two positions are equally close, the first acquired frame wins.
+Full fixed-pixel extractions can also be opened by pixel ROI index. If the
+extraction has no predicted peak, enter a motor-angle reference when adding
+windows, or supply one reference per ROI in the imported window table.
+These references place the windows. Measured peak geometry is required to
+publish canonical reflectivity.
 
-For theta and mu rocking scans, orGUI evaluates the out-of-plane acceptance
-at the rod column using the edges of the extracted detector rows. If the
-detector clips one side of the ROI, those edges can lie at different distances
-from the predicted peak. The angular width is in radians and scales both the
-squared structure factor and its counting error. This estimate assumes the
-rod runs through the vertical aperture and the ROI collects the in-plane peak.
+New extractions store the external exit circle in degrees and mark it with
+``gamma_angle_frame="external"`` on the angle group (``sixc_angles`` or
+``rois``). The reciprocal-space calculation uses crystal angles. A measured
+fixed-pixel ray below the critical angle remains available even when the
+kinematic structure factor cannot be determined. For older fixed-pixel
+data with refraction, a stored crystal exit of zero cannot identify the
+original external exit.
+
+For theta and mu rocking scans in the z-axis geometry, orGUI takes a cut at
+constant surface-frame azimuth through the peak and intersects it with all
+four edges of the extracted ROI. The side edges can limit the acceptance on
+a rolled detector. The exit-angle span between the intersections, in radians,
+scales both the squared structure factor and its counting error. This estimate
+requires the ROI to collect the full peak in the in-plane direction throughout
+the selected rocking window. Widen or reposition an ROI that clips the
+reflection in that direction. Schema-4 extractions preserve the
+detector under ``detector_arm/detector_calibration`` with an HDF5 hard link,
+so replacing the editable configuration preserves the calibration used for
+reduction. The value of ``reduction/@detector_acceptance_method`` is
+``constant_surface_azimuth_aperture_edges``. The rocking Lorentz and rod
+factors use the z-axis model.
 For older files without saved edges, orGUI uses the centered-ROI rounding
 convention when the stored position, clipped size and detector dimensions
 identify a unique interval. Ambiguous intervals produce an invalid width.
@@ -597,7 +617,7 @@ in-plane and :math:`\gamma` the out-of-plane detector angle:
 
    L_\mathrm{rocking} &= \frac{1}{\sin\delta\,\cos\alpha\,\cos\gamma} \\
    L_\mathrm{reflectivity} &= \frac{1}{\sin 2\alpha} \\
-   L_\mathrm{stationary} &= \frac{1}{\sin\gamma} \\
+   L_\mathrm{stationary} &= \frac{1}{\sin\beta_\mathrm{out}} \\
    C_\mathrm{rod,rocking} &= \cos\gamma
 
 The three Lorentz factors are alternatives, not factors to be combined, and
@@ -611,7 +631,11 @@ orGUI selects between them by how the scan was measured:
   on the area detector, uses :math:`L_\mathrm{stationary}` without a rod
   interception factor. Vlieg's stationary expression, equation (54), omits
   :math:`C_\mathrm{rod}` because the detector already integrates across the
-  rod.
+  rod. Here :math:`\beta_\mathrm{out}` is the physical glancing exit angle.
+  It equals the external detector angle :math:`\gamma` in z-axis geometry.
+  For a tilted surface, stationary footprint and exit-angle corrections use
+  the rotated surface normal. Canonical reflected-rod values require
+  positive physical incidence and exit angles.
 
 Using the rocking-scan factor for a stationary scan, or the reverse, is a
 silent scaling error, which is why the choice follows the integration mode
@@ -722,6 +746,10 @@ frame. An eligible result then also stores the dimensionless flux reflectivity
 collection are recorded assumptions. Historical calibrated results stored
 electron-squared values under ``F2_hkl``. The legacy reader uses their saved
 wavelength and surface unit-cell area to convert them for plotting.
+For stationary measurements the incidence selected for the footprint must
+agree with the glancing incidence at the reported reflection. A disagreement
+prevents a canonical result at the affected point. A singular angular or
+inverse-polarization correction also leaves the corrected result undefined.
 New measurements using legacy monitor products or numerical active area
 retain their diagnostic intensities. To obtain canonical F², select total
 flux with incident-fluence and footprint correction.
@@ -767,6 +795,7 @@ can include the following groups and counters. Each signal has a matching
 
    <scan>/measurement/<rocking-line>/
      rois/{croibg_p, croibg_q, C_norm, frame_angle}
+     detector_arm/detector_calibration
      normalization/
      illumination/
      absolute_scale/
@@ -774,7 +803,7 @@ can include the following groups and counters. Each signal has a matching
      measurement/<reduction>/
        counters/{F2_hkl, R_hkl}
        counters/integrated/{sig_1, bg_1}
-       reduction/{detector_acceptance, detector_acceptance_valid, windows_complete}
+       reduction/{detector_acceptance, detector_acceptance_valid, windows_complete, angular_factors_valid}
 
 The signal name records the operations applied to its stored values, in the
 order ``p``, ``s``, one of ``m/e/q``, ``f``, then ``a``. The dataset attributes
@@ -848,14 +877,29 @@ The pixel-factor counters distinguish a sum over pixels (``Cfactors_croi``)
 from the mean used for the ROI (``Cfactor_croi``). Its ``statistic`` and
 ``mean_denominator`` identify the arm correction and contributing pixel count.
 ``Pfactor_croi`` records how the inverse polarization factor was evaluated.
+In pixel-mean mode, it averages over the calibrated ROI mask and uses the
+actual detector-arm geometry at the center ROI. The ``pixel_selection`` and
+``arm_correction_region`` attributes identify these choices. When polarization
+is the only detector correction, ``Cfactor_croi`` references this factor.
 ``croi`` and ``bgroi`` carry counts, and their variances and covariance carry
 counts squared.
+Only finite detector samples contribute to the ROI sums and their measured
+pixel counts. For a strip-scaled reference image, its center-to-strip weight
+enters the counting variance squared. Missing estimates and their errors are
+recorded as NaN.
 
 In a rocking reduction, ``sig_1`` and ``bg_1`` select separate motor windows.
 Under ``counters/integrated/sig_1`` and ``counters/integrated/bg_1``, the
 ``cnts`` stem takes the same correction suffix as the input to the integral.
 Each window retains its own uncertainty. Shared frames contribute to the net
 variance with the difference of their signed integration weights.
+Canonical results require the selected windows to lie within the acquired
+motor range and to have coverage throughout. Each selected window must follow
+one sweep with finite motor readings. Ascending and descending sweeps are
+both supported. A reversal within a window makes its integral ambiguous.
+The per-window ``C_norm`` for applied normalization reports the arithmetic
+mean of the actual frame divisors in that window. The reduction uses each
+frame's divisor before integration.
 These integrated intensities carry the motor-axis unit (normally degrees)
 times the input intensity unit. Out-of-plane detector acceptance enters
 the rocking structure factor after conversion of the angular integral to
@@ -884,6 +928,12 @@ calibrated frame fluence times the intercepted fraction. For a rocking
 scan, the conversion uses the integrated peak and its incidence and exit
 angles. It restores the beam polarization factor when the reduction removed
 it. Off specular, the fraction refers to the selected diffraction rod.
+
+For calibrated stationary files written with schema 3, the plot reverses the
+incidence, exit and polarization factors used by that writer. This recovers
+the photon yield on the original footprint calibration, including for a
+tilted surface. The physical surface orientation determines which rays are
+above the horizon. A new footprint calibration requires re-integration.
 
 Exposure and Monitor Normalization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1166,6 +1216,11 @@ each repaired pixel as another independent Poisson measurement. Multi-pixel
 weighted repairs propagate their fixed coefficients, including covariance
 between repaired pixels, directly counted donors, and background estimators.
 Overlapping background strips also retain their repeated-sample covariance.
+
+When background strips are enabled, a frame with no usable strip pixels has
+an undefined background-subtracted signal and counting error. This applies
+equally to a full scan and to a sparse window containing only that frame.
+Disabling strip subtraction explicitly uses the center signal.
 
 An isolated-pixel median is nonlinear. Its uncertainty uses an explicit local
 model: original donors are independent Poisson samples with one common rate

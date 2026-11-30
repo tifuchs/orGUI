@@ -20,13 +20,16 @@ from silx.gui import qt
 
 from .. import logger_utils
 from . import ROIutils, ctr_extraction, integration_corrections
-from .rocking_geometry import _background_slice_keys, _center_bounds
+from .rocking_geometry import (
+    _background_slice_keys, _center_bounds, requested_background_strips,
+)
 from .config_data import (
     CurveCorrectionRecord,
     curve_correction_record_to_nxdict,
 )
 from ..datautils.xrayutils.HKLVlieg import crystalAngles_singleArray
 from ..datautils.xrayutils.corrections import detector as detector_corrections
+from ..datautils.xrayutils.corrections.measurement import surface_glancing_angles
 from ..datautils.xrayutils.corrections.roi import reduce_roi_counters
 
 logger = logging.getLogger(__name__)
@@ -152,6 +155,11 @@ class _CapturedScanAngles:
         }
 
 
+# Per (ROI, frame) assembly allowance, including the optional external-ray
+# column, its selected tile copy, and refraction-conversion temporaries.
+_ROCKING_CURVE_SAMPLE_BYTES = 1280 + 32
+
+
 @dataclass(frozen=True)
 class BatchOptions:
     """Execution limits; sizes do not affect scientific results.
@@ -200,7 +208,8 @@ class BatchOptions:
         # Include in-flight worker results alongside the collector's buffer,
         # and the legacy per-ROI dictionaries alongside their stacked tile.
         frames = min(limit, frame_count, int(budget // (roi_count * 192)))
-        curves = min(self.curves, roi_count, int(budget // (frame_count * 1280)))
+        curves = min(self.curves, roi_count,
+                     int(budget // (frame_count * _ROCKING_CURVE_SAMPLE_BYTES)))
         if frames < 1 or curves < 1:
             raise ValueError("Memory budget cannot hold one frame and curve")
         return frames, curves
@@ -432,7 +441,7 @@ def _resolve_mask(context):
     return replace(context, scanSelector=selector, config_snapshot=snapshot)
 
 
-def _preflight_corrections(context):
+def _preflight_corrections(context, *, stationary=False):
     """Check enabled correction inputs before extraction or database writes.
 
     Reuse the numerical normalization policy, including frame-array shapes.
@@ -460,6 +469,10 @@ def _preflight_corrections(context):
             validate_beam_profile(profile)
             alpha, omega = context.getMuOm()
             alpha = np.broadcast_to(np.asarray(alpha, dtype=np.float64), (size,))
+            if stationary:
+                alpha, _ = surface_glancing_angles(
+                    alpha, 0., 0., omega, context.ubcalc.chi, context.ubcalc.phi
+                )
             settings = state.sample_interception
             if settings.get("enabled", False):
                 resolve_shape_inputs(
@@ -493,7 +506,7 @@ def integrate_stationary_scan(context, *, lines=None, geometry_provider=None):
     :returns: Existing status dictionary, including partial saved-line status
         on cancellation or errors.
     """
-    error = _preflight_corrections(context)
+    error = _preflight_corrections(context, stationary=True)
     if error is not None:
         return error
     try:
@@ -787,20 +800,25 @@ def integrate_rocking_scan(
     batch_options=None,
     peak_window_half_width_deg=None,
     peak_centers_deg=None,
+    use_background_strips=None,
 ):
     """Extract all prepared rocking ROIs once and save bounded curve tiles.
 
     :param context: Captured :class:`IntegrationContext`.
     :param xylist: Pixel centers for the compatible single-line entry point.
     :param rois: Center/background slice lists, in pixel (x, y) order.
-    :param geometry: Optional caller-supplied (ROI, frame, 6) geometry with
-        hkl in r.l.u., delta/gamma in radians and scan axis in its stored units.
+    :param geometry: Optional (ROI, frame, 6) geometry containing HKL in r.l.u.,
+        delta and crystal gamma in radians, and scan axis in its stored units.
+        A seventh column may carry the directly measured external gamma in
+        radians. Otherwise the writer recovers it only where refraction is invertible.
     :param geometry_provider: Callback taking a bounded array of pixel centers.
     :param lines: Prepared per-line dictionaries; vectors are optional for
         Bragg/fixed-pixel workflows. Each contains xy, rois, reflections, name.
     :param batch_options: Optional :class:`BatchOptions` execution limits.
     :param peak_window_half_width_deg: Optional inclusive angular half-width in degrees.
     :param peak_centers_deg: Explicit predicted motor angles for fixed-pixel ROIs.
+    :param use_background_strips: Configured strip subtraction before detector
+        clipping. If omitted, infer the request from each prepared ROI's strips.
     :returns: Existing status dictionary plus published result paths.
     """
     from .database import _RockingFrameWriter
@@ -821,6 +839,9 @@ def integrate_rocking_scan(
         for key in ("point_indices", "effective_delta_s"):
             if refldict is not None and key in refldict:
                 lines[0][key] = refldict[key]
+    if use_background_strips is not None:
+        lines = [dict(entry, use_background_strips=use_background_strips)
+                 for entry in lines]
     if peak_window_half_width_deg is not None:
         from .rocking_extraction import integrate_windowed_rocking
         return integrate_windowed_rocking(
@@ -918,11 +939,12 @@ def integrate_rocking_scan(
                     raise IntegrationCancelled()
                 tile_xy = np.asarray(entry["xy"])[start:stop]
                 supplied = entry.get("geometry")
-                tile_geometry = (
-                    np.asarray(supplied[start:stop])
-                    if supplied is not None
-                    else geometry_provider(tile_xy)
-                )
+                if supplied is not None:
+                    tile_geometry = np.asarray(supplied[start:stop])
+                elif geometry_provider is not None:
+                    tile_geometry = geometry_provider(tile_xy)
+                else:
+                    tile_geometry = _fixed_extraction_geometry(context, tile_xy)
                 tile_rois = {
                     key: value[start:stop]
                     for key, value in entry["rois"].items()
@@ -952,6 +974,9 @@ def integrate_rocking_scan(
                     [values[:, selection] for values in counters],
                     polarization[offset + start : offset + stop][selected],
                     background_polarization[offset + start : offset + stop][selected],
+                    use_background_strips=requested_background_strips(
+                        entry, start + selected
+                    ),
                     row_offset=start,
                 )
                 if "status" in tile:
@@ -1084,7 +1109,7 @@ def _polarization_pixel_masks(correction, mask, repair, row_gaps, col_gaps):
     background = ~mask
     if correction is None:
         return background, background
-    finite = np.isfinite(correction)
+    finite = np.isfinite(correction) & (correction > 0)
     background &= finite
     if repair is None:
         return background, background
@@ -1138,6 +1163,28 @@ def _correction_region_counters(correction, mask, center, backgrounds):
     correction = np.asarray(correction, dtype=np.float64)
     count = _prepare_polarization_counter(correction, np.asarray(mask, dtype=bool))
     return count(center, backgrounds)
+
+
+def _uses_background_strips(options):
+    """Read requested strip widths before masking or detector-edge clipping."""
+    region = options["region"]
+    return any(region[name] > 0 for name in ("left", "right", "top", "bottom"))
+
+
+def _polarization_position(pixel_mode, x, y, x_start, x_stop, y_start, y_stop):
+    """Return (row, column) in detector pixels for the chosen polarization mode."""
+    if pixel_mode:
+        # Pixel centers in each measured half-open interval run from start
+        # to stop - 1, including for even-sized and detector-clipped ROIs.
+        return (y_start + y_stop - 1) / 2, (x_start + x_stop - 1) / 2
+    return y, x
+
+
+def _usable_polarization_arm(arm, alpha, gamma_arm, delta_arm):
+    """Mask the transfer when measured angles or the inverse factor are undefined."""
+    valid = (np.isfinite(alpha) & np.isfinite(gamma_arm) & np.isfinite(delta_arm)
+             & np.isfinite(arm) & (arm > 0))
+    return np.where(valid, arm, np.nan)
 
 
 def _warn_masked_peak_scaling(valid_pixels, nominal_pixels, context):
@@ -1491,6 +1538,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     vsize = int(self.scanSelector.vsize.value())
     hsize = int(self.scanSelector.hsize.value())
 
+    options = self.scanSelector.get_integration_options()
     use_polarization = self.scanSelector.usePolarizationBox.isChecked()
     corr = self.scanSelector.useSolidAngleBox.isChecked() or use_polarization
 
@@ -1665,17 +1713,19 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     roi_size2 = roi_hsize2_a * roi_vsize2_a
 
     # Already accumulated by the image workers, including shared-line jobs.
-    P_croi1 = integration_corrections.roi_mean_correction(
-        polarization_counters[:, 0, 0], polarization_counters[:, 0, 1]
+    mean_p = integration_corrections.roi_mean_correction
+    empty = np.nan if use_polarization else 0.
+    P_croi1 = mean_p(
+        polarization_counters[:, 0, 0], polarization_counters[:, 0, 1], empty=empty
     )
-    P_bgroi1 = integration_corrections.roi_mean_correction(
-        polarization_counters[:, 0, 2], polarization_counters[:, 0, 3]
+    P_bgroi1 = mean_p(
+        polarization_counters[:, 0, 2], polarization_counters[:, 0, 3], empty=empty
     )
-    P_croi2 = integration_corrections.roi_mean_correction(
-        polarization_counters[:, 1, 0], polarization_counters[:, 1, 1]
+    P_croi2 = mean_p(
+        polarization_counters[:, 1, 0], polarization_counters[:, 1, 1], empty=empty
     )
-    P_bgroi2 = integration_corrections.roi_mean_correction(
-        polarization_counters[:, 1, 2], polarization_counters[:, 1, 3]
+    P_bgroi2 = mean_p(
+        polarization_counters[:, 1, 2], polarization_counters[:, 1, 3], empty=empty
     )
     _warn_masked_peak_scaling(
         cpixel1_a,
@@ -1700,18 +1750,20 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         base_signal1, base_error1, croibg1_bgimg_a, croibg1_bgimg_err_a,
     ) = reduce_roi_counters(
         croi1_a, cpixel1_a, bgroi1_a, bgpixel1_a, roi_size1,
+        use_background_strips=_uses_background_strips(options),
         background_image=(
             bgimg_croi1_a, bgimg_cpixel1_a, bgimg_bgroi1_a, bgimg_bgpixel1_a,
-        ),
+        ) if has_bg_img else None,
         moments=roi_moments[:, 0, :3].T if roi_moments is not None else None,
     )
     (
         base_signal2, base_error2, croibg2_bgimg_a, croibg2_bgimg_err_a,
     ) = reduce_roi_counters(
         croi2_a, cpixel2_a, bgroi2_a, bgpixel2_a, roi_size2,
+        use_background_strips=_uses_background_strips(options),
         background_image=(
             bgimg_croi2_a, bgimg_cpixel2_a, bgimg_bgroi2_a, bgimg_bgpixel2_a,
-        ),
+        ) if has_bg_img else None,
         moments=roi_moments[:, 1, :3].T if roi_moments is not None else None,
     )
 
@@ -1725,7 +1777,11 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     alpha_all = np.broadcast_to(
         np.atleast_1d(np.asarray(mu_all, dtype=np.float64)), (nodatapoints,)
     )
-    options = self.scanSelector.get_integration_options()
+    # Detector polarization uses the external circle angle. Illumination and
+    # the stationary rod Lorentz divisor depend on the real surface normal.
+    incidence, _ = surface_glancing_angles(
+        alpha_all, 0., 0., om_all, self.ubcalc.chi, self.ubcalc.phi
+    )
     config_snapshot = self.config_snapshot
     beam_profile = None
     sample_size = None
@@ -1740,7 +1796,7 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         nodatapoints,
         use_normalization=options["normalization"],
         use_illumination=options["footprint"],
-        alpha=alpha_all,
+        alpha=incidence,
         beam_profile=beam_profile,
         sample_length=sample_size,
         required_frames=(
@@ -1760,19 +1816,38 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
 
     pol_arm1 = np.ones(nodatapoints, dtype=np.float64)
     pol_arm2 = np.ones(nodatapoints, dtype=np.float64)
+    gamma_arm_all, delta_arm_all = self.getArmAngles()
     if use_polarization:
         # Corr1/Corr2 carry the polarization of the calibrated geometry;
         # move it onto the arm position of each frame (finding F5). This is
         # exactly 1 for a detector whose arm does not move, and it is the
         # reflectivity case -- where the arm follows 2*alpha -- that needs
         # it most.
+        pixel_mode = _polarization_mode(self) == "pixel"
+        pos1 = _polarization_position(
+            pixel_mode, x_coord1_a, y_coord1_a, roi_x_start1_a, roi_x_stop1_a,
+            roi_y_start1_a, roi_y_stop1_a,
+        )
+        pos2 = _polarization_position(
+            pixel_mode, x_coord2_a, y_coord2_a, roi_x_start2_a, roi_x_stop2_a,
+            roi_y_start2_a, roi_y_stop2_a,
+        )
         pol_arm1 = self._polarizationArmFactor(
-            dc, y_coord1_a, x_coord1_a, roi_vsize1_a, roi_hsize1_a, alpha_all
-        )
+            dc, *pos1, roi_vsize1_a, roi_hsize1_a, alpha_all)
         pol_arm2 = self._polarizationArmFactor(
-            dc, y_coord2_a, x_coord2_a, roi_vsize2_a, roi_hsize2_a, alpha_all
-        )
+            dc, *pos2, roi_vsize2_a, roi_hsize2_a, alpha_all)
+        pol_arm1 = _usable_polarization_arm(pol_arm1, alpha_all, gamma_arm_all,
+                                            delta_arm_all)
+        pol_arm2 = _usable_polarization_arm(pol_arm2, alpha_all, gamma_arm_all,
+                                            delta_arm_all)
+        # A fully missing inverse-P map is undefined even at the reference arm.
+        Corr1 = np.where(P_croi1 > 0, Corr1, np.nan)
+        Corr2 = np.where(P_croi2 > 0, Corr2, np.nan)
 
+    # With polarization alone both named roles share croibg_p. Its
+    # polarization mean uses the calibrated ROI footprint in every frame.
+    if use_polarization and not options["solid_angle"]:
+        Corr1, Corr2 = P_croi1, P_croi2
     (
         croibg1_a,
         croibg1_err_a,
@@ -1803,6 +1878,9 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
     polarization_croi_factor2 = P_croi2 * pol_arm2
     polarization_bgroi_factor1 = P_bgroi1 * pol_arm1
     polarization_bgroi_factor2 = P_bgroi2 * pol_arm2
+    if use_polarization and not options["solid_angle"]:
+        combined_bgroi_factor1 = polarization_bgroi_factor1
+        combined_bgroi_factor2 = polarization_bgroi_factor2
     if croibg1_bgimg_a is not None:
         croibg1_bgimg_a *= combined_croi_factor1
         croibg1_bgimg_err_a *= combined_croi_factor1
@@ -1811,12 +1889,23 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         croibg2_bgimg_err_a *= combined_croi_factor2
 
     correction_factors = []
+    external_gammas = []
+    index = getattr(self.ubcalc, "n", 1.0)
     for hkl_del_gam in (hkl_del_gam_1, hkl_del_gam_2):
+        # Fixed pixels may supply the measured ray before the final mask.
+        # A line intersection supplies only its crystal-frame solution.
+        gamma = (hkl_del_gam[:, 8] if hkl_del_gam.shape[1] == 10 else
+                 ctr_extraction._external_exit(hkl_del_gam[:, 4], index))
+        external_gammas.append(gamma)
+        _, exit_angle = surface_glancing_angles(
+            alpha_all, gamma, hkl_del_gam[:, 3], om_all,
+            self.ubcalc.chi, self.ubcalc.phi,
+        )
         correction_factors.append(
             integration_corrections.stationary_correction_factors(
-                alpha_all,
+                incidence,
                 hkl_del_gam[:, 3],
-                hkl_del_gam[:, 4],
+                np.where((exit_angle > 0) & (incidence > 0), exit_angle, np.nan),
                 use_lorentz=options["lorentz"],
                 use_footprint=(options["footprint"] and not versioned_policy),
                 beam_profile=beam_profile,
@@ -1942,7 +2031,8 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             "s": hkl_del_gam_2[:, 5],
         }
 
-    defaultS1 = croibg1_a_masked.size > croibg2_a_masked.size
+    defaultS1 = (not np.any(cpixel2_a > 0)
+                 or croibg1_a_masked.size > croibg2_a_masked.size)
 
     if hasattr(self.fscan, "title"):
         title = str(self.fscan.title)
@@ -1954,7 +2044,6 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         om = np.full_like(mu, om)
     if len(np.asarray(mu).shape) == 0:
         mu = np.full_like(om, mu)
-    gamma_arm_all, delta_arm_all = self.getArmAngles()
     gamma_arm_all = np.broadcast_to(
         np.asarray(gamma_arm_all, dtype=np.float64), (nodatapoints,)
     ).copy()
@@ -1995,7 +2084,8 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             "omega": np.rad2deg(om),
             "theta": np.rad2deg(-1 * om),
             "delta": np.rad2deg(hkl_del_gam_1[:, 3]),
-            "gamma": np.rad2deg(hkl_del_gam_1[:, 4]),
+            "gamma": np.rad2deg(external_gammas[0]),
+            "@gamma_angle_frame": "external",
             "chi": np.rad2deg(self.ubcalc.chi),
             "phi": np.rad2deg(self.ubcalc.phi),
             "@unit": "deg",
@@ -2062,7 +2152,8 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
             "omega": np.rad2deg(om),
             "theta": np.rad2deg(-1 * om),
             "delta": np.rad2deg(hkl_del_gam_2[:, 3]),
-            "gamma": np.rad2deg(hkl_del_gam_2[:, 4]),
+            "gamma": np.rad2deg(external_gammas[1]),
+            "@gamma_angle_frame": "external",
             "chi": np.rad2deg(self.ubcalc.chi),
             "phi": np.rad2deg(self.ubcalc.phi),
             "@unit": "deg",
@@ -2256,10 +2347,33 @@ def _integrate_stationary_line(self, *, counters=None, geometry=None, line=None,
         roi_y_stop2_a,
         None if roi_moments is None else roi_moments[:, 1],
     )
-    for result, record, raw, photon_base in (
-        (datas1, record1, (base_signal1, base_error1), photon_base1),
-        (datas2, record2, (base_signal2, base_error2), photon_base2),
+    shape_incidence = frame_policy.interception_provenance.get("sample_incidence_rad")
+    consistent = (True if shape_incidence is None else
+                  np.isclose(shape_incidence, incidence, atol=1e-10, rtol=1e-8))
+    for result, record, raw, photon_base, trajectory in (
+        (datas1, record1, (base_signal1, base_error1), photon_base1, hkl_del_gam_1),
+        (datas2, record2, (base_signal2, base_error2), photon_base2, hkl_del_gam_2),
     ):
+        f2 = result["counters"]["F2_hkl"]
+        if f2 is not None:
+            # A known external ray below critical is still recorded. The
+            # collapsed crystal solution cannot identify a kinematic rod point.
+            crystal_gamma = trajectory[:, 4]
+            resolved = np.isfinite(crystal_gamma) & (
+                (index == 1.0) | (crystal_gamma != 0)
+            )
+            valid = np.isfinite(f2) & consistent & resolved
+            for name in ("F2_hkl", "F2_hkl_errors"):
+                result["counters"][name] = (
+                    np.where(valid, result["counters"][name], np.nan)
+                    if valid.any() else None
+                )
+            if not valid.any():
+                result["@structure_factor_unavailable_reason"] = (
+                    "inconsistent_footprint_incidence" if not np.any(consistent)
+                    else "unresolved_crystal_exit" if not np.any(resolved)
+                    else "no_valid_stationary_points"
+                )
         ctr_extraction.public_extraction(
             result, record, options, config_snapshot.corrections,
             rocking=False, raw=raw, photon_base=photon_base,
@@ -2440,13 +2554,13 @@ def _prepare_roi_worker(self, xylist=None, rois=None, *, frame_rois=None,
 
         cimg = image[key[::-1]]
 
-        croi = np.nansum(cimg)
+        croi = np.sum(cimg, where=pixelavail[key[::-1]])
         cpixel = np.nansum(pixelavail[key[::-1]])
         bgroi = 0.0
         bgpixel = 0.0
         for bg in bkgkey:
             bgimg = image[bg[::-1]]
-            bgroi += np.nansum(bgimg)
+            bgroi += np.sum(bgimg, where=pixelavail[bg[::-1]])
             bgpixel += np.nansum(pixelavail[bg[::-1]])
 
         return (croi, cpixel, bgroi, bgpixel)
@@ -2632,10 +2746,12 @@ def _prepare_roi_worker(self, xylist=None, rois=None, *, frame_rois=None,
 
         pixelavail = ~mask
         correction_image = np.array(C_arr, dtype=np.float64, order="C", copy=True)
+        correction_image[~np.isfinite(correction_image)] = 0.0
         correction_image[mask] = np.nan
         if has_bg_img:
             background = background_image.astype(np.float64, order="C", copy=True)
             background[mask] = np.nan
+            reference_valid = pixelavail & np.isfinite(background)
 
         def sumImage(i):
             """CLI-safe worker: read and integrate one image without acceleration."""  # noqa: E501
@@ -2645,6 +2761,7 @@ def _prepare_roi_worker(self, xylist=None, rois=None, *, frame_rois=None,
             if imgmask is not None:
                 image[mask] = np.nan
 
+            measured = pixelavail & np.isfinite(image)
             # Keep raw counts and correction factors separate, matching
             # the accelerated path.  Applying C_arr to image here would
             # corrupt the Poisson counts used for error propagation.
@@ -2662,13 +2779,13 @@ def _prepare_roi_worker(self, xylist=None, rois=None, *, frame_rois=None,
                 else:
                     key = _rectangle_key(frame_rois[i, 0, crnr])
                     bgkey = [_rectangle_key(rect) for rect in frame_rois[i, 1:, crnr]]
-                all_counters[crnr] = fill_counters(image, pixelavail, key, bgkey)
+                all_counters[crnr] = fill_counters(image, measured, key, bgkey)
                 Carr_counters[crnr] = fill_counters(
-                    correction_image, pixelavail, key, bgkey
+                    correction_image, measured, key, bgkey
                 )
                 if has_bg_img:
                     BgImg_counters[crnr] = fill_counters(
-                        background, pixelavail, key, bgkey
+                        background, reference_valid, key, bgkey
                     )
 
             if has_bg_img:
@@ -2714,11 +2831,13 @@ def _prepare_roi_worker(self, xylist=None, rois=None, *, frame_rois=None,
             rois[name][crnr] for name in ("left", "right", "top", "bottom")
         ]) for crnr in range(slots)
     ])
-    P_croi = integration_corrections.roi_mean_correction(
-        polarization_counters[:, 0], polarization_counters[:, 1]
+    mean_p = integration_corrections.roi_mean_correction
+    empty = np.nan if use_polarization else 0.
+    P_croi = mean_p(
+        polarization_counters[:, 0], polarization_counters[:, 1], empty=empty
     )
-    P_bgroi = integration_corrections.roi_mean_correction(
-        polarization_counters[:, 2], polarization_counters[:, 3]
+    P_bgroi = mean_p(
+        polarization_counters[:, 2], polarization_counters[:, 3], empty=empty
     )
 
     sumImage.roi_uncertainty_model = (
@@ -2771,6 +2890,7 @@ def _assemble_rocking_tile(
     P_croi,
     P_bgroi,
     *,
+    use_background_strips,
     row_offset=0,
     frame_ids=None,
 ):
@@ -2811,7 +2931,10 @@ def _assemble_rocking_tile(
         "phi": np.broadcast_to(np.atleast_1d(np.rad2deg(self.ubcalc.phi)),
                                (roi_count, np.size(self.ubcalc.phi))),
         "delta": np.rad2deg(hkl_del_gam[:, :, 3]),
-        "gamma": np.rad2deg(hkl_del_gam[:, :, 4]),
+        "gamma": np.rad2deg(hkl_del_gam[:, :, 6] if hkl_del_gam.shape[-1] == 7
+                            else ctr_extraction._external_exit(
+                                hkl_del_gam[:, :, 4], getattr(self.ubcalc, "n", 1.0)
+                            )),
         "h": hkl_del_gam[:, :, 0], "k": hkl_del_gam[:, :, 1],
         "l": hkl_del_gam[:, :, 2], "axis": hkl_del_gam[:, :, 5],
         "croi": signal, "croi_pix": signal_pixels,
@@ -2832,18 +2955,24 @@ def _assemble_rocking_tile(
             fields[key] = values
     fields.update(_rocking_peak_fields(refldict, roi_count))
 
+    pixel_mode = _polarization_mode(self) == "pixel"
+    pol_rows, pol_cols = _polarization_position(
+        pixel_mode, fields["x"], fields["y"], rocking_roi_edges["x_start"],
+        rocking_roi_edges["x_stop"], rocking_roi_edges["y_start"],
+        rocking_roi_edges["y_stop"],
+    )
     if not use_polarization:
         arm = np.ones(frame_count)
     elif hasattr(dc, "armAtReference"):
         arm = detector_corrections.rocking_polarization_factors(
-            dc, fields["y"], fields["x"], fields["vsize"], fields["hsize"],
-            mu, gamma_arm, delta_arm, center=_polarization_mode(self) == "center",
+            dc, pol_rows, pol_cols, fields["vsize"], fields["hsize"],
+            mu, gamma_arm, delta_arm, center=not pixel_mode,
         )
     else:
         # Third-party detector adapters may expose only the scalar ROI API.
         arm = np.empty(signal.shape)
         for row in range(roi_count):
-            args = (dc, fields["y"][row], fields["x"][row],
+            args = (dc, pol_rows[row], pol_cols[row],
                     fields["vsize"][row], fields["hsize"][row], mu)
             if frame_ids is None:
                 arm[row] = self._polarizationArmFactor(*args)
@@ -2854,30 +2983,42 @@ def _assemble_rocking_tile(
 
     # The center mean corrects the net intensity. The strip mean is diagnostic.
     center_mean = integration_corrections.roi_mean_correction(center_sum, center_pixels)
+    center_polarization = np.asarray(P_croi)[:, None]
+    strip_polarization = np.asarray(P_bgroi)[:, None]
+    if use_polarization:
+        arm = _usable_polarization_arm(arm, mu, gamma_arm, delta_arm)
+        center_mean = np.where(center_polarization > 0, center_mean, np.nan)
+    if use_polarization and not options["solid_angle"]:
+        center_mean = np.broadcast_to(center_polarization, signal.shape)
     fields["Cfactor_croi"] = center_mean * arm
     fields["Cfactor_bgroi"] = integration_corrections.roi_mean_correction(
         strip_sum, strip_pixels
     ) * arm
-    center_polarization = np.asarray(P_croi)[:, None]
     fields["Pfactor_croi"] = center_polarization * arm
-    fields["Pfactor_bgroi"] = np.asarray(P_bgroi)[:, None] * arm
+    fields["Pfactor_bgroi"] = strip_polarization * arm
+    if use_polarization and not options["solid_angle"]:
+        fields["Cfactor_bgroi"] = fields["Pfactor_bgroi"]
 
     base_intensity = np.empty(signal.shape)
     base_error = np.empty(signal.shape)
+    has_bg_img = (self.background_image is not None
+                  and self.background_image.shape == dc.detector.shape)
     for row, area in enumerate(nominal_pixels):
-        # Background availability and the uncertainty model apply to one curve.
         (
             base_intensity[row], base_error[row], alternate, alternate_error,
         ) = reduce_roi_counters(
             signal[row], signal_pixels[row], background[row], background_pixels[row],
             area,
-            background_image=tuple(v[row] for v in image_counters),
+            use_background_strips=use_background_strips[row],
+            background_image=(
+                tuple(v[row] for v in image_counters) if has_bg_img else None
+            ),
             moments=tuple(v[row] for v in roi_moments[:3]) if roi_moments else None,
         )
         if alternate is not None:
             if "croibg_bgimg" not in fields:
-                fields["croibg_bgimg"] = np.zeros(signal.shape)
-                fields["croibg_bgimg_errors"] = np.zeros(signal.shape)
+                fields["croibg_bgimg"] = np.full(signal.shape, np.nan)
+                fields["croibg_bgimg_errors"] = np.full(signal.shape, np.nan)
             factor = fields["Cfactor_croi"][row]
             fields["croibg_bgimg"][row] = alternate * factor
             fields["croibg_bgimg_errors"][row] = alternate_error * factor
@@ -3051,6 +3192,12 @@ def _rocking_curve_record(self, rois, rocking_roi_edges, frame_policy, moments, 
     return curve_correction_record_to_nxdict(curve_record)
 
 
+def _fixed_extraction_geometry(context, xy, **kwargs):
+    if getattr(context.ubcalc, "n", 1.0) != 1.0:
+        kwargs["include_external_exit"] = True
+    return fixed_roi_geometry(context, xy, **kwargs)
+
+
 def fixed_roi_geometry(self, xy, **kwargs):
     """Calculate hkl, detector angles, and pixel metadata for fixed ROIs.
 
@@ -3060,6 +3207,9 @@ def fixed_roi_geometry(self, xy, **kwargs):
         Optional vector of source frame indices, in the desired output order.
         Acquisition angles, detector arms and scan coordinates all use this
         same selection.
+    :keyword include_external_exit:
+        Append the measured external gamma in radians after the scan axis.
+        Column four remains the refracted crystal exit used to compute HKL.
     :returns:
         Array of shape (ROI, frame, 6): h, k, l in r.l.u., delta and
         gamma in radians, and the source scan axis.
@@ -3077,6 +3227,7 @@ def fixed_roi_geometry(self, xy, **kwargs):
         xy = xy[mask]
 
     source_count = len(self.fscan)
+    fields = 7 if kwargs.get("include_external_exit", False) else 6
     frame_ids = kwargs.get("frame_ids")
     selection = slice(None)
     if frame_ids is not None:
@@ -3086,13 +3237,13 @@ def fixed_roi_geometry(self, xy, **kwargs):
             raise ValueError("Expected valid source frame indices")
         selection = selection.astype(np.intp, copy=False)
         if not selection.size:
-            return np.empty((len(xy), 0, 6), dtype=np.float64)
+            return np.empty((len(xy), 0, fields), dtype=np.float64)
     mu_frames = np.broadcast_to(np.asarray(mu, dtype=np.float64), (source_count,))
     mu_frames = mu_frames[selection]
     om = np.broadcast_to(np.asarray(om), (source_count,))[selection]
     axis = np.broadcast_to(self.fscan.axis, (source_count,))[selection]
     xy = np.asarray(xy)
-    result = np.empty((len(xy), len(om), 6), dtype=np.float64)
+    result = np.empty((len(xy), len(om), fields), dtype=np.float64)
     if not result.size:
         return result
     if hasattr(self, "getArmAngles") and self.getArmAngles is not None:
@@ -3127,7 +3278,11 @@ def _fixed_roi_geometry_tile(ubcalc, result, xy, mu, alpha, omega, chi, phi, ga,
     shape = result.shape[:2]
     if hasattr(detector, "surfaceAnglesPointFrames"):
         gamma, delta = detector.surfaceAnglesPointFrames(xy[:, 1], xy[:, 0], mu, ga, da)
-        gamma = crystalAngles_singleArray(gamma.T, ubcalc.n)
+        external = gamma.T
+        if result.shape[-1] == 7:
+            result[..., 6] = external
+        gamma = np.where(np.isfinite(external),
+                         crystalAngles_singleArray(external, ubcalc.n), np.nan)
         delta = delta.T
     else:
         # Custom detector calibrations can implement only the old API.
@@ -3143,6 +3298,14 @@ def _fixed_roi_geometry_tile(ubcalc, result, xy, mu, alpha, omega, chi, phi, ga,
             group_frames = np.count_nonzero(take)
             group_shape = (group_frames, len(xy))
             gamma[:, take] = np.broadcast_to(g_cr, group_shape).T
+            if result.shape[-1] == 7:
+                if hasattr(detector, "surfaceAnglesPoint"):
+                    measured, _ = detector.surfaceAnglesPoint(
+                        xy[:, 1], xy[:, 0], mu[take, None], g, d
+                    )
+                else:
+                    measured = ctr_extraction._external_exit(g_cr, ubcalc.n)
+                result[:, take, 6] = np.broadcast_to(measured, group_shape).T
             delta[:, take] = np.broadcast_to(d_cr, group_shape).T
             a_cr = np.asarray(a_cr)
             if a_cr.shape == (group_frames,):

@@ -66,7 +66,8 @@ bool polynomial_prediction_coefficients(
     for (auto y = cy0; y < cy1; ++y) {
         for (auto x = cx0; x < cx1; ++x) {
             const auto index = y * width + x;
-            if (mask_data[index] && !(repaired_data && repaired_data[index])) {
+            if (!(repaired_data && repaired_data[index]) &&
+                (mask_data[index] || (image_data && !std::isfinite(image_data[index])))) {
                 continue;
             }
             polynomial_basis((x - x_origin) / scale, (y - y_origin) / scale,
@@ -125,7 +126,7 @@ PolynomialWeights polynomial_background_weights(
             for (auto x = x0; x < x1; ++x) {
                 const auto index = y * width + x;
                 if (mask_data[index]
-                    || (image_data && std::isnan(image_data[index]))) {
+                    || (image_data && !std::isfinite(image_data[index]))) {
                     continue;
                 }
                 polynomial_basis((x - x_origin) / scale, (y - y_origin) / scale,

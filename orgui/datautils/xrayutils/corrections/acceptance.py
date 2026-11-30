@@ -40,18 +40,12 @@ orGUI sizes regions of interest per detector position
 sample size and a parallax correction). It is therefore not constant along a
 scan, and leaving it out changes the shape of a rod, not only its scale.
 
-What this module computes is the angular height of the region of interest as
-seen from the sample, in the surface frame, from the calibrated detector
-geometry. It is a geometric estimate: it assumes the region is centered on
-the rod and that the rod runs along the region's vertical direction. Both
-hold for the regions orGUI places from a calculated reflection position, and
-:func:`gamma_range` measures how well by reporting the span over the whole
-region.
-
-The in-plane counterpart, Vlieg's :math:`C_\mathrm{det}` (his section 2.4),
-is the other half of the detector acceptance and is not implemented yet; a
-region wide enough to contain the whole in-plane peak profile has
-:math:`C_\mathrm{det} = 1`, which is what the reduction assumes.
+This module computes the out-of-plane angular height of the ROI from the
+calibrated detector geometry. The rocking reduction measures that height at
+the surface-frame azimuth of the peak using the physical ROI edges. The ROI
+must collect the full in-plane peak profile throughout the rocking window
+(:math:`C_\mathrm{det} = 1`, Vlieg section 2.4). If the in-plane profile is
+clipped, the ROI must be widened or repositioned.
 
 .. note::
 
@@ -68,12 +62,13 @@ import numpy as np
 __all__ = [
     "gamma_range",
     "out_of_plane_acceptance",
+    "rectangular_rod_acceptance",
     "pixel_acceptance",
 ]
 
 
-def _surface_gamma(detector, row, column, alpha, gamma_arm=None, delta_arm=None):
-    """Surface-frame exit angle at the given detector points, in radian.
+def _surface_angles(detector, row, column, alpha, gamma_arm=None, delta_arm=None):
+    """Paired surface-frame exit and azimuth angles at detector points, in radian.
 
     Isolates the one call into
     :meth:`~orgui.datautils.xrayutils.DetectorCalibration.Detector2D_SXRD.surfaceAnglesPoint`,
@@ -95,14 +90,14 @@ def _surface_gamma(detector, row, column, alpha, gamma_arm=None, delta_arm=None)
     if gamma_arm is None or (
         np.ndim(gamma_arm) == 0 and np.ndim(delta_arm) == 0
     ):
-        gamma, _delta = detector.surfaceAnglesPoint(
+        gamma, delta = detector.surfaceAnglesPoint(
             np.ascontiguousarray(row),
             np.ascontiguousarray(column),
             alpha,
             gamma_arm,
             delta_arm,
         )
-        return np.asarray(gamma, dtype=np.float64)
+        return np.asarray(gamma, dtype=float), np.asarray(delta, dtype=float)
 
     # Batch one ROI and arm position per curve without forming every
     # arm-by-ROI combination. Custom detectors and configured parallax
@@ -117,21 +112,99 @@ def _surface_gamma(detector, row, column, alpha, gamma_arm=None, delta_arm=None)
     paired = getattr(detector, "surfaceAnglesPointPairs", None)
     if paired is not None:
         try:
-            gamma, _delta = paired(row, column, alpha, gamma_arm, delta_arm)
-            return np.asarray(gamma, dtype=np.float64)
+            gamma, delta = paired(row, column, alpha, gamma_arm, delta_arm)
+            return np.asarray(gamma, dtype=float), np.asarray(delta, dtype=float)
         except NotImplementedError:
             pass
-    result = np.empty(row.shape, dtype=np.float64)
+    result = np.empty((2, *row.shape))
     for index in np.ndindex(row.shape):
-        gamma, _delta = detector.surfaceAnglesPoint(
+        gamma, delta = detector.surfaceAnglesPoint(
             np.array([row[index]]),
             np.array([column[index]]),
             float(alpha[index]),
             float(gamma_arm[index]),
             float(delta_arm[index]),
         )
-        result[index] = np.asarray(gamma, dtype=np.float64).reshape(-1)[0]
+        result[(slice(None), *index)] = np.asarray((gamma, delta)).reshape(2)
     return result
+
+
+def _surface_gamma(detector, row, column, alpha, gamma_arm=None, delta_arm=None):
+    return _surface_angles(detector, row, column, alpha, gamma_arm, delta_arm)[0]
+
+
+def rectangular_rod_acceptance(
+    detector, row, column, row_edges, column_edges, alpha,
+    gamma_arm=None, delta_arm=None,
+):
+    """Angular width in radians of the z-axis vertical cut through a peak.
+
+    Intersect the constant surface-frame azimuth through the peak with all
+    four physical ROI edges. Detector roll or displacement can put either
+    intersection on a side edge. The ROI is a locally continuous detector
+    patch, with each edge crossing the azimuth plane at most once. Return NaN
+    for a degenerate or unresolved intersection.
+
+    :param row: Peak detector row in pixels.
+    :param column: Peak detector column in pixels.
+    :param row_edges: Pair of lower and upper physical pixel coordinates.
+    :param column_edges: Pair of left and right physical pixel coordinates.
+    :param alpha: Detector incidence in radians, one value per ROI.
+    :param gamma_arm: Primary-frame detector-arm elevation in radians.
+    :param delta_arm: Primary-frame detector-arm azimuth in radians.
+    """
+    row, column, low, high, left, right, alpha = np.broadcast_arrays(
+        row, column, *row_edges, *column_edges, alpha
+    )
+    _, azimuth = _surface_angles(detector, row, column, alpha, gamma_arm, delta_arm)
+    rows = np.stack((low, low, high, high))
+    cols = np.stack((left, right, right, left))
+    gammas, deltas = _surface_angles(detector, rows, cols, alpha, gamma_arm, delta_arm)
+    # A wrapped angle is continuous near the peak even when delta crosses ±π.
+    offsets = np.angle(np.exp(1j * (deltas - azimuth)))
+    ends = np.roll(offsets, -1, axis=0)
+    zero = np.abs(offsets) < 1e-12
+    edge_hits = np.where(zero, gammas, np.nan)
+    crosses = ((offsets * ends < 0) & ~zero & ~np.roll(zero, -1, axis=0)
+               & (np.abs(offsets - ends) < np.pi))
+    if np.any(crosses):
+        dy = (np.roll(rows, -1, axis=0) - rows)[crosses]
+        dx = (np.roll(cols, -1, axis=0) - cols)[crosses]
+        y0, x0 = rows[crosses], cols[crosses]
+
+        def on_edges(values):
+            return np.broadcast_to(values, rows.shape)[crosses]
+
+        target, incidence = on_edges(azimuth), on_edges(alpha)
+        arm = (None, None) if gamma_arm is None else (
+            on_edges(gamma_arm), on_edges(delta_arm)
+        )
+        # Bracketed secant interpolation converges rapidly for a planar
+        # detector. Periodic bisection bounds the error on distorted edges.
+        lo, hi = np.zeros_like(y0), np.ones_like(y0)
+        flo, fhi = offsets[crosses], ends[crosses]
+        hits = np.full_like(flo, np.nan)
+        for step in range(48):
+            t = ((lo + hi) / 2 if step % 4 == 3 else
+                 (lo * fhi - hi * flo) / (fhi - flo))
+            gamma, delta = _surface_angles(
+                detector, y0 + t * dy, x0 + t * dx, incidence, *arm
+            )
+            f = np.angle(np.exp(1j * (delta - target)))
+            done = (np.abs(f) < 1e-12) | ((hi - lo) < 1e-10)
+            hits = np.where(done & ~np.isfinite(hits), gamma, hits)
+            if np.all(np.isfinite(hits)):
+                break
+            same = np.signbit(f) == np.signbit(flo)
+            move_lo = same & ~np.isfinite(hits)
+            move_hi = ~same & ~np.isfinite(hits)
+            lo, flo = np.where(move_lo, t, lo), np.where(move_lo, f, flo)
+            hi, fhi = np.where(move_hi, t, hi), np.where(move_hi, f, fhi)
+        edge_hits[crosses] = hits
+    finite = np.isfinite(edge_hits)
+    span = (np.max(np.where(finite, edge_hits, -np.inf), axis=0)
+            - np.min(np.where(finite, edge_hits, np.inf), axis=0))
+    return np.where((finite.sum(axis=0) >= 2) & (span > 0), span, np.nan)
 
 
 def out_of_plane_acceptance(

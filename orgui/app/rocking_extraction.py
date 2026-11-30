@@ -134,7 +134,7 @@ def _rectangle_sums(image, rectangles):
     return sums[y1, x1] - sums[y0, x1] - sums[y1, x0] + sums[y0, x0]
 
 
-def _polarization(rect, mask, factors, repair):
+def _polarization(rect, mask, factors, repair, *, polarization_enabled=False):
     enabled, options, row_gaps, col_gaps = repair
     center_valid, valid = si._polarization_pixel_masks(
         factors, mask, options if enabled else None, row_gaps, col_gaps
@@ -144,14 +144,17 @@ def _polarization(rect, mask, factors, repair):
             counts = _rectangle_sums(valid, rect)
         else:
             counts = np.prod(rect[..., 1] - rect[..., 0], axis=-1)
-        return (counts[0] > 0).astype(float), (counts[1:].sum(axis=0) > 0).astype(float)
+        empty = np.nan if polarization_enabled else 0.
+        return (np.where(counts[0] > 0, 1., empty),
+                np.where(counts[1:].sum(axis=0) > 0, 1., empty))
     counts = _rectangle_sums(valid, rect)
     sums = _rectangle_sums(np.where(valid, factors, 0.0), rect)
     if enabled:
         counts[0] = _rectangle_sums(center_valid, rect[0])
         sums[0] = _rectangle_sums(np.where(center_valid, factors, 0.0), rect[0])
     mean = integration_corrections.roi_mean_correction
-    return mean(sums[0], counts[0]), mean(sums[1:].sum(axis=0), counts[1:].sum(axis=0))
+    return (mean(sums[0], counts[0], empty=np.nan),
+            mean(sums[1:].sum(axis=0), counts[1:].sum(axis=0), empty=np.nan))
 
 
 def _prepare_kernel(ctx, rect, schedule, budget, job_costs):
@@ -222,7 +225,9 @@ def _prepare_kernel(ctx, rect, schedule, budget, job_costs):
     if corr is None:
         corr = np.ones(shape, dtype=np.float64)
     polar = si.detector_corrections.pixel_factors(det, polarization=pixel_p)
-    p_center, p_bg = _polarization(rect, mask, polar, repair)
+    p_center, p_bg = _polarization(
+        rect, mask, polar, repair, polarization_enabled=settings["polarization"]
+    )
     del polar
     ordered = np.take(rect, schedule.roi_order, axis=1, mode="clip")
     repair_plan = None
@@ -287,7 +292,7 @@ def _prepare_kernel(ctx, rect, schedule, budget, job_costs):
         + decode_bytes
         + 8 * pixels
         + 32 * schedule.max_active_rois,
-        bytes_per_curve=1280 * len(ctx.fscan),
+        bytes_per_curve=si._ROCKING_CURVE_SAMPLE_BYTES * len(ctx.fscan),
         finalize_bytes=job_costs.finalize_bytes
         + 512 * len(ctx.fscan)
         + (2**20 if settings["footprint"] else 0)

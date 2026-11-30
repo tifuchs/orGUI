@@ -10,7 +10,7 @@ from orgui.app.config_data import curve_record_kind
 from orgui.app.ctr_layout import counter_recipe, finalize_ctr_links, read_extraction
 from orgui.app.database import _absolute_f2_source, _reflectivity_curve
 from orgui.app.peak1Dintegr import RockingPeakIntegrator
-from orgui.app.rocking_tiles import _CoveredCurveTile
+from orgui.app.rocking_tiles import _CoveredCurveTile, _FrameRuns
 
 
 @pytest.fixture
@@ -70,6 +70,26 @@ def test_preview_uses_version_and_source_path(extraction):
     )
     np.testing.assert_allclose(tile.read(record.base_croibg_variance), [4, 9, 16])
     np.testing.assert_allclose(tile.read(record.alpha), np.deg2rad([2, 3, 2]))
+
+
+@pytest.mark.parametrize("divisor", [[[2., 4., 3.]], [[2.], [4.]], [[2.]]])
+def test_broadcast_illumination_on_row_tile_and_selected_frames(extraction, divisor):
+    """A singleton divisor axis remains shared when selecting a later curve."""
+    extraction["illumination"].attrs.update(status="applied", convention="total_flux_H")
+    extraction["rois/C_illumination"] = divisor
+    driver = SimpleNamespace(
+        database=SimpleNamespace(nxfile=extraction.file),
+        _currentRoInfo=dict(name=extraction.name, axis=np.arange(3), axisname="th"),
+    )
+    def read(**kw):
+        return RockingPeakIntegrator.get_all_ro_curves(driver, **kw)
+
+    expected = np.array([[-1., 1., 2.], [6., 4., 6.]]) / divisor
+    np.testing.assert_allclose(read(idx=1)["croibg"], expected[1])
+    np.testing.assert_allclose(read(rows=slice(1, 2))["croibg"], expected[1:2])
+    runs = _FrameRuns(np.array([0, 2]), np.array([1, 3]), 3)
+    compact = read(idx=1, frame_runs=runs)["croibg"]
+    np.testing.assert_allclose(compact, expected[1, [0, 2]])
 
 
 @pytest.mark.parametrize(
@@ -159,8 +179,11 @@ def test_counter_name_matches_operations(calibrated, source, suffix):
     ]
 
 
-def test_historical_absolute_plot_uses_oriented_surface(tmp_path):
-    """Check an electron-squared v3 result against independent surface projections."""
+@pytest.mark.parametrize("shape_incidence", [None, 18.0])
+def test_historical_stationary_plot_recovers_intercepted_photon_yield(
+    tmp_path, shape_incidence
+):
+    """Reproduce the v3 writer's scale and vary the geometry independently."""
     from orgui.datautils.xrayutils.corrections.measurement import total_flux_prefactor
 
     with h5py.File(tmp_path / "legacy.h5", "w") as file:
@@ -170,24 +193,24 @@ def test_historical_absolute_plot_uses_oriented_surface(tmp_path):
         roi["ctr_curve_v3/profile/unitcell_area_angstrom2"] = 32.0
         angles = roi.create_group("sixc_angles")
         angles.attrs["unit"] = "deg"
-        for key, angle in dict(alpha=15.0, gamma=20.0, delta=35.0, chi=10.0).items():
-            angles[key] = [angle]
-        roi["counters/Pfactor_croi"] = [1.25]
-        roi["counters/F2_hkl"] = [2.5e4]
-        roi["counters/F2_hkl_errors"] = [14.0]
-        # At omega=phi=0, rotate the surface normal about instrument y.
-        alpha, gamma, delta, chi = np.deg2rad([15.0, 20.0, 35.0, 10.0])
-        normal = np.array([np.sin(chi), 0.0, np.cos(chi)])
-        incident = np.array([0.0, np.cos(alpha), -np.sin(alpha)])
-        outgoing = np.array(
-            [
-                np.sin(delta) * np.cos(gamma),
-                np.cos(delta) * np.cos(gamma),
-                np.sin(gamma),
-            ]
-        )
-        scale = total_flux_prefactor(1.4, 32.0) / (
-            1.25 * (-incident @ normal) * (outgoing @ normal)
-        )
+        angles["alpha"] = [10.0] * 3
+        angles["gamma"] = [20.0, 0.2, 2.0]
+        angles["phi"] = [5.0, 0.0, 5.0]
+        roi["configuration/orgui/refraction_index"] = 0.999995
+        footprint = np.deg2rad(10.0 if shape_incidence is None else shape_incidence)
+        if shape_incidence is not None:
+            roi["ctr_curve_v3/profile/sample_incidence_rad"] = [footprint] * 3
+        inverse_p = 1.25
+        intercepted = np.array([1.0, 0.8, 1.0])
+        # Legacy H = intercepted/sin(footprint); L = 1/abs(sin(crystal gamma)).
+        scale = (inverse_p * np.sin(footprint) * np.sin(np.deg2rad(angles["gamma"][:]))
+                 / (intercepted * total_flux_prefactor(1.4, 32.0)))
+        roi["counters/Pfactor_croi"] = [inverse_p] * 3
+        roi["counters/F2_hkl"] = (380.0 / 1000.0) * scale
+        roi["counters/F2_hkl_errors"] = (20.0 / 1000.0) * scale
         actual = _reflectivity_curve(roi, _absolute_f2_source(roi))
-        np.testing.assert_allclose(actual, [[2.5e4 * scale], [14.0 * scale]])
+        # The third exit lies below the tilted surface. The first two carry
+        # the incident-channel count ratio and the original counting error.
+        np.testing.assert_allclose(
+            actual, [[0.38, 0.475, np.nan], [0.02, 0.025, np.nan]]
+        )

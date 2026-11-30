@@ -727,10 +727,12 @@ def stationary_correction_factors(
 ):
     r"""Correction divisors for one stationary-scan trajectory.
 
-    :param alpha: Incidence angle per image, in radian. This is the ``mu``
-        circle, and the angle the footprint corrections depend on.
+    :param alpha: Physical glancing incidence per image in radians for the
+        footprint correction. This equals the ``mu`` circle for an untilted
+        surface in the z-axis geometry.
     :param delta: In-plane detector angle per image, in radian.
-    :param gamma: Out-of-plane detector angle per image, in radian.
+    :param gamma: Physical glancing exit angle per image in radians for the
+        stationary Lorentz factor.
     :param bool use_lorentz: Add ``C_Lorentz`` -- the *stationary-mode*
         factor :math:`1/\sin\gamma`, not the rocking-scan one, as
         :func:`~orgui.datautils.xrayutils.corrections.measurement.mode_components`
@@ -839,7 +841,7 @@ def apply_stationary_corrections(intensity, errors, factors):
     divisor = factors.divisor(
         "C_norm", "C_illum_area", "C_illumination"
     )
-    return np.asarray(intensity) / divisor, np.asarray(errors) / divisor
+    return np.asarray(intensity) / divisor, np.asarray(errors) / np.abs(divisor)
 
 
 def structure_factor(intensity, errors, factors):

@@ -5,6 +5,32 @@ from operator import index
 import numpy as np
 
 
+def background_strip_support(entry, rows, mask=None):
+    """Test whether any strip pixel in each ROI survives clipping and masking."""
+    if "rectangles" in entry:
+        strips = entry["rectangles"][1:, rows]
+    else:
+        strips = np.array([
+            [((x.start, x.stop), (y.start, y.stop))
+             for x, y in (entry["rois"][key][row] for row in rows)]
+            for key in ("left", "right", "top", "bottom")
+        ])
+    possible = (strips[..., 1] > strips[..., 0]).all(axis=2).any(axis=0)
+    if mask is not None:
+        for i in np.flatnonzero(possible):
+            possible[i] = any(
+                not mask[y0:y1, x0:x1].all() for (x0, x1), (y0, y1) in strips[:, i]
+            )
+    return possible
+
+
+def requested_background_strips(entry, rows):
+    """Use the requested widths before clipping, or the supplied script rectangles."""
+    if "use_background_strips" in entry:
+        return np.full(len(rows), entry["use_background_strips"], dtype=bool)
+    return background_strip_support(entry, rows)
+
+
 def nearest_peak_frames(axes_deg):
     """Return the earliest nearest frame and a validity flag for each peak.
 

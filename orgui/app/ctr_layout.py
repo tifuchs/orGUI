@@ -341,6 +341,15 @@ def finalize_ctr_links(group):
     """
     if declared_version(group) != SCHEMA_VERSION:
         return
+    if "rois" in group and "configuration/instrument/detector_SXRD" in group:
+        # Configuration saves replace the editable configuration group. Keep
+        # the exact detector used for extraction reachable after those saves.
+        arm = group.require_group("detector_arm")
+        arm.attrs["NX_class"] = "NXcollection"
+        if "detector_calibration" not in arm:
+            arm["detector_calibration"] = group[
+                "configuration/instrument/detector_SXRD"
+            ]
     applied = group.get("illumination/beam_profile")
     configured = group.get("configuration/orgui/integration_corrections/beam_shape")
     if applied is not None and configured is not None:

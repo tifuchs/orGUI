@@ -1249,7 +1249,7 @@ ub : gui for UB matrix and angle calculations
             integrdataPlot=scan_integration._PlotBudget(self.integrdataPlot),
             getMuOm=angles,
             getArmAngles=lambda: arms,
-            getROIloc=self.getROIloc,
+            getROIloc=lambda: self.getROIloc(include_external_exit=True),
             get_detector_mask=lambda shape: mask,
             _repair_config_for_image=lambda shape: repair,
             _saveIntegrationResult=save,
@@ -1383,6 +1383,9 @@ ub : gui for UB matrix and angle calculations
                 context,
                 lines=entries,
                 batch_options=batch,
+                use_background_strips=scan_integration._uses_background_strips(
+                    context.scanSelector.get_integration_options()
+                ),
                 peak_window_half_width_deg=width,
                 peak_centers_deg=centers,
             ),
@@ -1397,8 +1400,8 @@ ub : gui for UB matrix and angle calculations
                 rois,
                 reflections,
                 name,
-                geometry_provider=lambda coordinates: (
-                    scan_integration.fixed_roi_geometry(context, coordinates)
+                use_background_strips=scan_integration._uses_background_strips(
+                    context.scanSelector.get_integration_options()
                 ),
                 batch_options=getattr(self, "rocking_batch_options", None),
             )
@@ -1584,8 +1587,8 @@ ub : gui for UB matrix and angle calculations
             lambda context: scan_integration.integrate_rocking_scan(
                 context,
                 lines=prepared,
-                geometry_provider=lambda coordinates: (
-                    scan_integration.fixed_roi_geometry(context, coordinates)
+                use_background_strips=scan_integration._uses_background_strips(
+                    context.scanSelector.get_integration_options()
                 ),
                 batch_options=getattr(self, "rocking_batch_options", None),
             )
@@ -4844,7 +4847,9 @@ ub : gui for UB matrix and angle calculations
             ROI center coordinates in detector pixels.
         :returns:
             Array of shape ``(ROI, frame, 6)``: h, k, l in r.l.u., delta
-            and gamma in radians, and the stored scan axis.
+            and crystal gamma in radians, and the stored scan axis. With
+            ``include_external_exit=True``, column seven contains the
+            measured external gamma in radians.
         :rtype: numpy.ndarray
 
         .. note::
@@ -4876,6 +4881,10 @@ ub : gui for UB matrix and angle calculations
         :param numpy.ndarray H_1:
             Reciprocal-space direction vector in r.l.u. Shape ``(3,)`` or
             ``(N, 3)``.
+        :keyword include_external_exit:
+            For fixed pixels with refraction enabled, insert the measured
+            external gamma in radians immediately before the validity mask.
+            Crystal gamma remains in the fifth column.
         :returns:
             Two arrays for the two possible detector intersections.
         :rtype: tuple[numpy.ndarray, numpy.ndarray]
@@ -4887,6 +4896,7 @@ ub : gui for UB matrix and angle calculations
             raise Exception("No scan loaded!")
 
         dc = self.ubcalc.detectorCal
+        measured_gamma = None
         if self.scanSelector.scanstab.currentIndex() == 1 and not kwargs.get(
             "intersect", False
         ):
@@ -4899,7 +4909,14 @@ ub : gui for UB matrix and angle calculations
                         f"Image number {imageno} is outside the active scan range."
                     )
                 frame_ids = [int(imageno)]
-            hkl_del_gam_1 = self.getStaticROIparams(xy, frame_ids=frame_ids)[0]
+            keep_ray = kwargs.get("include_external_exit", False) and self.ubcalc.n != 1
+            ray_options = {"include_external_exit": True} if keep_ray else {}
+            hkl_del_gam_1 = self.getStaticROIparams(
+                xy, frame_ids=frame_ids, **ray_options
+            )[0]
+            if keep_ray:
+                measured_gamma = hkl_del_gam_1[:, 6:7]
+                hkl_del_gam_1 = hkl_del_gam_1[:, :6]
             hkl_del_gam_2 = np.full_like(hkl_del_gam_1, -1)
             yx1 = np.broadcast_to(xy[:, ::-1], (len(hkl_del_gam_1), 2))
             yx2 = np.full_like(yx1, np.inf)
@@ -4973,6 +4990,9 @@ ub : gui for UB matrix and angle calculations
                 xy1[..., 1] += yoffset
                 xy2[..., 1] += yoffset
 
+        if measured_gamma is not None:
+            xy1 = np.column_stack((xy1, measured_gamma))
+            xy2 = np.column_stack((xy2, np.full_like(measured_gamma, np.nan)))
         return np.concatenate(
             (np.atleast_2d(hkl_del_gam_1), xy1, yxmask1[..., np.newaxis]), axis=-1
         ), np.concatenate(

@@ -77,7 +77,15 @@ def polarization_from_surface_angles(alpha, gamma, delta, axis, fraction):
     cosine, sine = np.cos(axis), np.sin(axis)
     p_hor = 1.0 - (cosine * horizontal + sine * vertical) ** 2
     p_ver = 1.0 - (-sine * horizontal + cosine * vertical) ** 2
-    return fraction * p_hor + (1.0 - fraction) * p_ver
+    # Roundoff in the squared direction cosine can cross either physical bound.
+    return np.clip(fraction * p_hor + (1.0 - fraction) * p_ver, 0.0, 1.0)
+
+
+def _inverse_polarization(values, numerator=1.):
+    """Divide by a finite transfer distinguishable from extinction in float64."""
+    values = np.asarray(values, dtype=np.float64)
+    valid = np.isfinite(values) & (values > 4 * np.finfo(float).eps)
+    return np.divide(numerator, values, out=np.full_like(values, np.nan), where=valid)
 
 
 def pixel_factors(detector, solid_angle=False, polarization=False, shape=None):
@@ -107,7 +115,9 @@ def pixel_factors(detector, solid_angle=False, polarization=False, shape=None):
             else detector.polarizationArray(),
             dtype=np.float64,
         )
-        factor = 1.0 / values if factor is None else factor / values
+        factor = _inverse_polarization(
+            values, numerator=1. if factor is None else factor
+        )
     return factor
 
 
@@ -277,7 +287,7 @@ def roi_mean_inverse_polarization(
         gamma_arm,
         delta_arm,
     )
-    return float(np.mean(1.0 / np.asarray(polarization, dtype=np.float64)))
+    return float(np.mean(_inverse_polarization(polarization)))
 
 
 # Bound midpoint quadrature temporaries independently of the number of
@@ -379,12 +389,16 @@ def rocking_polarization_factors(
                 values = detector.polarizationAtPoints(y, x, incidence[part, None])
                 # The last axis is the sampled pixels. An incidence-independent
                 # adapter can return one vector shared by the whole frame block.
-                home[part] = np.add.reduceat(1.0 / values, starts, axis=-1) / counts
+                home[part] = np.add.reduceat(
+                    _inverse_polarization(values), starts, axis=-1
+                ) / counts
         factors = np.empty((len(states), len(ids)))
         for first in range(0, len(states), block):
             part = slice(first, first + block)
             values = detector.polarizationAtPointsFrames(y, x, *states[part].T)
-            factors[part] = np.add.reduceat(1.0 / values, starts, axis=1) / counts
+            factors[part] = np.add.reduceat(
+                _inverse_polarization(values), starts, axis=1
+            ) / counts
             if not center:
                 factors[part] /= home[at_incidence[part]]
         result[np.ix_(ids, frames)] = factors[which].T
@@ -433,9 +447,9 @@ def paired_roi_arm_factors(
         actual = detector.polarizationAtPointPairs(
             y, x, incidence, ga[frame], da[frame]
         )
-        result.flat[ids] = np.add.reduceat(1.0 / actual, starts) / np.add.reduceat(
-            1.0 / home, starts
-        )
+        actual_sum = np.add.reduceat(_inverse_polarization(actual), starts)
+        home_sum = np.add.reduceat(_inverse_polarization(home), starts)
+        result.flat[ids] = actual_sum / home_sum
     return result
 
 
@@ -465,16 +479,18 @@ def roi_center_inverse_polarization(detector, row, column, alpha,
             np.array([row[valid][0]]), np.array([column[valid][0]]),
             alpha[valid], gamma_arm[valid], delta_arm[valid],
         )
-        result[valid] = 1.0 / np.asarray(polarization)[:, 0]
+        result[valid] = _inverse_polarization(polarization)[:, 0]
     elif hasattr(detector, "polarizationAtPointPairs"):
-        result[valid] = 1. / detector.polarizationAtPointPairs(
-            row[valid], column[valid], alpha[valid], gamma_arm[valid], delta_arm[valid])
+        values = detector.polarizationAtPointPairs(
+            row[valid], column[valid], alpha[valid], gamma_arm[valid], delta_arm[valid]
+        )
+        result[valid] = _inverse_polarization(values)
     else:
         for index in zip(*np.nonzero(valid)):
-            result[index] = 1.0 / float(np.asarray(detector.polarizationAtPoints(
+            result[index] = _inverse_polarization(detector.polarizationAtPoints(
                 np.array([row[index]]), np.array([column[index]]),
                 float(alpha[index]), float(gamma_arm[index]), float(delta_arm[index]),
-            )).item())
+            )).item()
     return result
 
 

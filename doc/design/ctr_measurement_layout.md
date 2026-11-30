@@ -146,6 +146,8 @@ With the Lorentz switch off, the rocking writer already publishes diagnostic int
 | `<reduction>/counters/integrated/<window>/{auxillary,auxillary_int,auxillary_num}/<name>` | Per-window sum of readings, trapezoidal integral against the rocking axis, and sample count. Window `C_norm` describes the step performed here and can equal one after normalization upstream. |
 | `<reduction>/auxillary/<name>/{csum,cmean,cintegral,cintegral_mean,bgsum,bgmean,bgintegral,bgintegral_mean}` | Aggregates over all signal or background windows: sum, mean per sample, angular integral, and integral divided by total angular width. These statistics retain the channel identity and axis units. |
 
+Schema 4 publishes the window's `C_norm` as the arithmetic mean of the frame divisors actually used for that window. The per-frame values remain authoritative for integration. Historical reductions can contain unity when normalization occurred upstream.
+
 For new writes, explicitly persist every monitor and exposure actually used, even when a backend makes it available as a scan attribute but omits it from its auxiliary export list. Keep the original channel name, source-frame ordering and known units. Reference each used channel from the result's `normalization/` metadata with its role, monitor kind and calibration. Keep a single source reading array per channel and expose the exact applied `C_norm` separately. Preserve access to historical `auxillary` paths. The [CHESS QM2 example backend](../../examples/backend/CHESS_QM2.py) and [monitor normalization implementation](../../orgui/datautils/xrayutils/corrections/normalization.py) show the distinction between a beamline reading and the applied divisor.
 
 ## Where each field of the old group goes

@@ -8,6 +8,8 @@ import numpy as np
 from silx.io.dictdump import dicttonx
 
 from ..datautils.xrayutils.corrections.measurement import relative_f2_flux_multiplier
+from ..datautils.xrayutils.HKLVlieg import crystalAngles_singleArray
+from .ctr_extraction import rocking_refraction_index
 from .ctr_layout import SCHEMA_VERSION, counter_recipe, finalize_ctr_links
 
 
@@ -214,11 +216,17 @@ def publish_rocking_counters(result, source, record, metadata, valid, row_axis):
     overlaps = []
     has_signal = False
     complete_windows = np.ones_like(valid, dtype=bool)
+    angular_factors_valid = np.ones_like(valid, dtype=bool)
     for key, group in counters["integrated"].items():
         if key.startswith(("sig", "bg")):
             has_signal |= key.startswith("sig")
             width = np.asarray(group["int_interval"])
             complete_windows &= np.isfinite(width) & (width > 0)
+            angular_factor = group["C_Lorentz_rod"]
+            if np.size(angular_factor):
+                angular_factors_valid &= (
+                    np.isfinite(angular_factor) & (angular_factor > 0)
+                )
             group["@NX_class"] = "NXcollection"
             group["@window_role"] = "signal" if key.startswith("sig") else "background"
             # The user can replace integration/ or edit a bound after publication.
@@ -238,7 +246,7 @@ def publish_rocking_counters(result, source, record, metadata, valid, row_axis):
                 "C_flux_on_sample",
                 "C_illum_area",
             ):
-                if np.size(group[field]):
+                if np.size(group[field]) and (field != "C_norm" or norm):
                     group[field + "@statistic"] = (
                         "trapezoidal_interval_mean"
                         if field in ("C_Lorentz", "C_rod", "C_Lorentz_rod")
@@ -266,9 +274,20 @@ def publish_rocking_counters(result, source, record, metadata, valid, row_axis):
         result["@structure_factor_unavailable_reason"] = "lorentz_disabled"
     else:
         # Without Q, H or acceptance a diagnostic window integral remains meaningful.
-        eligible = (
-            np.asarray(valid) & complete_windows & np.isfinite(counters["F2_hkl"])
-        )
+        reduction["angular_factors_valid"] = angular_factors_valid & complete_windows
+        eligible = (np.asarray(valid) & complete_windows & angular_factors_valid
+                    & np.isfinite(counters["F2_hkl"]))
+        subcritical = np.zeros_like(eligible)
+        if row_axis == "point_index" and "gamma_pk" not in source_signals:
+            index = rocking_refraction_index(source)
+            if index < 1.0:
+                # A measured external ray can survive without a propagating
+                # crystal exit. An unobserved peak frame is a different case.
+                gamma = np.deg2rad(result["sixc_angles"]["gamma"])
+                subcritical = np.isfinite(gamma) & (
+                    crystalAngles_singleArray(gamma, index) == 0
+                )
+                eligible &= ~subcritical
         explicit_q = bool(
             versioned
             and norm
@@ -291,6 +310,11 @@ def publish_rocking_counters(result, source, record, metadata, valid, row_axis):
             if not has_signal
             else "incomplete_windows"
             if not np.any(complete_windows)
+            else "invalid_angular_factors"
+            if np.any(complete_windows & valid)
+            and not np.any(angular_factors_valid & complete_windows & valid)
+            else "unresolved_crystal_exit"
+            if subcritical.any() and np.all(subcritical | ~valid | ~complete_windows)
             else "no_valid_reflections"
         )
         if np.any(eligible):

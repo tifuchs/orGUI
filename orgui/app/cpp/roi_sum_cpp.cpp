@@ -121,6 +121,7 @@ struct RoiSums {
     double image = 0.0;
     double correction = 0.0;
     double background = 0.0;
+    double background_pixels = 0.0;
     double pixels = 0.0;
 };
 
@@ -229,7 +230,7 @@ RepairResult repair_component_value(
                 continue;
             }
             const double value = image_data[idx];
-            if (std::isnan(value)) {
+            if (!std::isfinite(value)) {
                 continue;
             }
             double min_dist2 = std::numeric_limits<double>::infinity();
@@ -803,20 +804,20 @@ RoiSums sum_roi_with_mask(
             const bool valid = !mask_data[idx]
                 || (include_repaired && repaired_data[idx]);
             if (valid) {
-                sums.pixels += 1.0;
                 const double image_value = repair_values && mask_data[idx]
                     ? repair_values->at(idx) : image_data[idx];
-                if (!std::isnan(image_value)) {
+                if (std::isfinite(image_value)) {
+                    sums.pixels += 1.0;
                     sums.image += image_value;
-                }
-                const double correction_value = correction_data[idx];
-                if (!std::isnan(correction_value)) {
-                    sums.correction += correction_value;
+                    if (std::isfinite(correction_data[idx])) {
+                        sums.correction += correction_data[idx];
+                    }
                 }
             }
             if (background_data != nullptr && !mask_data[idx]) {
                 const double background_value = background_data[idx];
-                if (!std::isnan(background_value)) {
+                if (std::isfinite(background_value)) {
+                    sums.background_pixels += 1.0;
                     sums.background += background_value;
                 }
             }
@@ -946,37 +947,8 @@ RoiSums sum_roi(
     const py::buffer_info &roi_info,
     const py::ssize_t n
 ) {
-    const std::int64_t x0 = roi_value(roi, roi_info, n, 0, 0);
-    const std::int64_t x1 = roi_value(roi, roi_info, n, 0, 1);
-    const std::int64_t y0 = roi_value(roi, roi_info, n, 1, 0);
-    const std::int64_t y1 = roi_value(roi, roi_info, n, 1, 1);
-    RoiSums sums;
-    for (std::int64_t y = y0; y < y1; ++y) {
-        const py::ssize_t row_offset = y * image_width;
-        for (std::int64_t x = x0; x < x1; ++x) {
-            const py::ssize_t idx = row_offset + x;
-            if (!mask_data[idx]) {
-                sums.pixels += 1.0;
-                const double image_value = image_data[idx];
-                if (!std::isnan(image_value)) {
-                    sums.image += image_value;
-                }
-            }
-
-            const double correction_value = correction_data[idx];
-            if (!std::isnan(correction_value)) {
-                sums.correction += correction_value;
-            }
-
-            if (background_data != nullptr) {
-                const double background_value = background_data[idx];
-                if (!std::isnan(background_value)) {
-                    sums.background += background_value;
-                }
-            }
-        }
-    }
-    return sums;
+    return sum_roi_with_mask(image_data, correction_data, background_data, mask_data,
+        nullptr, false, image_width, roi, roi_info, n);
 }
 
 void accumulate_fit_roi(
@@ -1010,7 +982,7 @@ void accumulate_fit_roi(
             }
             // A null image builds a reusable geometry-only fit plan.
             const double value = image_data ? image_data[idx] : 0.0;
-            if (std::isnan(value)) {
+            if (!std::isfinite(value)) {
                 continue;
             }
             const double xn = (static_cast<double>(x) - x_origin) / scale;
@@ -1029,6 +1001,7 @@ void accumulate_fit_roi(
 }
 
 double evaluate_fit_roi(
+    const double *image_data,
     const bool *mask_data,
     const py::ssize_t image_width,
     const std::int64_t *roi,
@@ -1053,7 +1026,8 @@ double evaluate_fit_roi(
         const double yn = (static_cast<double>(y) - y_origin) / scale;
         for (std::int64_t x = x0; x < x1; ++x) {
             const py::ssize_t idx = row_offset + x;
-            if (mask_data[idx] && !(repaired_data && repaired_data[idx])) {
+            if (!(repaired_data && repaired_data[idx]) &&
+                (mask_data[idx] || !std::isfinite(image_data[idx]))) {
                 continue;
             }
             const double xn = (static_cast<double>(x) - x_origin) / scale;
@@ -1127,7 +1101,7 @@ double residual_sse_fit_roi(
         const double yn = (static_cast<double>(y) - y_origin) / scale;
         for (std::int64_t x = x0; x < x1; ++x) {
             const py::ssize_t idx = row_offset + x;
-            if (mask_data[idx] || std::isnan(image_data[idx])) {
+            if (mask_data[idx] || !std::isfinite(image_data[idx])) {
                 continue;
             }
             const double xn = (static_cast<double>(x) - x_origin) / scale;
@@ -1357,14 +1331,15 @@ void fill_image_and_correction_counters(
                 center.background
             );
             background_counters[i * background_counter_info->shape[1] + 1] = (
-                center.pixels
+                center.background_pixels
             );
             background_counters[i * background_counter_info->shape[1] + 2] = (
                 left.background + right.background + top.background
                 + bottom.background
             );
             background_counters[i * background_counter_info->shape[1] + 3] = (
-                background_pixels
+                left.background_pixels + right.background_pixels
+                + top.background_pixels + bottom.background_pixels
             );
         }
     }
@@ -1960,7 +1935,7 @@ void processImage_polybg_Carr(
         double fitted_background = 0.0;
         if (fit.fitted) {
             fitted_background = evaluate_fit_roi(
-                mask_data,
+                image_data, mask_data,
                 image_width,
                 roi_ptr(center_info),
                 center_info,

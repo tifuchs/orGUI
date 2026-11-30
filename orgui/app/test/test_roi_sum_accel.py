@@ -137,7 +137,10 @@ def test_process_image_carr_matches_masked_nansum_semantics():
     ]
     expected_image = image.copy()
     expected_image[mask] = np.nan
-    expected, expected_corr = _expected(expected_image, mask, correction, rois)
+    missing = mask | ~np.isfinite(image)
+    expected, expected_corr = _expected(
+        expected_image, missing, np.where(missing, np.nan, correction), rois
+    )
     all_counters = np.zeros((2, 4), dtype=np.float64)
     correction_counters = np.zeros((2, 4), dtype=np.float64)
 

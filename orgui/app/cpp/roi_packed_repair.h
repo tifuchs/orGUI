@@ -249,7 +249,7 @@ private:
         double sum = 0., weight = 0.;
         for (const auto& d : c.candidates) {
             const double value = input[d.index];
-            if (std::isnan(value)) { complete = false; continue; }
+            if (!std::isfinite(value)) { complete = false; continue; }
             sides |= d.sides;
             r.donors.emplace_back(d.index, c.median ? 0. : d.inverse_distance2);
             if (c.median) f.median_values.push_back(value);
@@ -283,7 +283,7 @@ private:
             f.parent[i] = i;
             if (f.records[i].donors.empty()) continue;
             for (auto slot : candidate_slots_[i]) {
-                if (std::isnan(image[donors[slot]])) continue;
+                if (!std::isfinite(image[donors[slot]])) continue;
                 if (f.owner[slot] == n) f.owner[slot] = i;
                 else f.parent[f.root(i)] = f.root(f.owner[slot]);
             }

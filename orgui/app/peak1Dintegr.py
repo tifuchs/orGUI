@@ -63,6 +63,7 @@ from .rocking_tiles import (
     _reduction_selections, _store_reduced_tile,
 )
 from .ctr_layout import declared_version, read_extraction
+from .ctr_extraction import external_rocking_gamma
 from .config_data import (
     CURVE_CORRECTIONS_GROUP,
     CURVE_CORRECTIONS_SCHEMA_VERSION,
@@ -97,6 +98,7 @@ from scipy import interpolate as interp
 from contextlib import contextmanager
 from functools import partial
 from typing import NamedTuple
+from uuid import uuid4
 
 from silx.io import dictdump
 from silx.io.dictdump import h5todict
@@ -140,6 +142,59 @@ def _saved_aperture(group):
     if geometry is not None and any(key in geometry for key in edges):
         return geometry
     return None
+
+
+def _rocking_result_angles(source, axis, axisname, row_axis, count):
+    """Resolve predicted angles and measured fixed-pixel peak geometry in degrees."""
+    rois = source["rois"]
+    motors = ("alpha", "omega", "theta", "delta", "gamma", "chi", "phi")
+    angles = {
+        motor: (rois[motor + "_pk"][()] if motor + "_pk" in rois
+                else np.full(count, np.nan))
+        for motor in motors
+    }
+    if row_axis != "point_index":
+        return angles
+    if "alpha_at_peak_deg" in rois and "alpha_pk" not in rois:
+        angles["alpha"] = rois["alpha_at_peak_deg"][()]
+    peak_motor = {"th": "theta", "mu": "alpha"}.get(axisname)
+    if peak_motor is None or peak_motor + "_pk" not in rois:
+        return angles
+    missing = [key for key in motors if key in rois and key + "_pk" not in rois
+               and not (key == "alpha" and "alpha_at_peak_deg" in rois)]
+    if not missing:
+        return angles
+    acquisition = _BandAxis(axis)
+    coverage = source.get("coverage")
+    if coverage is not None:
+        offsets, starts, stops = (coverage[key][()] for key in
+                                  ("row_offsets", "frame_start", "frame_stop"))
+    # Read just the paired (ROI, peak-frame) samples, including scalar-per-ROI
+    # chi/phi or single shared motor trajectories. Sparse holes remain unknown.
+    for row, peak in enumerate(angles[peak_motor]):
+        bounds = acquisition.bounds(peak, peak)
+        if bounds is None:
+            continue
+        frame = bounds.start
+        if coverage is not None:
+            runs = slice(offsets[row], offsets[row + 1])
+            if not np.any((starts[runs] <= frame) & (frame < stops[runs])):
+                continue
+        for key in missing:
+            field = rois[key]
+            if field.ndim == 2:
+                value = field[row if field.shape[0] > 1 else 0,
+                              frame if field.shape[1] > 1 else 0]
+            elif field.ndim == 1:
+                value = field[frame if field.size > 1 else 0]
+            else:
+                value = field[()]
+            angles[key][row] = value
+    if "gamma" in missing:
+        angles["gamma"] = np.rad2deg(external_rocking_gamma(
+            source, np.deg2rad(angles["gamma"])
+        ))
+    return angles
 
 
 def _overlap_errors(windows, errors, axis_size):
@@ -198,6 +253,7 @@ def _compute_rocking_integration(
     progress_callback=None,
     should_cancel=None,
     band_slices=None,
+    preapplied_norm=None,
 ):
     """Aggregate rocking-scan ROI counts into signal, background, and F2_hkl.
 
@@ -257,6 +313,9 @@ def _compute_rocking_integration(
         scan intercepts a slice of rod proportional to it, so it divides
         ``F2_hkl``. ``None`` leaves it out, which reproduces the historical,
         acceptance-blind scale.
+    :param preapplied_norm:
+        Frame fluence already divided out by the versioned reader. Use it for
+        window normalization summaries only.
     :param solid_angle_mean:
         Region mean of :math:`1/\\widetilde{\\Omega}` per ``s`` point, shape
         ``(n_s,)``, when the solid-angle correction is already inside the
@@ -318,6 +377,22 @@ def _compute_rocking_integration(
                 "auxillary_num": dict((a, []) for a in aux),
             }
 
+    shape = croibg_curves.shape
+    normalization = np.broadcast_to(np.asarray(C_norm, dtype=float), shape)
+    recorded_norm = (normalization if preapplied_norm is None else
+                     np.broadcast_to(np.asarray(preapplied_norm, dtype=float), shape))
+    if use_lorentz:
+        lorentz = np.broadcast_to(np.asarray(C_Lor, dtype=float), shape)
+        rod = np.broadcast_to(np.asarray(C_rod, dtype=float), shape)
+        # An infinite Lorentz factor (zero scan Jacobian) cannot determine F².
+        # Keep singular frames in the diagnostic integral.
+        with np.errstate(invalid="ignore", over="ignore"):
+            angular_divisor = lorentz * rod
+        angular_divisor = np.where(
+            (lorentz > 0) & (rod > 0)
+            & (angular_divisor > 0) & np.isfinite(angular_divisor),
+            angular_divisor, np.nan,
+        )
     covariance_errors = []
     band_axis = _BandAxis(axis) if band_slices is None else None
     for i, s in enumerate(s_array):
@@ -360,23 +435,16 @@ def _compute_rocking_integration(
             cnts = croibg[roi_slice]
             cnts_errors = croibg_errors[roi_slice]
 
-            C_corr = np.ones(cnts.size, dtype=float)
-            if not np.isscalar(C_norm) or C_norm != 1.0:
-                # Per-frame, so it belongs under the integral sign; see the
-                # C_norm parameter documentation.
-                C_norm_roi = np.broadcast_to(
-                    np.asarray(C_norm, dtype=float), croibg_curves.shape
-                )[i][roi_slice]
-                int_data[roikey]["C_norm"].append(np.mean(C_norm_roi))
-                C_corr = C_corr * C_norm_roi
-            else:
-                int_data[roikey]["C_norm"].append(1.0)
+            C_corr = normalization[i, roi_slice]
+            int_data[roikey]["C_norm"].append(np.mean(recorded_norm[i, roi_slice]))
 
             if use_lorentz:
-                lorentz_roi = np.asarray(C_Lor[i][roi_slice], dtype=float)
-                rod_roi = np.asarray(C_rod[i][roi_slice], dtype=float)
+                lorentz_roi = lorentz[i, roi_slice]
+                rod_roi = rod[i, roi_slice]
 
                 def interval_mean(values):
+                    if not np.all(np.isfinite(values)):
+                        return np.nan
                     if values.size < 2 or int_interval == 0.0:
                         return float(np.mean(values))
                     return float(
@@ -388,7 +456,7 @@ def _compute_rocking_integration(
                 int_data[roikey]["C_Lor"].append(interval_mean(lorentz_roi))
                 int_data[roikey]["C_rod"].append(interval_mean(rod_roi))
                 int_data[roikey]["C_Lorentz_rod"].append(
-                    interval_mean(lorentz_roi * rod_roi)
+                    interval_mean(angular_divisor[i, roi_slice])
                 )
 
             if use_footprint:
@@ -402,8 +470,10 @@ def _compute_rocking_integration(
                 # contains the beam/sample overlap integral reported as
                 # C_flux_on_sample. Multiplying both would count that overlap
                 # twice and overcorrect a beam that clips the sample edge.
-                C_corr *= C_illum_area[i][roi_slice]
+                C_corr = C_corr * C_illum_area[i][roi_slice]
 
+            # Historical monitor products permit signed, nonzero readings.
+            C_corr = np.where(np.isfinite(C_corr) & (C_corr != 0), C_corr, np.nan)
             I_raw = (
                 _trapz_impl(cnts, roi_axis) * sign_interval
             )  # we force integrals positive
@@ -427,10 +497,14 @@ def _compute_rocking_integration(
             I_corr_error = np.sqrt(np.sum(((cnts_errors / C_corr) * deltaaxis) ** 2))
 
             int_data[roikey]["raw_cnts"].append(I_raw)
-            int_data[roikey]["raw_cnts_errors"].append(I_raw_error)
+            int_data[roikey]["raw_cnts_errors"].append(
+                I_raw_error if np.isfinite(I_raw) else np.nan
+            )
 
             int_data[roikey]["cnts"].append(I_corr)
-            int_data[roikey]["cnts_errors"].append(I_corr_error)
+            int_data[roikey]["cnts_errors"].append(
+                I_corr_error if np.isfinite(I_corr) else np.nan
+            )
 
             for a in aux:
                 int_data[roikey]["auxillary_int"][a].append(
@@ -566,7 +640,8 @@ def _compute_rocking_integration(
 
     for i, combined in enumerate(covariance_errors):
         for key, sigma in combined.items():
-            result[key][i] = sigma
+            estimate = result[key.removesuffix("_errors")][i]
+            result[key][i] = sigma if np.isfinite(estimate) else np.nan
 
     auxil = {"@NX_class": "NXcollection"}
     for a in aux_cnts_sum:
@@ -606,7 +681,7 @@ def _compute_rocking_integration(
             use_footprint,
             C_flux_on_sample=C_flux_on_sample,
             C_illum_area=C_illum_area,
-            C_norm=(np.asarray(C_norm) * np.asarray(C_Lor) * np.asarray(C_rod)),
+            C_norm=normalization * angular_divisor,
             angle_unit=angle_unit,
             band_slices=band_slices,
         )
@@ -625,10 +700,68 @@ def _compute_rocking_integration(
             denominator = denominator * np.asarray(detector_acceptance, dtype=float)
         if ctr_croibg_curves is None and solid_angle_mean is not None:
             denominator = denominator * np.asarray(solid_angle_mean, dtype=float)
+        denominator = np.where(np.isfinite(denominator) & (denominator > 0),
+                               denominator, np.nan)
         result["F2_hkl"] = intensity / denominator
         result["F2_hkl_errors"] = intensity_errors / denominator
 
     return result
+
+
+def _select_sampled_field(value, rows, frames, sample_shape, *, defer_row=False):
+    """Select a bounded ROI block, retaining shared ROI and frame dimensions."""
+    if value.shape[0] == 1 and sample_shape[0] != 1:
+        rows = slice(None) if isinstance(rows, slice) else 0
+    if value.shape[1] == 1 and sample_shape[1] != 1:
+        # A column divisor broadcasts over every acquired frame, including
+        # a noncontiguous selection. Reading source frame indices would fail.
+        frames = None
+    if frames is None and not isinstance(rows, slice) and not defer_row:
+        return value[rows]
+    return _RowDataset(value, rows, frames)
+
+
+def _window_reference_positions(source, axisname):
+    """Return acquired peak positions in degrees, or None for unsolved pixel ROIs."""
+    motor = {"th": "theta", "mu": "alpha"}.get(axisname, axisname)
+    key = f"rois/{motor}_pk"
+    if key in source:
+        return source[key][()]
+    if "rois/point_index" in source and "rois/s" not in source:
+        return None
+    raise ValueError(f"No reference peak positions for the {axisname} scan")
+
+
+def _replace_integration_windows(database, source, windows):
+    """Finish writing replacement windows before exchanging the public HDF5 link."""
+    file = source.file
+    work = file.require_group("_orgui_integration_work")
+    name = uuid4().hex
+    staged = work.create_group(name)
+    try:
+        dictdump.dicttonx(
+            windows, file, h5path=staged.name,
+            create_dataset_args={"compression": getattr(database, "compression", None)},
+        )
+        file.flush()
+        previous = source.get("integration")
+        if previous is not None:
+            del source["integration"]
+        try:
+            source["integration"] = staged
+            file.flush()
+        except Exception:
+            if "integration" in source:
+                del source["integration"]
+            if previous is not None:
+                source["integration"] = previous
+            raise
+    finally:
+        del work[name]
+        if not len(work):
+            del file["_orgui_integration_work"]
+    if hasattr(database, "sync_integration_results"):
+        database.sync_integration_results()
 
 
 def _select_curve_record(record, rows, frames, *, defer_row=False):
@@ -640,9 +773,9 @@ def _select_curve_record(record, rows, frames, *, defer_row=False):
         ndim = np.ndim(value)
         if ndim >= 2:
             # A two-dimensional field has an ROI axis and an acquisition axis.
-            if frames is None and not isinstance(rows, slice) and not defer_row:
-                return value[rows]
-            return _RowDataset(value, rows, frames)
+            return _select_sampled_field(
+                value, rows, frames, record.base_croibg.shape, defer_row=defer_row
+            )
         if frames is not None and ndim == 1 and key in (
             "normalization_divisor", "illumination_divisor", "alpha",
             "vertical_intercepted_fraction", "horizontal_intercepted_fraction",
@@ -1668,53 +1801,39 @@ class RockingPeakIntegrator(qt.QMainWindow):
     def setROIinfo(self, roi_info, interpolate=True, pktol=0.5):
         if self._currentRoInfo:
             ro_info = self.get_rocking_scan_info(self._currentRoInfo["name"])
-            sc_h5 = self.database.nxfile[ro_info["name"]]["rois"]
-            if ro_info["axisname"] == "mu":
-                pk_pos_exact = sc_h5["alpha_pk"][()]
-            elif ro_info["axisname"] == "th":
-                pk_pos_exact = sc_h5["theta_pk"][()]
-            elif ro_info["axisname"] == "chi":
-                pk_pos_exact = sc_h5["chi_pk"][()]
-            elif ro_info["axisname"] == "phi":
-                pk_pos_exact = sc_h5["phi_pk"][()]
-            else:
-                raise ValueError(
-                    "Cannot estimate peak position: unknown scan axis {}".format(
-                        ro_info["axisname"]
-                    )  # noqa: E501
-                )
+            source = self.database.nxfile[ro_info["name"]]
+            pk_pos = np.asarray(roi_info["peakpos"], dtype=float)
+            if pk_pos.ndim != 1 or not pk_pos.size:
+                raise ValueError("Expected one window reference angle per ROI")
+            pk_pos_exact = _window_reference_positions(source, ro_info["axisname"])
+            if pk_pos_exact is None:
+                if pk_pos.shape != source["rois/point_index"].shape:
+                    raise ValueError("Supply a reference angle for every pixel ROI")
+                pk_pos_exact = pk_pos
 
-            def _set_roi_info(roi_info):
-                if (
-                    self._currentRoInfo["name"] + "/integration/"
-                    in self.database.nxfile
-                ):
-                    del self.database.nxfile[
-                        self._currentRoInfo["name"] + "/integration/"
-                    ]
-
-                for k in roi_info:
+            def _set_roi_info(info):
+                windows = {
+                    "peakpos": np.asarray(info["peakpos"], dtype=float),
+                    "@NX_class": "NXcollection",
+                    "@info": "ROI information for the rocking scan integration",
+                }
+                if not any(k.startswith(("sig", "bg")) for k in info):
+                    raise ValueError("No signal or background windows supplied")
+                for k, band in info.items():
                     if k.startswith(("sig", "bg")):
-                        roi_info[k]["@NX_class"] = "NXcollection"
-                        roi_info[k]["@window_role"] = (
-                            "signal" if k.startswith("sig") else "background"
-                        )
-                        roi_info[k]["from"] = roi_info[k]["from"].astype(np.float64)
-                        roi_info[k]["to"] = roi_info[k]["to"].astype(np.float64)
-                        roi_info[k]["anchor"] = roi_info[k]["anchor"].astype(bool)
-
-                roi_info["peakpos"] = roi_info["peakpos"].astype(np.float64)
-                roi_info["@NX_class"] = "NXcollection"
-                roi_info["@info"] = "ROI information for the rocking scan integration"
-
-                self.database.add_nxdict(
-                    roi_info,
-                    update_mode="modify",
-                    h5path=ro_info["name"] + "/integration",
-                )
+                        role = "signal" if k.startswith("sig") else "background"
+                        windows[k] = {
+                            "@NX_class": "NXcollection",
+                            "@window_role": role,
+                        }
+                        for field in ("from", "to", "anchor"):
+                            dtype = bool if field == "anchor" else float
+                            array = np.asarray(band[field], dtype=dtype)
+                            if array.shape != windows["peakpos"].shape:
+                                raise ValueError(f"Expected {k}/{field} for every ROI")
+                            windows[k][field] = array
+                _replace_integration_windows(self.database, source, windows)
                 self.plotRoCurve(self._idx)
-
-            pk_pos = roi_info["peakpos"]
 
             if pk_pos.size != pk_pos_exact.size:
                 if not interpolate:
@@ -2074,8 +2193,8 @@ class RockingPeakIntegrator(qt.QMainWindow):
     def _stored_detector(self, scangroup):
         """The detector geometry the rocking curves were measured with.
 
-        Read from the configuration stored beside the scan, never from the
-        current application state. The acceptance and the solid-angle factor
+        Use the calibration retained by the extraction. Historical extractions
+        can instead store it on their parent scan. The acceptance and solid-angle factor
         are properties of the geometry the data was *taken* with, and a
         reduction run later -- from a batch script, or after another
         calibration has been loaded -- would otherwise silently use whatever
@@ -2083,29 +2202,32 @@ class RockingPeakIntegrator(qt.QMainWindow):
         mistake scaled every ``Delta_gamma`` by 2.3 and left no trace in the
         output.
 
-        :param scangroup: The scan group holding ``configuration``.
+        :param scangroup: The rocking extraction or its historical scan group.
         :returns: A
             :class:`~orgui.datautils.xrayutils.DetectorCalibration.Detector2D_SXRD`,
             or ``None`` when the scan stores no detector configuration.
         :rtype: object or None
         """
-        path = scangroup.name + "/configuration/instrument/detector_SXRD"
+        detector_path = "configuration/instrument/detector_SXRD"
+        if "rois" in scangroup:
+            if "detector_arm/detector_calibration" in scangroup:
+                detector_path = "detector_arm/detector_calibration"
+            elif detector_path not in scangroup and not declared_version(scangroup):
+                scangroup = scangroup.parent.parent
+        path = scangroup.name + "/" + detector_path
         if path not in self.database.nxfile:
             logger.warning(
-                "This scan stores no detector configuration, so the "
-                "out-of-plane acceptance cannot be calculated from the "
-                "geometry the data was measured with. F2_hkl is left on the "
-                "acceptance-blind scale."
+                "No detector configuration is available for this extraction; "
+                "the out-of-plane acceptance is unknown."
             )
             return None
         try:
             return detector_from_nxdict(h5todict(self.database.nxfile, path))
         except Exception:
-            logger.exception(
+            logger.warning(
                 "Cannot rebuild the detector geometry stored with this scan, "
-                "so the out-of-plane acceptance cannot be calculated. F2_hkl "
-                "is left on the acceptance-blind scale.",
-                extra={"title": "Cannot read the stored detector geometry"},
+                "so the out-of-plane acceptance cannot be calculated.",
+                exc_info=True,
             )
             return None
 
@@ -2196,7 +2318,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
 
         Saved half-open bounds contain pixel indices. In pyFAI coordinates the
         edges of [start, stop) are start - 0.5 and stop - 0.5. Evaluate the
-        two row-edge rays at the rod column (vertical-rod approximation).
+        full rectangle at the surface-frame azimuth of the peak.
         If supplied, the output mask ``ambiguous_bounds`` records which
         historical rows admit more than one reconstructed aperture.
         """
@@ -2235,8 +2357,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 & (center >= start - 0.5) & (center <= stop - 0.5)
             )
             if axis == "y":
-                row = (start + stop - 1.0) / 2.0
-                height = stop - start
+                row_edges = (start - 0.5, stop - 0.5)
+            else:
+                column_edges = (start - 0.5, stop - 0.5)
         if "alpha_pk" in cnters:
             alpha_pk = np.deg2rad(cnters["alpha_pk"][()])
         elif "alpha_at_peak_deg" in cnters:
@@ -2252,9 +2375,11 @@ class RockingPeakIntegrator(qt.QMainWindow):
             valid &= np.isfinite(gamma) & np.isfinite(delta)
             gamma, delta = gamma[valid], delta[valid]
         if valid.any():
-            acceptance[valid] = acceptance_corrections.out_of_plane_acceptance(
-                detector, row[valid], x[valid], height[valid], alpha_pk[valid],
-                gamma, delta,
+            acceptance[valid] = acceptance_corrections.rectangular_rod_acceptance(
+                detector, y[valid], x[valid],
+                tuple(edge[valid] for edge in row_edges),
+                tuple(edge[valid] for edge in column_edges),
+                alpha_pk[valid], gamma, delta,
             )
         valid = np.isfinite(acceptance) & (acceptance > 0)
         acceptance[~valid] = np.nan
@@ -2374,12 +2499,12 @@ class RockingPeakIntegrator(qt.QMainWindow):
             not versioned_total_flux and footprint_action == FOOTPRINT_APPLY
         )
 
-        row_axis = "point_index" if "coverage" in h5_obj and "s" not in cnters else "s"
+        row_axis = "s" if "s" in cnters else "point_index"
         s_array = cnters[row_axis][()]
         alpha = np.deg2rad(cnters["alpha"][()])
         # alpha_pk = cnters['alpha_pk'][()]
         delta = np.deg2rad(cnters["delta"][()])
-        gamma = np.deg2rad(cnters["gamma"][()])
+        gamma = external_rocking_gamma(h5_obj, np.deg2rad(cnters["gamma"][()]))
 
         axis = curves["axis"]
         scangroup = h5_obj.parent.parent
@@ -2403,9 +2528,10 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 mode = measurement_corrections.ROCKING
             else:
                 raise NotImplementedError()
-            components = measurement_corrections.mode_components(
-                mode, alpha=alpha, delta=delta, gamma=gamma
-            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                components = measurement_corrections.mode_components(
+                    mode, alpha=alpha, delta=delta, gamma=gamma
+                )
             C_Lor = components["C_Lorentz"]
             C_rod = components["C_rod"]
         else:
@@ -2463,8 +2589,11 @@ class RockingPeakIntegrator(qt.QMainWindow):
                     "This versioned total-flux curve lacks an applied Q or H "
                     "divisor and cannot be reduced to a CTR structure factor."
                 )
-            C_norm = np.ones_like(curves["croibg"], dtype=np.float64)
-            normalization_applied = tuple(correction_record.normalization_components)
+            C_norm = 1.0
+            normalization_applied = (
+                tuple(correction_record.normalization_components)
+                if correction_record.normalization_status == "applied" else ()
+            )
         else:
             C_norm, normalization_applied = self._rocking_normalization(aux, axis.size)
             C_norm = np.broadcast_to(C_norm, np.shape(curves["croibg"])).copy()
@@ -2476,7 +2605,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
         solid_angle_mean, solid_angle_compensated = None, False
         if self.lorentzButton.isChecked():
             if detector is _UNSET:
-                detector = self._stored_detector(scangroup)
+                detector = self._stored_detector(h5_obj)
             if frames is not None and not frames.size and detector is not None:
                 detector_acceptance = np.full(len(x), np.nan)
             else:
@@ -2520,6 +2649,10 @@ class RockingPeakIntegrator(qt.QMainWindow):
             progress_callback=lambda i: progress.update(rows.start + i + 1),
             should_cancel=lambda: _raise_if_cancelled(progress),
             band_slices=band_slices,
+            preapplied_norm=(
+                correction_record.normalization_divisor if versioned_total_flux
+                and correction_record.normalization_status == "applied" else None
+            ),
         )
         if band_slices is not None:
             result["coverage_complete"] = np.array([not missing])
@@ -2527,6 +2660,11 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 result["int_data"][name]["coverage_complete"] = np.array(
                     [part is not None]
                 )
+        if on_incomplete == "raise":
+            for name, data in result["int_data"].items():
+                width = np.asarray(data["int_interval"])
+                if not np.all(np.isfinite(width) & (width > 0)):
+                    raise ValueError(f"Incomplete rocking coverage for band {name}")
 
         return result, {
             "curves": curves,
@@ -2562,7 +2700,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
         h5_obj = self.database.nxfile[name]
         stored_record = self._prepareFootprintAction(h5_obj, lazy=True)
         cnters = h5_obj["rois"]
-        row_axis = "point_index" if "coverage" in h5_obj and "s" not in cnters else "s"
+        row_axis = "s" if "s" in cnters else "point_index"
         s_array = cnters[row_axis][()]
         count = s_array.size
         if not count:
@@ -2581,7 +2719,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
             # These inputs belong to this reduction, not to an individual
             # tile. Rebuilding pyFAI geometry also forces garbage collection.
             detector = (
-                self._stored_detector(h5_obj.parent.parent)
+                self._stored_detector(h5_obj)
                 if self.lorentzButton.isChecked() else None
             )
             aperture = _saved_aperture(h5_obj) if detector is not None else None
@@ -2734,12 +2872,10 @@ class RockingPeakIntegrator(qt.QMainWindow):
         # Pixel-defined peaks have an explicit motor position but may have no
         # reflection solution. Keep unknown coordinates missing in the numeric
         # output so that downstream consumers cannot mistake them for zeros.
-        peak_angles = {}
-        for motor in ("alpha", "omega", "theta", "delta", "gamma", "chi", "phi"):
-            key = motor + "_pk"
-            peak_angles[motor] = (np.full(count, np.nan)
-                                 if row_axis == "point_index" and key not in cnters
-                                 else cnters[key][()])
+        peak_angles = _rocking_result_angles(
+            h5_obj, self._currentRoInfo["axis"], self._currentRoInfo["axisname"],
+            row_axis, count,
+        )
         peak_hkl = (np.full((count, 3), np.nan)
                     if row_axis == "point_index" and "HKL_pk" not in cnters
                     else cnters["HKL_pk"][()])
@@ -2749,6 +2885,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 "@NX_class": "NXpositioner",
                 **peak_angles,
                 "@unit": "deg",
+                "@gamma_angle_frame": "external",
             },
             "hkl": {
                 "@NX_class": "NXcollection",
@@ -2849,7 +2986,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
                     "stored" if aperture is not None
                     else "historical_centered_roi_reconstruction"
                 )
-                reduction["@detector_acceptance_method"] = "vertical_rod_at_peak_column"
+                reduction["@detector_acceptance_method"] = (
+                    "constant_surface_azimuth_aperture_edges"
+                )
                 reduction["@detector_acceptance_arm"] = (
                     "stored" if any(k in cnters for k in (
                         "gamma_arm_pk", "delta_arm_pk", "gamma_arm", "delta_arm"
@@ -3079,6 +3218,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
             ):
                 if frame_runs is None and "coverage" in h5_obj:
                     return _dense_sparse_record(self, h5_obj, record, axis, rows, idx)
+                sample_shape = record.base_croibg.shape
                 record = _select_curve_record(record, selection, frame_runs)
                 if frame_runs is not None and frame_runs.size == 0 and rows is not None:
                     replacement = np.empty(0)
@@ -3097,8 +3237,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 else:
                     replacement = getattr(self, "replacement_illumination", None)
                     if rows is not None and np.ndim(replacement) == 2:
-                        replacement = (replacement[rows] if frame_runs is None
-                                       else frame_runs.read(replacement, rows))
+                        replacement = _select_sampled_field(
+                            replacement, rows, frame_runs, sample_shape
+                        )
                     elif frame_runs is not None and np.ndim(replacement) == 1:
                         replacement = frame_runs.read(replacement)
                 if idx is None:
@@ -3163,6 +3304,25 @@ class RockingPeakIntegrator(qt.QMainWindow):
     #
     #    print(state)
 
+    def _window_centers_for_dialog(self, source):
+        """Get window reference angles in degrees for a GUI edit."""
+        axisname = self._currentRoInfo["axisname"]
+        positions = _window_reference_positions(source, axisname)
+        if positions is not None:
+            return positions
+        if "integration/peakpos" in source:
+            return source["integration/peakpos"][()]
+        # GUI-only. Full fixed-pixel scans need an explicit window origin.
+        axis = np.asarray(self._currentRoInfo["axis"], dtype=float)
+        center, accepted = qt.QInputDialog.getDouble(
+            self, "Rocking window reference",
+            f"Reference {axisname} angle for the pixel ROI windows (degrees)",
+            float(np.nanmedian(axis)), decimals=6,
+        )
+        if accepted:
+            return np.full(source["rois/point_index"].shape, center)
+        return None
+
     def onAddAllROI(self):
         try:
             self._check_ro_present()
@@ -3180,37 +3340,15 @@ class RockingPeakIntegrator(qt.QMainWindow):
             return
         if self._currentRoInfo:
             try:
+                source = self.database.nxfile[self._currentRoInfo["name"]]
+                pk_pos_exact = self._window_centers_for_dialog(source)
+                if pk_pos_exact is None:
+                    return
                 self._addAllRoiDialog.set_axis(
                     self._currentRoInfo["axis"], self._currentRoInfo["axisname"]
                 )
                 if self._addAllRoiDialog.exec() == qt.QDialog.Accepted:
                     roidict = self._addAllRoiDialog.get_ranges()
-
-                    if (
-                        self._currentRoInfo["name"] + "/integration/"
-                        in self.database.nxfile
-                    ):
-                        del self.database.nxfile[
-                            self._currentRoInfo["name"] + "/integration/"
-                        ]
-
-                    ro_info = self.get_rocking_scan_info(self._currentRoInfo["name"])
-                    sc_h5 = self.database.nxfile[ro_info["name"]]["rois"]
-                    if ro_info["axisname"] == "mu":
-                        pk_pos_exact = sc_h5["alpha_pk"][()]
-                    elif ro_info["axisname"] == "th":
-                        pk_pos_exact = sc_h5["theta_pk"][()]
-                    elif ro_info["axisname"] == "chi":
-                        pk_pos_exact = sc_h5["chi_pk"][()]
-                    elif ro_info["axisname"] == "phi":
-                        pk_pos_exact = sc_h5["phi_pk"][()]
-                    else:
-                        raise ValueError(
-                            "Cannot estimate peak position: unknown scan axis {}".format(  # noqa: E501
-                                ro_info["axisname"]
-                            )  # noqa: E501
-                        )
-
                     roi1Ddict = {
                         "@NX_class": "NXcollection",
                         "@info": "ROI information for the rocking scan integration",
@@ -3238,11 +3376,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
                         },
                     }
 
-                    self.database.add_nxdict(
-                        roi1Ddict,
-                        update_mode="modify",
-                        h5path=ro_info["name"] + "/integration",
-                    )
+                    _replace_integration_windows(self.database, source, roi1Ddict)
                     self.plotRoCurve(self._idx)
             except Exception as e:
                 logger.exception(
@@ -3274,28 +3408,15 @@ class RockingPeakIntegrator(qt.QMainWindow):
             return
         if self._currentRoInfo:
             try:
+                source = self.database.nxfile[self._currentRoInfo["name"]]
+                pk_pos_exact = self._window_centers_for_dialog(source)
+                if pk_pos_exact is None:
+                    return
                 self._addRoiDialog.set_axis(
                     self._currentRoInfo["axis"], self._currentRoInfo["axisname"]
                 )
                 if self._addRoiDialog.exec() == qt.QDialog.Accepted:
                     roidict = self._addRoiDialog.get_roi()
-                    ro_info = self.get_rocking_scan_info(self._currentRoInfo["name"])
-                    sc_h5 = self.database.nxfile[ro_info["name"]]["rois"]
-                    if ro_info["axisname"] == "mu":
-                        pk_pos_exact = sc_h5["alpha_pk"][()]
-                    elif ro_info["axisname"] == "th":
-                        pk_pos_exact = sc_h5["theta_pk"][()]
-                    elif ro_info["axisname"] == "chi":
-                        pk_pos_exact = sc_h5["chi_pk"][()]
-                    elif ro_info["axisname"] == "phi":
-                        pk_pos_exact = sc_h5["phi_pk"][()]
-                    else:
-                        raise ValueError(
-                            "Cannot estimate peak position: unknown scan axis {}".format(  # noqa: E501
-                                ro_info["axisname"]
-                            )  # noqa: E501
-                        )
-
                     roi_dict = self.get_roi1D_info(self._idx)  # check existing ROIS
 
                     prefix = "sig" if roidict["signal"] else "bg"
@@ -3323,7 +3444,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
                     self.database.add_nxdict(
                         roi1Ddict,
                         update_mode="modify",
-                        h5path=ro_info["name"] + "/integration",
+                        h5path=source.name + "/integration",
                     )
                     self.plotRoCurve(self._idx)
             except Exception as e:
@@ -3678,7 +3799,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
         elif "s" in h5_obj["rois"]:
             ddict["type"] = "static"
             ddict["HKL_pk"] = h5_obj["rois"]["HKL_pk"][()]
-        elif "coverage" in h5_obj and "point_index" in h5_obj["rois"]:
+        elif "point_index" in h5_obj["rois"]:
             ddict["type"] = "fixed_pixel"
             ddict["point_index"] = h5_obj["rois/point_index"][()]
             return ddict
@@ -4732,7 +4853,7 @@ class IntegrationEstimator(qt.QDialog):
         layout = qt.QGridLayout()
 
         self._scan_label = qt.QLabel(
-            f"{axisname}-scan: from {axis[0]} to {axis[-1]}\nroi ranges will be set relative to calculated peak position"  # noqa: E501
+            f"{axisname}-scan: from {axis[0]} to {axis[-1]}\nROI limits are offsets from the peak reference angle"  # noqa: E501
         )
         layout.addWidget(self._scan_label, 0, 0, 1, -1)
         layout.addWidget(qt.QLabel("center roi:"), 1, 0)
@@ -4809,7 +4930,7 @@ class IntegrationEstimator(qt.QDialog):
 
     def set_axis(self, axis, axisname):
         self._scan_label.setText(
-            f"{axisname}-scan: from {axis[0]} to {axis[-1]}, roi ranges will be set relative to calculated peak position"  # noqa: E501
+            f"{axisname}-scan: from {axis[0]} to {axis[-1]}, ROI limits are offsets from the peak reference angle"  # noqa: E501
         )
 
     def _verify_ranges(self):
@@ -4872,7 +4993,7 @@ class ROICreatorDialog(qt.QDialog):
         layout = qt.QGridLayout()
 
         self._scan_label = qt.QLabel(
-            f"{axisname}-scan: from {axis[0]} to {axis[-1]}, roi ranges will be set relative to calculated peak position"  # noqa: E501
+            f"{axisname}-scan: from {axis[0]} to {axis[-1]}, ROI limits are offsets from the peak reference angle"  # noqa: E501
         )
         layout.addWidget(self._scan_label, 0, 0, 1, -1)
 
@@ -4924,7 +5045,7 @@ class ROICreatorDialog(qt.QDialog):
 
     def set_axis(self, axis, axisname):
         self._scan_label.setText(
-            f"{axisname}-scan: from {axis[0]} to {axis[-1]}, roi ranges will be set relative to calculated peak position"  # noqa: E501
+            f"{axisname}-scan: from {axis[0]} to {axis[-1]}, ROI limits are offsets from the peak reference angle"  # noqa: E501
         )
 
     def _verify_ranges(self):

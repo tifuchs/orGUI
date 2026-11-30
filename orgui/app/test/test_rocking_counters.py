@@ -181,6 +181,12 @@ def test_public_rocking_reopened_quadrature_and_flux(
             assert diagnostic in result["counters"]
             assert "raw_croibg" not in result["counters"]
             assert "cnts_" + prefix in result["counters/integrated/sig"]
+            for name, band in (("sig", slice(1, 4)), ("bg", slice(7, 9))):
+                divisor = result[f"counters/integrated/{name}/C_norm"]
+                assert divisor.attrs["statistic"] == "sample_mean"
+                np.testing.assert_allclose(
+                    divisor[:], source["rois/C_norm"][band].mean()
+                )
             assert (
                 result[result.attrs["signal"]].id
                 == result["counters/" + result.attrs["signal"]].id
@@ -248,6 +254,87 @@ def test_public_rocking_reopened_quadrature_and_flux(
 
 
 @pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize(
+    "case", ["reversal", "missing_angle", "singular_theta", "mixed_geometry"]
+)
+def test_invalid_rocking_pass_and_singular_correction(
+    tmp_path, monkeypatch, sparse, case,
+):
+    """An unusable sweep and an unmeasurable F² have distinct outcomes."""
+    axis = np.arange(10.0)
+    if case == "reversal":
+        axis[2] = 4.5  # signal frames traverse 1 -> 4.5 -> 3
+    elif case == "missing_angle":
+        axis[2] = np.nan
+    monkeypatch.setattr(
+        ConfigData, "from_gui", lambda _: SimpleNamespace(to_nxdict=lambda **_: {})
+    )
+    monkeypatch.setattr(logger_utils, "_LOGGING_CONTEXT", "cli")
+    with h5py.File(tmp_path / "invalid.h5", "w") as file:
+        source = _public_source(file, axis, True, False)
+        if sparse:
+            coverage = source.create_group("coverage")
+            coverage.attrs["version"] = 1
+            coverage["row_offsets"] = [0, 2, 4]
+            coverage["frame_start"], coverage["frame_stop"] = [1, 7, 1, 7], [4, 9, 4, 9]
+        if case == "singular_theta":
+            # Only the background window contains a zero-Jacobian frame.
+            source["rois/delta"][:, 7] = 0
+        elif case == "mixed_geometry":
+            source["rois/delta"][0, 7] = 0
+            source["rois/delta"][1, 5] = 0  # outside both bands
+        reader = _Reader(file, axis)
+        reader._stored_detector = lambda _: object()
+        reader._rocking_acceptance = lambda det, group, x, *a, **kw: (
+            np.ones_like(x), True
+        )
+        reader._refreshReductionCorrectionStatus = lambda: None
+        reader.footprintAction = SimpleNamespace(currentData=lambda: "keep")
+        if case in ("reversal", "missing_angle"):
+            with pytest.raises(ValueError, match="Incomplete rocking coverage"):
+                reader.integrate(on_incomplete="raise")
+            assert "measurement" not in source
+        reader.integrate()
+        result = source["measurement/static_rocking_scan"]
+        counters = result["counters"]
+        if case == "mixed_geometry":
+            np.testing.assert_equal(result["reduction/angular_factors_valid"][:],
+                                    [False, True])
+            for key in ("F2_hkl", "F2_hkl_errors", "R_hkl", "R_hkl_errors"):
+                np.testing.assert_equal(np.isfinite(counters[key][:]), [False, True])
+            return
+        reason = result.attrs["structure_factor_unavailable_reason"]
+        assert "F2_hkl" not in counters and "R_hkl" not in counters
+        if case == "singular_theta":
+            assert reason == "invalid_angular_factors"
+            assert result["reduction/windows_complete"][:].all()
+            assert not result["reduction/angular_factors_valid"][:].any()
+            assert np.isfinite(counters["croibg_qf"][:]).all()
+            assert np.isfinite(counters["integrated/sig/C_Lorentz_rod"][:]).all()
+            assert np.isnan(counters["integrated/bg/C_Lorentz_rod"][:]).all()
+        else:
+            assert reason == "incomplete_windows"
+            assert not result["reduction/windows_complete"][:].any()
+            assert np.isnan(counters["croibg_qf"][:]).all()
+        np.testing.assert_allclose(counters["integrated/bg/C_norm"][:],
+                                   np.mean(source["rois/C_norm"][7:9]))
+
+
+def test_missing_count_has_no_window_or_net_error():
+    """Shared-frame covariance must also preserve missing-estimate masks."""
+    result = _compute_rocking_integration(
+        np.array([1.]), np.arange(4.), np.array([[1., np.nan, 4., 3.]]),
+        np.ones((1, 4)), _roi_info(0., {"sig": (0, 2), "bg": (2, 3)}),
+        {}, True, False, detector_acceptance=0.5,
+    )
+    for stem in ("cnts", "raw_cnts"):
+        assert np.isnan(result["int_data"]["sig"][stem + "_errors"][0])
+        assert np.isfinite(result["int_data"]["bg"][stem + "_errors"][0])
+    for stem in ("croi", "croibg", "raw_croi", "raw_croibg", "F2_hkl"):
+        assert np.isnan(result[stem][0]) and np.isnan(result[stem + "_errors"][0])
+
+
+@pytest.mark.parametrize("sparse", [False, True])
 def test_replaced_divisor_and_window_bounds_survive_source_edits(
     tmp_path, monkeypatch, sparse
 ):
@@ -303,7 +390,8 @@ def test_replaced_divisor_and_window_bounds_survive_source_edits(
 
 
 @pytest.mark.parametrize(
-    "case", ["remove_H", "reduction_Q", "no_signal", "missing_band"]
+    "case", ["remove_H", "reduction_Q", "inactive_Q", "no_signal", "missing_band",
+             "outside_scan"]
 )
 def test_incomplete_reductions_keep_only_defined_quantities(
     tmp_path, monkeypatch, case
@@ -318,12 +406,17 @@ def test_incomplete_reductions_keep_only_defined_quantities(
         source = _public_source(file, axis, False, False)
         if case == "no_signal":
             del source["integration/sig"]
+        elif case == "outside_scan":
+            source["integration/sig/to"][0] = 14
         elif case == "missing_band":
             coverage = source.create_group("coverage")
             coverage.attrs["version"] = 1
             # Both rows cover the signal. Only the second covers the background.
             coverage["row_offsets"] = [0, 1, 2]
             coverage["frame_start"], coverage["frame_stop"] = [0, 0], [5, 10]
+        elif case == "inactive_Q":
+            source["normalization"].attrs["status"] = "not_applied"
+            del source["rois/C_norm"]
         elif case == "reduction_Q":
             source.attrs["curve_algorithm"] = "legacy_rocking_roi_v2"
             source["normalization"].attrs["status"] = "not_applied"
@@ -344,13 +437,19 @@ def test_incomplete_reductions_keep_only_defined_quantities(
     with h5py.File(path) as file:
         source = file[source_path]
         result = source["measurement/static_rocking_scan"]
-        if case == "missing_band":
+        if case in ("missing_band", "outside_scan"):
             np.testing.assert_equal(
                 result["reduction/windows_complete"][:], [False, True]
             )
             np.testing.assert_equal(np.isfinite(result["F2_hkl"][:]), [False, True])
             return
         assert "F2_hkl" not in result["counters"] and "R_hkl" not in result["counters"]
+        if case == "inactive_Q":
+            reason = result.attrs["structure_factor_unavailable_reason"]
+            assert reason == "missing_frame_fluence"
+            for name in ("sig", "bg"):
+                assert "C_norm" not in result[f"counters/integrated/{name}"]
+            return
         if case == "no_signal":
             assert (
                 result.attrs["structure_factor_unavailable_reason"]
@@ -373,6 +472,65 @@ def test_incomplete_reductions_keep_only_defined_quantities(
                 result["normalization"].attrs["divisor_kind"]
                 == "legacy_counter_product"
             )
+
+
+@pytest.mark.parametrize("axisname,peak_motor", [("th", "theta"), ("mu", "alpha")])
+@pytest.mark.parametrize("angle_frame", ["crystal", "external", "subcritical"])
+def test_calibrated_fixed_pixel_uses_covered_peak_frame(
+    tmp_path, monkeypatch, axisname, peak_motor, angle_frame
+):
+    axis = np.arange(10.0)
+    monkeypatch.setattr(
+        ConfigData, "from_gui", lambda _: SimpleNamespace(to_nxdict=lambda **_: {})
+    )
+    monkeypatch.setattr(logger_utils, "_LOGGING_CONTEXT", "cli")
+    with h5py.File(tmp_path / "pixels.h5", "w") as file:
+        source = _public_source(file, axis, True, True)
+        rois = source["rois"]
+        index = 0.999995
+        source["absolute_scale/refraction_index"] = index
+        measured = 0.1 if angle_frame == "subcritical" else 0.2
+        if angle_frame == "crystal":
+            cosine = np.cos(np.deg2rad(measured)) / index
+            rois["gamma"][...] = np.rad2deg(np.arccos(cosine))
+        else:
+            rois.attrs["gamma_angle_frame"] = "external"
+            rois["gamma"][...] = measured
+        for key in ("s", "HKL_pk", "phi_pk", "chi_pk", "gamma_pk", "delta_pk",
+                    "alpha_pk", "omega_pk", "theta_pk"):
+            del rois[key]
+        rois["point_index"] = [0, 1]
+        rois[peak_motor + "_pk"] = [3.0, 5.0]
+        if axisname == "th":
+            rois["alpha_at_peak_deg"] = [1.0, 1.0]
+        for motor in ("omega", "chi", "phi"):
+            rois[motor] = np.zeros((2, 1))
+        cv = source.create_group("coverage")
+        cv.attrs["version"] = 1
+        # Peak at frame 5 was not extracted for row 1. Its signal and
+        # background windows were measured, so F² can still be published.
+        cv["row_offsets"] = [0, 1, 3]
+        cv["frame_start"], cv["frame_stop"] = [0, 0, 6], [10, 4, 10]
+        reader = _Reader(file, axis)
+        reader._currentRoInfo["axisname"] = axisname
+        reader._stored_detector = lambda _: object()
+        reader._rocking_acceptance = lambda det, group, x, *a, **kw: (
+            np.ones_like(x), True
+        )
+        reader.footprintAction = SimpleNamespace(currentData=lambda: "keep")
+        reader._refreshReductionCorrectionStatus = lambda: None
+        reader.integrate()
+        out = source["measurement/static_rocking_scan"]
+        np.testing.assert_allclose(out["sixc_angles/gamma"][:], [measured, np.nan])
+        allowed = angle_frame != "subcritical"
+        np.testing.assert_equal(np.isfinite(out["counters/F2_hkl"][:]), [allowed, True])
+        if allowed:
+            np.testing.assert_equal(np.isfinite(out["counters/R_hkl"]), [True, False])
+            assert out["absolute_scale/glancing_exit"][0] == pytest.approx(
+                np.deg2rad(measured)
+            )
+        else:
+            assert "R_hkl" not in out["counters"]
 
 
 def test_failed_publication_restores_previous_reduction(tmp_path, monkeypatch):

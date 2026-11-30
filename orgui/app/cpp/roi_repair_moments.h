@@ -27,7 +27,7 @@ double repair_overlap_sum(const RoiRepairRectangle& a, const RoiRepairRectangle&
     for (auto y = std::max(a.y0, b.y0); y < std::min(a.y1, b.y1); ++y) {
         for (auto x = std::max(a.x0, b.x0); x < std::min(a.x1, b.x1); ++x) {
             const auto index = y * width + x;
-            if (!mask[index] && !std::isnan(image[index])) result += image[index];
+            if (!mask[index] && std::isfinite(image[index])) result += image[index];
         }
     }
     return result;

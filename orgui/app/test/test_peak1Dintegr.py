@@ -695,6 +695,30 @@ def test_a_scan_without_a_stored_detector_gives_none():
             ) is None
 
 
+def test_reduction_keeps_extraction_detector_after_configuration_saves(tmp_path):
+    from silx.io.dictdump import dicttonx
+    from orgui.app.config_data import detector_to_nxdict
+    from orgui.app.ctr_layout import finalize_ctr_links
+
+    detector = _solid_angle_detector()
+    with h5py.File(tmp_path / "detector.h5", "w") as file:
+        scan = file.create_group("scan")
+        source = scan.create_group("measurement/rocking")
+        source.create_group("rois")
+        source.attrs["orgui_schema_version"] = 4
+        adapter = SimpleNamespace(database=SimpleNamespace(nxfile=file))
+        for owner, dist in ((source, 0.5), (scan, 0.15)):
+            detector.dist = dist
+            instrument = {"detector_SXRD": detector_to_nxdict(detector)}
+            dicttonx({"configuration": {"instrument": instrument}}, file,
+                     h5path=owner.name)
+        finalize_ctr_links(source)
+        del source["configuration"]
+        source["configuration"] = scan["configuration"]
+        got = RockingPeakIntegrator._stored_detector(adapter, source)
+        assert got.dist == pytest.approx(0.5)
+
+
 def _scan_with_corrections(folder, corrections_group):
     """Write one scan whose stored configuration holds ``corrections_group``."""
     from silx.io.dictdump import dicttonx
@@ -734,7 +758,7 @@ def test_rocking_acceptance_uses_the_stored_arm_position():
     deliberately oblique geometry, using the home arm understates the accepted
     gamma span by about 3.4 percent.
     """
-    from orgui.datautils.xrayutils.corrections import acceptance
+    from scipy.optimize import brentq
 
     detector = _solid_angle_detector()
     pixel = detector.detector.pixel1
@@ -763,15 +787,18 @@ def test_rocking_acceptance_uses_the_stored_arm_position():
         "delta_arm": delta_arm,
     }
 
-    expected = acceptance.out_of_plane_acceptance(
-        detector,
-        row - 0.5,  # midpoint of the saved [470, 530) pixel aperture
-        column,
-        height,
-        np.deg2rad(alpha_deg),
-        gamma_arm[:, 1],
-        delta_arm[:, 1],
-    )
+    def ray(r, c):
+        return np.asarray(detector.surfaceAnglesPoint(
+            r, c, np.deg2rad(alpha_deg[0]), gamma_arm[0, 1], delta_arm[0, 1]
+        )).reshape(2)
+
+    azimuth = ray(row[0], column[0])[1]
+    # The vertical angular cut exits both *side* edges of the rolled aperture.
+    edge_gamma = []
+    for side in (434.5, 444.5):
+        crossing = brentq(lambda r: ray(r, side)[1] - azimuth, 469.5, 529.5)
+        edge_gamma.append(ray(crossing, side)[0])
+    expected = abs(edge_gamma[1] - edge_gamma[0])
     actual, applied = RockingPeakIntegrator._rocking_acceptance(
         _stub(), detector, counters, x=column, y=row
     )

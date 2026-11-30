@@ -28,7 +28,7 @@ def numpy_packed_roi_memory_costs(center, left, right, top, bottom, *, has_backg
         np.multiply(widths, heights, out=widths)
         np.maximum(widths, 1, out=widths)
         slots += int(widths.sum(dtype=np.int64))
-    shared = slots * (size_index + 1) + (5 * rows + 1) * size_index + 8 * rows * fields
+    shared = slots * (size_index + 9) + (5 * rows + 1) * size_index + 8 * rows * fields
     worker = 9 * slots + 5 * rows * (8 + size_index)
     # During prepare, pixel generation temporarily retains the rectangle
     # index, offsets within the rectangle, stride and pixel arithmetic.
@@ -96,22 +96,15 @@ class _NumpyPackedRoiPlan:
         self._invalid |= mask.ravel()[self._pixels]
         del rect, within, stride
 
+        self._pixel_correction = correction.ravel()[self._pixels]
+        self._pixel_correction[~np.isfinite(self._pixel_correction)] = 0.0
         self.field_count = 8 if background is None else 12
         self._static = np.zeros((self._roi_count, self.field_count), dtype=np.float64)
         scratch = self.make_scratch()
-        if self._roi_count:
-            np.logical_not(self._invalid, out=scratch.values)
-            np.add.reduceat(scratch.values, self._offsets[:-1], out=scratch.sums)
-            counts = scratch.sums.reshape(-1, 5)
-            self._static[:, 1::4] = counts[:, :1]
-            self._static[:, 3::4] = counts[:, 1:].sum(axis=1, keepdims=True)
+        if self._roi_count and background is not None:
             self._sum_field(
-                correction, 0, self._roi_count, self._static[:, 4:8], scratch
+                background, 0, self._roi_count, self._static[:, 8:12], scratch
             )
-            if background is not None:
-                self._sum_field(
-                    background, 0, self._roi_count, self._static[:, 8:12], scratch
-                )
         self.scratch_bytes = (
             scratch.values.nbytes
             + scratch.invalid.nbytes
@@ -122,6 +115,7 @@ class _NumpyPackedRoiPlan:
             self._pixels.nbytes
             + self._offsets.nbytes
             + self._invalid.nbytes
+            + self._pixel_correction.nbytes
             + self._static.nbytes
         )
 
@@ -139,15 +133,28 @@ class _NumpyPackedRoiPlan:
         # All prepared addresses lie within the detector. The 'raise' mode of
         # np.take buffers its output even for this case.
         np.take(image.ravel(), self._pixels[start:end], out=values, mode="clip")
-        np.isnan(values, out=invalid)
+        np.isfinite(values, out=invalid)
+        np.logical_not(invalid, out=invalid)
         np.logical_or(invalid, self._invalid[start:end], out=invalid)
         np.copyto(values, 0.0, where=invalid)
         np.subtract(self._offsets[region_first:region_stop], start, out=starts)
-        with np.errstate(invalid="ignore"):
+
+        def reduce(columns):
             np.add.reduceat(values, starts, out=sums)
             by_roi = sums.reshape(-1, 5)
-            out[:, 0] = by_roi[:, 0]
-            np.sum(by_roi[:, 1:], axis=1, out=out[:, 2])
+            columns[:, 0] = by_roi[:, 0]
+            np.sum(by_roi[:, 1:], axis=1, out=columns[:, 2])
+
+        reduce(out)
+        np.logical_not(invalid, out=values)
+        reduce(out[:, 1:])
+        if out.shape[1] >= 8:
+            # Apply the identical per-frame pixel selection to the factor map.
+            np.copyto(values, self._pixel_correction[start:end])
+            np.copyto(values, 0.0, where=invalid)
+            reduce(out[:, 4:])
+            out[:, 5] = out[:, 1]
+            out[:, 7] = out[:, 3]
 
     def _write_range(self, image, first, stop, out, scratch):
         if first < stop:

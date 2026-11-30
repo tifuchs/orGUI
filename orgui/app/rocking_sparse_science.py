@@ -8,7 +8,9 @@ from . import scan_integration as science
 from .ctr_extraction import (
     _roi_estimator_attributes, public_counter_names, public_extraction,
 )
-from .rocking_geometry import nearest_peak_frames
+from .rocking_geometry import (
+    background_strip_support, nearest_peak_frames, requested_background_strips,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -152,31 +154,6 @@ def _preview(context, result_name, row, frames, axis, signal, error):
     )
 
 
-def _possible_fits(entry, rows, mask):
-    """Test whether any future frame could supply an unmasked background pixel."""
-    # The native fit drops polynomial order down to zero. One finite,
-    # unmasked background pixel suffices. Repair applies only to the center.
-    if "rectangles" in entry:
-        strips = entry["rectangles"][1:, rows]
-    else:
-        strips = np.array(
-            [
-                [
-                    ((x.start, x.stop), (y.start, y.stop))
-                    for x, y in (entry["rois"][key][row] for row in rows)
-                ]
-                for key in ("left", "right", "top", "bottom")
-            ]
-        )
-    possible = (strips[..., 1] > strips[..., 0]).all(axis=2).any(axis=0)
-    if mask is not None:
-        for i in np.flatnonzero(possible):
-            possible[i] = any(
-                not mask[y0:y1, x0:x1].all() for (x0, x1), (y0, y1) in strips[:, i]
-            )
-    return possible
-
-
 def _sampled_group(
     context,
     entry,
@@ -203,7 +180,7 @@ def _sampled_group(
         else:
             geometry = np.stack([np.asarray(supplied[row])[frames] for row in selected])
     elif geometry_provider is None:
-        geometry = science.fixed_roi_geometry(context, xy, frame_ids=frames)
+        geometry = science._fixed_extraction_geometry(context, xy, frame_ids=frames)
     else:
         # Legacy callbacks have no source-frame argument. Only a bounded
         # group of rows is requested and subsequent work uses covered frames.
@@ -221,6 +198,7 @@ def _sampled_group(
         counters,
         pcenter,
         pbackground,
+        use_background_strips=requested_background_strips(entry, selected),
         frame_ids=frames,
     )
     # Raw counters were collected directly into the destination arrays.
@@ -409,13 +387,15 @@ def _finalize_sparse_rocking_line(
             has_background[local[raw[3] > 0]] = True
             ambiguous = (counts > 0) & (counts < size) & ~has_background
             if ambiguous.any():
-                ambiguous[ambiguous] = _possible_fits(entry, original[ambiguous], mask)
+                ambiguous[ambiguous] = background_strip_support(
+                    entry, original[ambiguous], mask
+                )
             row_fields["rois/fitted_background_ambiguous"] = ambiguous
             if ambiguous.any():
                 points = np.asarray(entry.get("point_indices", np.arange(len(all_xy))))
                 logger.warning(
-                    "Indeterminate fitted background in %s at original points %s; "
-                    "full-range extraction can resolve these intensities.",
+                    "No fitted background is available on the measured frames "
+                    "in %s at original points %s.",
                     name,
                     points[original[ambiguous]],
                 )
@@ -448,12 +428,6 @@ def _finalize_sparse_rocking_line(
                 geometry_provider,
                 names, fluence, calibration,
             )
-            if ambiguous[members].any():
-                for role in (
-                    "croibg", "ctr_croibg", "bare_calibrated", "bare_relative"
-                ):
-                    if role in names:
-                        sampled["rois/" + names[role]][ambiguous[members]] = np.nan
             for path, values in sampled.items():
                 if path in virtual_angles:
                     continue

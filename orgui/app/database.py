@@ -46,11 +46,13 @@ import traceback
 import time
 import uuid
 from collections.abc import Mapping
+from contextlib import ExitStack, closing
 
 import numpy as np
 
 from .. import resources
 from ..datautils.xrayutils.corrections import detector, measurement
+from .ctr_extraction import _external_exit
 from .ctr_layout import declared_version, finalize_measurements
 from .config_data import CURVE_CORRECTIONS_GROUP, ConfigData, ConfigHandler
 from .rocking_virtual_angles import _delete_angle_node, _rename_angle_node
@@ -104,27 +106,35 @@ def _reflectivity_curve(roi, source):
         raise ValueError("Expected saved six-circle angles in degrees")
     alpha = np.deg2rad(angles["alpha"][()])
     gamma = np.deg2rad(angles["gamma"][()])
-    # Stationary extraction stored the external incidence circle but the ROI's
-    # crystal exit angle. Historical rocking solutions stored external circles.
+    # The legacy stationary writer saved the crystal exit circle. Use the
+    # external ray to check the physical horizon, including on tilted samples.
+    external_gamma = gamma
     if source == roi:
         index = source.get("configuration/orgui/refraction_index")
         if index is not None and index[()] != 1.0:
-            from ..datautils.xrayutils.HKLVlieg import vacAngles_singleArray
+            external_gamma = _external_exit(gamma, index[()])
 
-            gamma = np.where(
-                gamma > 0, vacAngles_singleArray(gamma.copy(), index[()]), np.nan,
-            )
     def motor(name):
         return np.deg2rad(angles[name][()]) if name in angles else 0.0
 
     incidence, exit_angle = measurement.surface_glancing_angles(
-        alpha, gamma, motor("delta"), motor("omega"), motor("chi"), motor("phi"),
+        alpha, external_gamma, motor("delta"), motor("omega"),
+        motor("chi"), motor("phi"),
     )
+    physical = (incidence > 0) & (exit_angle > 0)
     if source == roi:
-        # Undo the actual ROI-mean inverse polarization used to produce F2.
+        # Historical F² already contains sin(footprint incidence) and
+        # abs(sin(crystal exit)). Undo precisely those factors to recover the
+        # yield per intercepted photon, including when a tilted sample was used.
+        incidence = (profile["sample_incidence_rad"][()]
+                     if "sample_incidence_rad" in profile else alpha)
+        exit_angle = np.abs(gamma)
+        physical &= (incidence > 0) & (exit_angle > 0)
         inverse = roi["counters/Pfactor_croi"][()]
         with np.errstate(divide="ignore", invalid="ignore"):
-            polarization = np.where(inverse > 0, 1.0 / inverse, np.nan)
+            polarization = np.where(
+                np.isfinite(inverse) & (inverse > 0), 1.0 / inverse, np.nan
+            )
     else:
         config = source["configuration"]
         switches = config["orgui/integration_corrections/switches"]
@@ -135,7 +145,6 @@ def _reflectivity_curve(roi, source):
                 alpha, gamma, np.deg2rad(angles["delta"][()]),
                 calibration["polarization_axis"][()], calibration["polarization"][()],
             )
-    physical = (incidence > 0) & (exit_angle > 0)
     if source != roi and "reduction/detector_acceptance_valid" in roi:
         physical = physical & roi["reduction/detector_acceptance_valid"][()]
     factor = measurement.reflectivity_from_structure_factor(
@@ -167,6 +176,233 @@ class DBUnavailableError(IOError):
     """Raised if an operation requires a database file, but none is open."""
 
 
+def _set_public_attr(obj, key, value, rollback):
+    attrs = obj.attrs
+    if key in attrs:
+        old = attrs[key]
+        if np.array_equal(old, value):
+            return
+        rollback.callback(attrs.__setitem__, key, old)
+        attrs[key] = value
+    else:
+        attrs[key] = value
+        rollback.callback(attrs.__delitem__, key)
+
+
+def _merge_scan_tree(staged, public, rollback, path=""):
+    """Add staged scan objects; restore original links and defaults on failure."""
+    for key in staged:
+        child = staged[key]
+        if key not in public:
+            public[key] = child
+            rollback.callback(public.__delitem__, key)
+            continue
+        if path == "measurement":
+            raise ValueError(f"Result path already exists: {public.name}/{key}")
+        old = public[key]
+        if isinstance(child, h5py.Group):
+            _merge_scan_tree(child, old, rollback, (path + "/" + key).lstrip("/"))
+            continue
+        # Historical acquisition channels can hold one scalar for all frames.
+        # A shared channel can be expanded only when every reading agrees.
+        if (path == "auxillary" and old.size == 1 and child.ndim == 1
+                and old.shape != child.shape
+                and np.all(child[()] == np.asarray(old[()]).reshape(()))):
+            for attr in old.attrs:
+                if attr not in child.attrs:
+                    child.attrs[attr] = old.attrs[attr]
+            del public[key]
+            rollback.callback(public.__setitem__, key, old)
+            public[key] = child
+            rollback.callback(public.__delitem__, key)
+        else:
+            for attr in child.attrs:
+                if attr not in old.attrs:
+                    _set_public_attr(old, attr, child.attrs[attr], rollback)
+    for key in staged.attrs:
+        update_default = key == "default" and path in ("", "measurement")
+        if key not in public.attrs or update_default:
+            _set_public_attr(public, key, staged.attrs[key], rollback)
+
+
+def _publish_stationary(file, mapping, compression):
+    """Expose all results of a stationary integration only after link validation."""
+    work = file.require_group(RockingBatchWriter.WORK_ROOT)
+    job = uuid.uuid4().hex
+    staged = work.create_group(job)
+    try:
+        dicttonx(mapping, file, h5path=staged.name, update_mode="add",
+                 create_dataset_args={"compression": compression})
+        finalize_measurements(staged, mapping)
+        file.flush()
+        with ExitStack() as rollback:
+            for name in mapping:
+                measurement = staged[name]["measurement"]
+                if ("default" in measurement.attrs
+                        and measurement.attrs["default"] not in measurement):
+                    del measurement.attrs["default"]
+                    if len(measurement):
+                        measurement.attrs["default"] = next(iter(measurement))
+                if name in file:
+                    _merge_scan_tree(staged[name], file[name], rollback)
+                else:
+                    file[name] = staged[name]
+                    rollback.callback(file.__delitem__, name)
+            del work[job]
+            if not len(work):
+                del file[RockingBatchWriter.WORK_ROOT]
+            file.flush()
+            rollback.pop_all()
+    finally:
+        if file.id.valid:
+            if job in work:
+                del work[job]
+            if work.name and not len(work):
+                del file[RockingBatchWriter.WORK_ROOT]
+
+
+def _capture_external_virtual_data(source, output):
+    """Snapshot externally backed virtual data while the original paths resolve."""
+    replacements = {}
+    def snapshot(path, copied):
+        if (isinstance(copied, h5py.Dataset) and copied.is_virtual
+                and any(m.file_name != "." for m in copied.virtual_sources())):
+            original = source[path]
+            local = output.create_dataset(
+                None, shape=original.shape, dtype=original.dtype,
+                chunks=True if original.shape else None,
+            )
+            if original.shape == ():
+                local[()] = original[()]
+            elif original.size:
+                for selection in local.iter_chunks():
+                    local[selection] = original[selection]
+            local.attrs.update(copied.attrs)
+            replacements[copied.id] = local
+
+    output.visititems(snapshot)
+    if not replacements:
+        return
+    # A saved signal may have several hard links, including display aliases in
+    # other groups. Retain the original IDs until all links are replaced.
+    # Collect the groups before changing the links being visited by HDF5.
+    groups = [output]
+    # Expanded external links may expose an object's original path under a
+    # different prefix. Resolve references by identity in their source file.
+    targets = {}
+
+    def identity(obj):
+        return obj.file.filename, h5py.h5o.get_info(obj.id).addr
+
+    def collect_groups(path, obj):
+        if isinstance(obj, h5py.Group):
+            groups.append(obj)
+        original = source.get(path)
+        if original is not None:
+            targets[identity(original)] = path
+
+    targets[identity(source)] = "/"
+    output.visititems(collect_groups)
+    for group in groups:
+        for key in list(group):
+            if isinstance(group.get(key, getlink=True), h5py.HardLink):
+                local = replacements.get(group[key].id)
+                if local is not None:
+                    del group[key]
+                    group[key] = local
+
+    dimensions = []
+
+    def visit_refs(path, obj):
+        original = source.get(path)
+        if original is None:
+            return
+        # HDF5 keeps dimension-scale attachments as a pair of compound and
+        # variable-length references. Recreate both sides with its native API.
+        if isinstance(obj, h5py.Dataset):
+            if "DIMENSION_LIST" in original.attrs:
+                for idx, dimension in enumerate(original.dims):
+                    for scale in dimension.values():
+                        dimensions.append((obj, idx, output[targets[identity(scale)]]))
+            for key in ("DIMENSION_LIST", "REFERENCE_LIST"):
+                if key in obj.attrs:
+                    del obj.attrs[key]
+        for key in obj.attrs:
+            dtype = obj.attrs.get_id(key).dtype
+            if _contains_refs(dtype):
+                data = np.asarray(obj.attrs[key], dtype=dtype)
+                prior = np.asarray(original.attrs[key], dtype=dtype)
+                if _remap_refs(prior, data, dtype, original.file, resolve):
+                    obj.attrs.modify(key, data)
+        if isinstance(obj, h5py.Dataset) and _contains_refs(obj.dtype):
+            # Reference vectors (e.g. dimension scales) are usually very small.
+            # Keep the first dimension bounded for large external acquisitions.
+            selections = (
+                (slice(i, i + 256) for i in range(0, obj.shape[0], 256))
+                if obj.shape else [()]
+            )
+            for selection in selections:
+                data = np.asarray(obj[selection], dtype=obj.dtype)
+                prior = np.asarray(original[selection], dtype=obj.dtype)
+                if _remap_refs(prior, data, obj.dtype, original.file, resolve):
+                    obj[selection] = data
+
+    def resolve(obj):
+        path = targets.get(identity(obj))
+        return output[path] if path is not None else None
+
+    visit_refs("/", output)
+    output.visititems(visit_refs)
+    for dataset, axis, scale in dimensions:
+        dataset.dims[axis].attach_scale(scale)
+
+
+def _contains_refs(dtype):
+    if h5py.check_ref_dtype(dtype):
+        return True
+    if dtype.names:
+        return any(_contains_refs(dtype[name]) for name in dtype.names)
+    if dtype.subdtype:
+        return _contains_refs(dtype.subdtype[0])
+    element = h5py.check_vlen_dtype(dtype)
+    return isinstance(element, np.dtype) and _contains_refs(element)
+
+
+def _remap_refs(prior, data, dtype, source, resolve):
+    """Retarget object and region references to their final named objects."""
+    changed = False
+    if dtype.names:
+        for field in dtype.names:
+            if _contains_refs(dtype[field]):
+                changed |= _remap_refs(
+                    prior[field], data[field], dtype[field], source, resolve
+                )
+    elif dtype.subdtype:
+        return _remap_refs(prior, data, dtype.subdtype[0], source, resolve)
+    elif h5py.check_ref_dtype(dtype):
+        for idx in np.ndindex(data.shape):
+            ref = prior[idx]
+            if not ref:
+                continue
+            local = resolve(source[ref])
+            if local is not None:
+                if isinstance(ref, h5py.RegionReference):
+                    with closing(h5py.h5r.get_region(ref, source.id)) as space:
+                        ref = h5py.h5r.create(
+                            local.id, b".", h5py.h5r.DATASET_REGION, space
+                        )
+                else:
+                    ref = local.ref
+                data[idx] = ref
+                changed = True
+    else:
+        for idx in np.ndindex(data.shape):
+            changed |= _remap_refs(
+                prior[idx], data[idx], h5py.check_vlen_dtype(dtype), source, resolve
+            )
+    return changed
+
+
 class RockingBatchWriter:
     """Stage bounded counters and publish complete ordinary rocking groups.
 
@@ -188,7 +424,6 @@ class RockingBatchWriter:
         self.frames = frames
         self.rois = rois
         self.published = []
-        self._created_scans = set()
         compression = getattr(database, "compression", None)
         self.filters = (
             dict(compression)
@@ -233,7 +468,8 @@ class RockingBatchWriter:
             self.file.flush()
             self.database._requireOpenFile()
         except Exception:
-            if hasattr(self.database, "closeSafe"):
+            if (not getattr(self, "_publishing", False)
+                    and hasattr(self.database, "closeSafe")):
                 self.database.closeSafe()
             raise
 
@@ -365,6 +601,25 @@ class RockingBatchWriter:
         Optional ``scan_metadata`` is a NeXus mapping keyed by scan name.
         Keep new scan metadata private until a complete line is available.
         """
+        self._publishing = True
+        try:
+            with ExitStack() as rollback:
+                target = self._publish(
+                    scan_name, name, line_id, scan_metadata, rollback
+                )
+                rollback.pop_all()
+        except Exception:
+            # Give a usable file a chance to persist the rollback before detaching.
+            self._publishing = False
+            self._flush()
+            raise
+        finally:
+            self._publishing = False
+        if target:
+            self.published.append(target)
+        return target
+
+    def _publish(self, scan_name, name, line_id, scan_metadata, rollback):
         if not self._frames_complete():
             raise ValueError("Cannot publish incomplete frame extraction")
         if not self._rows.get(name):
@@ -382,9 +637,11 @@ class RockingBatchWriter:
             self._flush()
             if scan_name not in self.file:
                 self.file.move(f"{metadata.name}/{scan_name}", f"/{scan_name}")
-                self._created_scans.add(scan_name)
+                rollback.callback(
+                    self.file.move, f"/{scan_name}", f"{metadata.name}/{scan_name}"
+                )
             else:
-                self._write_metadata(self.file, scan_metadata)
+                _merge_scan_tree(metadata[scan_name], self.file[scan_name], rollback)
         if motor_name is not None:
             from .ctr_layout import finalize_ctr_links
 
@@ -392,8 +649,9 @@ class RockingBatchWriter:
             # extraction windows of a particular sparse ROI.
             motor = self.file[f"{scan_name}/instrument/positioners/{motor_name}"]
             if motor_name in ("th", "mu") and "units" not in motor.attrs:
-                motor.attrs["units"] = "deg"
-            group["rois/frame_angle"] = motor
+                _set_public_attr(motor, "units", "deg", rollback)
+            if "rois/frame_angle" not in group:
+                group["rois/frame_angle"] = motor
             finalize_ctr_links(group)
         group.attrs["orgui_batch_job"] = self.job_id
         for key in ("frame_batch", "curve_batch", "memory_mib", "workers"):
@@ -403,9 +661,11 @@ class RockingBatchWriter:
             group.attrs["orgui_line_id"] = line_id
         self._flush()
         self.file.move(source, target)
-        self.published.append(target)
-        self.file[scan_name].attrs["default"] = "measurement"
-        self.file[f"/{scan_name}/measurement"].attrs["default"] = name
+        rollback.callback(self.file.move, target, source)
+        _set_public_attr(self.file[scan_name], "default", "measurement", rollback)
+        _set_public_attr(
+            self.file[f"/{scan_name}/measurement"], "default", name, rollback
+        )
         self._flush()
         return target
 
@@ -420,9 +680,6 @@ class RockingBatchWriter:
             # A transient metadata or flush failure can leave the file usable.
             # Remove this job's private links while preserving committed results.
             if self.file.id.valid:
-                if not self.published:
-                    for scan_name in self._created_scans:
-                        del self.file[scan_name]
                 del self.file[self.path]
                 root = self.file[self.WORK_ROOT]
                 if not len(root):
@@ -486,6 +743,7 @@ class _RockingFrameWriter(RockingBatchWriter):
             chunks = True
         dataset = group.create_dataset(
             path, shape=shape, maxshape=shape, dtype=dtype, chunks=chunks,
+            fillvalue=np.nan if path.startswith("rois/croibg_bgimg") else None,
             rdcc_nbytes=0, **self.filters,
         )
         self._datasets[name][path] = dataset
@@ -1166,6 +1424,7 @@ class DataBase(qt.QMainWindow):
                 for key in list(copied):
                     output.move(f"{name}/{key}", key)
                 del output[name]
+                _capture_external_virtual_data(source, output)
                 output.attrs["file_name"] = os.path.basename(filename)
             os.replace(path, filename)
 
@@ -1320,15 +1579,23 @@ class DataBase(qt.QMainWindow):
 
     def add_nxdict(self, nxentry, update_mode="add", h5path="/"):
         nxfile = self._requireOpenFile()
+        self._waitForPendingOperations()
+        stationary = h5path == "/" and bool(nxentry) and all(
+            isinstance(scan, Mapping) and scan.get("@orgui_meta") == "scan"
+            and "measurement" in scan for scan in nxentry.values()
+        )
         try:
-            dicttonx(
-                nxentry,
-                nxfile,
-                h5path=h5path,
-                update_mode="add",
-                create_dataset_args={"compression": self.compression},
-            )
-            finalize_measurements(nxfile[h5path], nxentry)
+            if stationary:
+                _publish_stationary(nxfile, nxentry, self.compression)
+            else:
+                dicttonx(
+                    nxentry,
+                    nxfile,
+                    h5path=h5path,
+                    update_mode="add",
+                    create_dataset_args={"compression": self.compression},
+                )
+                finalize_measurements(nxfile[h5path], nxentry)
         except Exception:
             # A failed HDF5 write can leave the file handle unusable. Check
             # pending writes even when dicttonx raised before the flush.
@@ -1340,7 +1607,8 @@ class DataBase(qt.QMainWindow):
         try:
             # HDF5 can defer writes until flush or close. Report a failed
             # integration now, while its caller can still handle the error.
-            nxfile.flush()
+            if not stationary:
+                nxfile.flush()
             self._requireOpenFile()
         except Exception:
             self.closeSafe()
@@ -1349,6 +1617,7 @@ class DataBase(qt.QMainWindow):
             qt.QApplication.processEvents()
             time.sleep(0.01)
         self.hdf5model.synchronizeH5pyObject(nxfile)
+        self._waitForPendingOperations()
         self.view.expandToDepth(0)
 
     def sync_integration_results(self):
@@ -1492,7 +1761,17 @@ class DataBase(qt.QMainWindow):
     def delete_node(self, obj):
         """Delete a result and release any shared angle snapshot it solely owns."""
         nxfile = self._requireOpenFile()
+        self._waitForPendingOperations()
+        parent = obj.parent
+        was_default = parent.attrs.get("default") == obj.name.rsplit("/", 1)[-1]
         _delete_angle_node(obj)
+        if was_default:
+            del parent.attrs["default"]
+            for key, sibling in parent.items():
+                if (isinstance(sibling, h5py.Group)
+                        and nxdata.get_default(sibling) is not None):
+                    parent.attrs["default"] = key
+                    break
         while self.hdf5model.hasPendingOperations():
             qt.QApplication.processEvents()
             time.sleep(0.01)

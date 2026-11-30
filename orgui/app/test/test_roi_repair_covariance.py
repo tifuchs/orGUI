@@ -25,7 +25,7 @@ def _provenance(mask, image, radius=2):
             (np.indices(mask.shape)[0]-y)**2 + (np.indices(mask.shape)[1]-x)**2
             for y, x in targets
         ], axis=0)
-        donor_mask = (~mask & ~np.isnan(image) & (distances > 0)
+        donor_mask = (~mask & np.isfinite(image) & (distances > 0)
                       & (distances <= radius**2))
         donors = np.flatnonzero(donor_mask)
         weights = 1. / distances.ravel()[donors]
@@ -39,7 +39,8 @@ def _dense_oracle(image, mask, rois, order):
     """Build joint covariance of original counts and nonlinear repair values."""
     records = _provenance(mask, image)
     size = image.size
-    rate = float(image[~mask & ~np.isnan(image)][0])
+    measured = ~mask & np.isfinite(image)
+    rate = float(image[measured][0])
     covariance = np.zeros((size+len(records), size+len(records)))
     covariance[np.arange(size), np.arange(size)] = rate
     for i, (_, donors, weights) in enumerate(records):
@@ -74,9 +75,12 @@ def _dense_oracle(image, mask, rois, order):
 
     center = pixels(rois[0])
     background = np.concatenate([pixels(roi) for roi in rois[1:]])
-    unmasked_background_pixels = np.count_nonzero(~mask.ravel()[background])
-    background = background[~mask.ravel()[background]
-                            & ~np.isnan(image.ravel()[background])]
+    background = background[measured.ravel()[background]]
+    # These fixtures have enough finite donors for all requested repairs.
+    repaired = np.zeros(size, dtype=bool)
+    for targets, _, _ in records:
+        repaired[targets] = True
+    center = center[(measured.ravel() | repaired)[center]]
     coefficients = np.zeros((2, size+len(records)))
     coefficients[0, center[~mask.ravel()[center]]] = 1.
     for i, (targets, _, _) in enumerate(records):
@@ -96,8 +100,7 @@ def _dense_oracle(image, mask, rois, order):
         weights *= len(background) / len(center)
         np.add.at(coefficients[1], background, weights)
     result = coefficients @ covariance @ coefficients.T
-    ratio = len(center) / (len(background) if order is not None
-                           else unmasked_background_pixels)
+    ratio = len(center) / len(background)
     return [result[0, 0], result[1, 1], result[0, 1],
             result[0, 0]+ratio**2*result[1, 1]-2*ratio*result[0, 1]]
 
@@ -203,7 +206,11 @@ def test_plan_snapshot_and_failed_repair_do_not_reuse_prediction_footprint():
     assert outputs[0][0, 1] == 9.
     image[4, 3] = np.nan
     fit.process(image.copy(), np.ones_like(image), *outputs)
-    assert outputs[0][0, 1] == 8.
+    # The 3x3 center loses both the nonfinite donor and its masked neighbor
+    # whose four-donor repair can no longer be performed.
+    assert outputs[0][0, 1] == 7.
+    assert outputs[0][0, 0] == 35.
+    assert outputs[0][0, 2] * 7. / outputs[0][0, 3] == pytest.approx(35.)
     direct = [np.empty((1, 4)) for _ in range(3)]
     roi_sum.processImage_polybg_Carr(
         image.copy(), mask, np.ones_like(image), *rois, direct[0], direct[1], 2,

@@ -756,6 +756,10 @@ def test_stationary_relative_f2_and_monitor_provenance(context, kind):
     # With omega, chi, delta zero the positive phi rotation tips the surface
     # normal towards the incident ray. Exact glancing angles are alpha+phi
     # and gamma-phi. Polarization is retained in F2 and is not applied again.
+    intercepted = 0.8 * profile.flux_on_sample(alpha + 0.02, 0.01)
+    np.testing.assert_allclose(
+        counters["R_hkl"], 4 * (95 + scan.axis) / (c * qr * intercepted)
+    )
     multiplier = 1 / (c * np.sin(alpha + 0.02) * np.sin(gamma - 0.02))
     np.testing.assert_allclose(counters["R_hkl"], counters["F2_hkl"][()] * multiplier)
     np.testing.assert_allclose(
@@ -1902,6 +1906,35 @@ def test_fixed_roi_geometry_reuses_pixel_direction(context, monkeypatch):
     assert calls == [(2, 2)]
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_rocking_writer_preserves_measured_external_exit(context, sparse):
+    """HKL uses crystal rays but a detector position always describes a vacuum ray."""
+    ctx, scan, file = context
+    ctx.ubcalc.n = 0.999995
+    ctx.ubcalc.angles = SimpleNamespace(anglesToHkl=lambda a, d, g, o, c, p: (a, d, g))
+    exits = np.deg2rad([.1, .2, .3, .4, .5, .6, .7])
+
+    def rays(y, x, mu, gamma_arm, delta_arm):
+        angles = np.broadcast_to(gamma_arm[:, None], (len(mu), len(x)))
+        return angles, np.full_like(angles, .1)
+
+    ctx.ubcalc.detectorCal.surfaceAnglesPointFrames = rays
+    ctx = replace(ctx, getArmAngles=lambda: (exits, np.zeros_like(exits)))
+    entry = _prepared_line(ctx)
+    del entry["geometry"]
+    # Use the full scan even for the sparse writer; compare identical samples.
+    result = integration.integrate_rocking_scan(
+        ctx, lines=[entry], peak_window_half_width_deg=10.0 if sparse else None,
+    )
+    assert result["status"] == "success", result
+    group = file[result["paths"][0]]["rois"]
+    assert group.attrs["gamma_angle_frame"] == "external"
+    np.testing.assert_allclose(group["gamma"][0], np.rad2deg(exits))
+    np.testing.assert_allclose(group["gamma_pk"], np.rad2deg([0.1]))
+    assert group["l"][0, 0] == 0.0
+    assert group["l"][0, 1] == pytest.approx(np.arccos(np.cos(exits[1]) / ctx.ubcalc.n))
+
+
 def test_failed_final_dataset_preallocation_cleans_private_job(context, monkeypatch):
     """An allocation failure publishes nothing and leaves no dangling job."""
     ctx, scan, file = context
@@ -2183,3 +2216,240 @@ def test_cancel_during_ram_line_write_stops_before_publication(context, monkeypa
     assert result["status"] == "cancelled" and result["paths"] == []
     assert len(writes) == 1
     assert not list(file)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_missing_detector_pixels_preserve_photon_scale(context, sparse):
+    """Measure the actual finite area in every frame, including all-missing ROIs."""
+    ctx, scan, file = context
+    read = scan.get_raw_img
+
+    def sample(i):
+        frame = read(i)
+        if i == 1:
+            frame.img[2, 2] = np.inf
+        if i == 2:
+            frame.img[2:4, 2:4] = np.nan
+        return frame
+
+    scan.get_raw_img = sample
+    ctx = replace(ctx, fscan=scan)
+    coverage = (
+        dict(peak_centers_deg=[2.0], peak_window_half_width_deg=2.0) if sparse else {}
+    )
+    result = integration.integrate_rocking_scan(
+        ctx, lines=[_prepared_line(ctx)], **coverage
+    )
+    assert result["status"] == "success", result
+    rois = file[result["paths"][0] + "/rois"]
+    np.testing.assert_equal(rois["croi_pix"][0, :3], [4.0, 3.0, 0.0])
+    np.testing.assert_allclose(rois["croibg"][0, :3], [380.0, 384.0, np.nan])
+    np.testing.assert_allclose(
+        rois["croibg_errors"][0, 1], (4 / 3) * np.sqrt(303 + (0.75**2) * 20)
+    )
+
+
+def test_legacy_negative_monitor_preserves_positive_sigma(context):
+    """Signed monitor ratios retain nonnegative counting uncertainties."""
+    ctx, scan, file = context
+    scan.ic2 = np.full(len(scan), -2.0)
+    ctx.config_snapshot.corrections = CorrectionState(
+        monitor_corrections=("ic2",),
+        normalize_exposure=False,
+    )
+    options = ctx.scanSelector.get_integration_options()
+    options["normalization"] = True
+    ray = np.zeros((len(scan), 9))
+    ray[:, 6:] = [3.0, 3.0, 1.0]
+    other = ray.copy()
+    other[:, -1] = 0.0
+    ctx = replace(
+        ctx,
+        getROIloc=lambda: (ray, other),
+        scanSelector=integration.prepared_selector(
+            options,
+            0,
+            [0, 0, 0],
+            [0, 0, 1],
+            [3, 3],
+            None,
+        ),
+    )
+    result = integration.integrate_stationary_scan(ctx)
+    assert result["status"] == "success", result
+    counters = next(iter(file["scan/measurement"].values()))["counters"]
+    assert counters["croibg_m"][0] == -190.0
+    assert counters["croibg_m_errors"][0] == pytest.approx(np.sqrt(420.0) / 2)
+    assert counters["croibg_m"].attrs["units"] == "counts/legacy_counter_product"
+
+
+@pytest.mark.parametrize("geometry", [
+    "mixed", "all_at_horizon", "tilted_specular", "missing_refracted_exit",
+    "measured_subcritical_exit", "missing_crystal_point",
+    "inconsistent_incidence", "mixed_incidence",
+])
+def test_stationary_reflected_beam_geometry(context, geometry):
+    """Check the exit horizon and the absolute specular yield of a tilted surface."""
+    from orgui.datautils.xrayutils.corrections.beamprofile import gaussian_profile
+
+    ctx, scan, file = context
+    scan.exposure_time = np.ones(len(scan))
+    alpha = np.full(len(scan), np.deg2rad(10.0))
+    gamma = np.zeros(len(scan))
+    if geometry == "mixed":
+        gamma[1] = -alpha[1]
+        gamma[2:] = alpha[2:]
+    elif geometry == "tilted_specular":
+        ctx.ubcalc.phi = np.deg2rad(5.0)
+        gamma[:] = np.deg2rad(20.0)
+    elif geometry == "missing_refracted_exit":
+        ctx.ubcalc.n = 0.999995
+        ctx.ubcalc.phi = np.deg2rad(-5.0)
+        gamma[:] = np.nan
+    elif geometry == "measured_subcritical_exit":
+        ctx.ubcalc.n = 0.99999
+        alpha[:] = np.deg2rad(0.2)
+    elif geometry == "missing_crystal_point":
+        ctx.ubcalc.n = 0.999995
+        gamma[:] = np.arccos(np.cos(alpha) / ctx.ubcalc.n)
+        gamma[0] = np.nan
+    elif geometry in ("inconsistent_incidence", "mixed_incidence"):
+        gamma[:] = alpha
+    ray = np.zeros((len(scan), 9))
+    ray[:, 4] = gamma
+    ray[:, 6:] = [3.0, 3.0, 1.0]
+    if geometry in ("measured_subcritical_exit", "missing_crystal_point"):
+        ray = np.column_stack((ray[:, :8], alpha, ray[:, 8]))
+    other = ray.copy()
+    other[:, -1] = 0.0
+    ctx.ubcalc.detectorCal.getPolarization = lambda: (0.0, 1.0)
+    ctx.config_snapshot.corrections = CorrectionState(
+        total_flux_calibrated=True,
+        total_incident_flux=1000.0,
+        horizontal_interception="full",
+    )
+    if geometry in ("inconsistent_incidence", "mixed_incidence"):
+        scan.measured_incidence = np.full(len(scan), 20.0)
+        if geometry == "mixed_incidence":
+            scan.measured_incidence[1:] = 10.0
+        ctx.config_snapshot.corrections.sample_interception = {
+            "version": 1, "enabled": True,
+            "shape": {"kind": "rectangle", "dimensions_m": [.1, .1]},
+            "reference_incidence_deg": 10., "normal_rotation_confirmed": True,
+            "incidence_source": "measured_incidence", "azimuth_source": "auto",
+            "horizontal": {
+                "analytical": True, "shape": "Top hat", "shape_values": [100.]
+            },
+        }
+    profile = gaussian_profile(10e-6)
+    footprint = SimpleNamespace(beamProfile=lambda: profile, sampleLength=lambda: 0.1)
+    options = ctx.scanSelector.get_integration_options()
+    options.update(footprint=True, normalization=True, lorentz=True)
+    ctx = replace(
+        ctx,
+        getROIloc=lambda: (ray, other),
+        getMuOm=lambda: (alpha, np.zeros_like(alpha)),
+        scanSelector=integration.prepared_selector(
+            options, 0, [0, 0, 0], [0, 0, 1], [3, 3], footprint
+        ),
+    )
+    if geometry == "measured_subcritical_exit":
+        from orgui.app.orGUI import orGUI
+
+        ctx.ubcalc.detectorCal.surfaceAnglesPointFrames = (
+            lambda y, x, mu, ga, da: (mu[:, None], np.zeros((len(mu), 1)))
+        )
+        ctx.ubcalc.angles = SimpleNamespace(
+            anglesToHkl=lambda a, d, g, o, c, p: (a, d, g)
+        )
+        selector = integration.prepared_selector(
+            options, 1, [0, 0, 0], [0, 0, 1], [3, 3], footprint
+        )
+        window = SimpleNamespace(
+            fscan=ctx.fscan, scanSelector=selector, ubcalc=ctx.ubcalc,
+            getStaticROIparams=lambda xy, **kw: integration.fixed_roi_geometry(
+                ctx, xy, **kw
+            ),
+        )
+        ctx = replace(
+            ctx, scanSelector=selector,
+            getROIloc=lambda: orGUI.getROIloc(window, include_external_exit=True),
+        )
+    result = integration.integrate_stationary_scan(ctx)
+    assert result["status"] == "success", result
+    group = next(iter(file["scan/measurement"].values()))
+    counters = group["counters"]
+    assert counters["croibg_q"][0] == 0.38
+    if geometry == "tilted_specular":
+        # Physical incidence and exit are both 15 degrees. The entire beam
+        # is intercepted, so the measured photon fraction is the flux R.
+        np.testing.assert_allclose(counters["R_hkl"], counters["croibg_q"])
+        np.testing.assert_allclose(
+            counters["R_hkl_errors"], counters["croibg_q_errors"]
+        )
+    elif geometry in ("mixed_incidence", "missing_crystal_point"):
+        for key in ("F2_hkl", "F2_hkl_errors", "R_hkl", "R_hkl_errors"):
+            assert np.isnan(counters[key][0])
+            assert np.isfinite(counters[key][1:]).all()
+        np.testing.assert_allclose(counters["R_hkl"][1:], counters["croibg_q"][1:])
+    elif geometry in ("all_at_horizon", "missing_refracted_exit",
+                      "measured_subcritical_exit", "inconsistent_incidence"):
+        expected = {"measured_subcritical_exit": "unresolved_crystal_exit",
+                    "missing_refracted_exit": "unresolved_crystal_exit",
+                    "inconsistent_incidence": "inconsistent_footprint_incidence"}
+        assert (
+            group.attrs["structure_factor_unavailable_reason"]
+            == expected.get(geometry, "no_valid_stationary_points")
+        )
+        assert "F2_hkl" not in counters and "R_hkl" not in counters
+        if geometry == "measured_subcritical_exit":
+            np.testing.assert_allclose(group["sixc_angles/gamma"], 0.2)
+            assert group["sixc_angles"].attrs["gamma_angle_frame"] == "external"
+        elif geometry == "missing_refracted_exit":
+            assert np.isnan(group["sixc_angles/gamma"][:]).all()
+    else:
+        for key in ("F2_hkl", "F2_hkl_errors", "R_hkl", "R_hkl_errors"):
+            assert np.isnan(counters[key][:2]).all()
+            assert np.isfinite(counters[key][2:]).all()
+
+
+@pytest.mark.parametrize("sparse", [True, False])
+@pytest.mark.parametrize("curves", [1, 2])
+def test_scaled_reference_missing_strips_are_undefined(context, sparse, curves):
+    """The scaled reference estimator and sigma have the same missing-data mask."""
+    from orgui.app.test.test_rocking_sparse_science import _two_rows
+
+    ctx, scan, file = context
+    entry = _two_rows(ctx)
+    # The second ROI retains its signal pixels; only its strips are masked.
+    mask = np.zeros((12, 12), dtype=bool)
+    for name in ("left", "right", "top", "bottom"):
+        mask[entry["rois"][name][1][::-1]] = True
+    options = ctx.scanSelector.get_integration_options()
+    options["mask"] = True
+    ctx = replace(
+        ctx,
+        fscan=scan,
+        background_image=np.full((12, 12), 2.0),
+        get_detector_mask=lambda shape: mask,
+        scanSelector=integration.prepared_selector(
+            options, 0, [0, 0, 0], [0, 0, 1], [3, 3], None
+        ),
+    )
+    coverage = (
+        dict(peak_centers_deg=[2.0, 2.0], peak_window_half_width_deg=1.0)
+        if sparse
+        else {}
+    )
+    result = integration.integrate_rocking_scan(
+        ctx,
+        lines=[entry],
+        batch_options=integration.BatchOptions(curves=curves),
+        **coverage,
+    )
+    assert result["status"] == "success", result
+    rois = file[result["paths"][0] + "/rois"]
+    assert rois["bgroi_pix"][1, 2] == 0.0
+    for key in ("croibg_bgimg", "croibg_bgimg_errors"):
+        assert np.isfinite(rois[key][0, 2])
+        assert np.isnan(rois[key][1, 2])
