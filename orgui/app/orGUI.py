@@ -1065,26 +1065,13 @@ ub : gui for UB matrix and angle calculations
         xy = refldict[f"xy_{int(intersect)}"]
 
         if size_exact is None:
-            roioptions = self.scanSelector.roioptions.get_parameters()
-            if roioptions["detector_inclination"] or roioptions["project_sample_size"]:
-                if roioptions["project_sample_size"]:
-                    size_exact = ROIutils.calc_corrections(
-                        xy,
-                        self.ubcalc.detectorCal,
-                        np.array([hsize, vsize]),
-                        roioptions,
-                        roioptions["detector_inclination"],
-                        roioptions["factor"],
-                    )
-                else:
-                    size_exact = ROIutils.calc_corrections(
-                        xy,
-                        self.ubcalc.detectorCal,
-                        np.array([hsize, vsize]),
-                        None,
-                        roioptions["detector_inclination"],
-                        roioptions["factor"],
-                    )
+            # Rocking ROIs follow the advanced options in every scan mode.
+            size_exact = ROIutils.corrected_roi_sizes(
+                xy,
+                self.ubcalc.detectorCal,
+                np.array([hsize, vsize]),
+                self.scanSelector.roioptions.get_parameters(),
+            )
 
         if apply_mask:
             xy = xy[refldict[f"mask_{int(intersect)}"]]
@@ -1346,18 +1333,10 @@ ub : gui for UB matrix and angle calculations
         ):
             raise MemoryError("Rocking rectangle preparation exceeds the ROI RAM limit")
         xy = np.concatenate([e["xy"] for e in entries])
-        if (
-            exact is None
-            and len(xy)
-            and (adv["project_sample_size"] or adv["detector_inclination"])
-        ):
-            exact = ROIutils.calc_corrections(
-                xy,
-                detector,
-                sizes,
-                adv if adv["project_sample_size"] else None,
-                adv["detector_inclination"],
-                adv["factor"],
+        if exact is None:
+            # No scan-mode gate: the fixed-pixel caller passes ``exact``.
+            exact = ROIutils.corrected_roi_sizes(
+                xy, detector, sizes, adv, enabled=bool(len(xy))
             )
         rect = prepare_rocking_rectangles(
             xy,

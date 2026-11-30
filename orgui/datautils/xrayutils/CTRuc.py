@@ -70,6 +70,11 @@ from .CTRstacking import (
     resolve_upper_start,
 )
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
+from .._accel_backend import (
+    ACCEL_BACKEND_ENV_VAR as _ACCEL_BACKEND_ENV_VAR,  # noqa: F401
+    ACCEL_BACKENDS as _ACCEL_BACKENDS,
+    requested_accel_backend as _requested_accel_backend,
+)
 
 
 _PLOT3D_BACKENDS = ("mayavi", "py3dmol")
@@ -178,7 +183,6 @@ def _rgb_to_hex(color):
 
 
 _CTRcalc_accel = None
-_ACCEL_BACKEND_ENV_VAR = "ORGUI_ACCEL_BACKEND"
 _NUMBA_ACCEL_IMPORT_ATTEMPTED = False
 _NUMBA_ACCEL_IMPORT_ERROR = None
 HAS_NUMBA_ACCEL = False
@@ -231,7 +235,7 @@ def set_accel_backend(backend):
     :raises ValueError:
         If the requested backend is unknown or unavailable.
     """
-    if backend not in {"cpp", "numba", "numpy"}:
+    if backend not in _ACCEL_BACKENDS:
         raise ValueError("CTR acceleration backend must be 'cpp', 'numba', or 'numpy'")
     if backend == "cpp" and not HAS_CPP_ACCEL:
         raise ValueError("CTR C++ acceleration backend is not available")
@@ -246,9 +250,9 @@ def set_accel_backend(backend):
     CTR_ACCEL_BACKEND = backend
 
 
-_requested_backend = os.environ.get(_ACCEL_BACKEND_ENV_VAR)
+_requested_backend = _requested_accel_backend()
 if _requested_backend is not None:
-    set_accel_backend(_requested_backend.strip().lower())
+    set_accel_backend(_requested_backend)
 
 
 def ctr_accel_enabled():

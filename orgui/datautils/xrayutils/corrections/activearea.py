@@ -86,8 +86,27 @@ __all__ = [
     "footprint_length",
     "illumination_divisor",
     "intercepted_fraction",
+    "physical_incidence",
     "slit_limited_area",
 ]
+
+
+def physical_incidence(alpha):
+    r"""Mask of incidence angles for which an illumination is defined.
+
+    The one rule shared by the beam-profile illumination
+    (:func:`~orgui.app.integration_corrections.framewise_illumination_divisor`)
+    and the sample-shape interception
+    (:func:`~orgui.app.sample_interception_config.shape_frame_factors`): a
+    frame needs a finite incidence in :math:`(0, \pi/2]`. Frames outside it
+    are excluded rather than extrapolated.
+
+    :param alpha: Incidence angle(s), in radian.
+    :returns: Boolean mask, broadcast to the shape of ``alpha``.
+    :rtype: numpy.ndarray
+    """
+    alpha = np.asarray(alpha)
+    return np.isfinite(alpha) & (alpha > 0) & (alpha <= np.pi / 2)
 
 
 def _total_flux_inputs(alpha, sample_length, horizontal_fraction, profile):

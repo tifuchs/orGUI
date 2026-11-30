@@ -159,3 +159,40 @@ def calc_corrections(
     roi_Y = np.round(beamY / sxrddetector.detector.pixel1)
 
     return np.vstack([roi_X, roi_Y]).T
+
+
+def corrected_roi_sizes(xy, sxrddetector, roisize, options, *, enabled=True):
+    """Per-point ROI sizes from the advanced ROI options, or ``None``.
+
+    The one place where the switches of
+    :meth:`~orgui.app.QScanSelector.ROIAdvancedOptions.get_parameters` are
+    turned into a :func:`calc_corrections` call. The sample projection is used
+    only when ``project_sample_size`` is set; the detector-inclination
+    (parallax) correction follows ``detector_inclination``.
+
+    :param xy: ROI centers ``(x, y)`` in detector pixels, shape ``(N, 2)``.
+    :param sxrddetector: The calibrated
+        :class:`~orgui.datautils.xrayutils.DetectorCalibration.Detector2D_SXRD`.
+    :param roisize: Nominal ``(hsize, vsize)`` in pixels; the lower bound of
+        the corrected sizes.
+    :param dict options: Advanced ROI options with ``project_sample_size``,
+        ``detector_inclination`` and ``factor`` and, when projecting, the
+        sample size in meter.
+    :param bool enabled: Caller-specific gate, e.g. ``False`` in the fixed-ROI
+        scan mode. Each workflow keeps its own gate.
+    :returns: Corrected ``(hsize, vsize)`` per point in pixels, shape
+        ``(N, 2)``, or ``None`` when disabled or neither option is set.
+    :rtype: numpy.ndarray or None
+    """
+    if not enabled or not (
+        options["project_sample_size"] or options["detector_inclination"]
+    ):
+        return None
+    return calc_corrections(
+        xy,
+        sxrddetector,
+        roisize,
+        options if options["project_sample_size"] else None,
+        options["detector_inclination"],
+        options["factor"],
+    )

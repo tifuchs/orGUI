@@ -91,6 +91,80 @@ def test_adaptive_samples_match_scalar_solver_and_mask_before_offsets(
     assert prepared[0]["effective_delta_s"] > seed
 
 
+def _native_brent():
+    native = pytest.importorskip("orgui.app._roi_sum_cpp")
+    if not hasattr(native, "_brent_rocking_widths"):
+        pytest.skip("installed _roi_sum_cpp predates _brent_rocking_widths")
+    return native
+
+
+def _smooth_spacing(slope, curvature):
+    # Detector pixel spacing per step in r.l.u.: nearly linear, with the mild
+    # curvature an oblique detector adds along a rod.
+    def spacing(which, widths):
+        return slope[which] * widths * (1.0 + curvature[which] * widths)
+
+    return spacing
+
+
+def _grid_spacing(slope, maximum=5.0):
+    # The production function is piecewise constant: a width only matters
+    # through the integer number of grid intervals it produces.
+    def spacing(which, widths):
+        intervals = np.rint(maximum / widths)
+        return slope[which] * maximum / np.maximum(intervals, 1.0)
+
+    return spacing
+
+
+@pytest.mark.parametrize(
+    "make_spacing",
+    [
+        lambda: _smooth_spacing(
+            np.array([6.35, 40.0, 1.3, 250.0, 0.9]),
+            np.array([0.0, 0.02, -0.05, 0.1, 0.01]),
+        ),
+        lambda: _grid_spacing(np.array([6.35, 40.0, 1.3, 250.0, 0.9])),
+    ],
+    ids=["smooth", "grid"],
+)
+def test_native_brent_widths_match_python_fallback(make_spacing, monkeypatch):
+    from orgui.app.rocking_sampling import _adaptive_widths
+
+    _native_brent()
+    spacing = make_spacing()
+    seed = 0.025
+    lines = np.arange(5)
+    initial = spacing(lines, np.full(5, seed))
+    assert np.any(initial < 1)
+
+    def solve():
+        widths = np.full(5, seed)
+        return _adaptive_widths(spacing, widths, initial.copy())
+
+    native = solve()
+    monkeypatch.setitem(sys.modules, "orgui.app._roi_sum_cpp", None)
+    fallback = solve()
+    # Both follow scipy.optimize.brentq's update order and tolerance
+    # 2e-12 + 4 eps |x|; agreement is expected to that tolerance.
+    np.testing.assert_allclose(native, fallback, rtol=4e-15, atol=2e-12)
+    resolved = initial < 1
+    assert np.all(native[resolved] > seed)
+    np.testing.assert_equal(native[~resolved], seed)
+
+
+def test_native_brent_widths_match_fallback_through_line_sampling(monkeypatch):
+    _native_brent()
+    lines = [{"id": str(i), "H_0": [i, 0, 0], "H_1": [0, 0, 1]} for i in range(3)]
+    args = (lines, 0.025, 5.0, 1, (17, 4), (3.0, -0.5), 64 << 20)
+    native = prepare_line_samples(_projection, *args, adaptive=True)
+    monkeypatch.setitem(sys.modules, "orgui.app._roi_sum_cpp", None)
+    fallback = prepare_line_samples(_projection, *args, adaptive=True)
+    for a, b in zip(native, fallback, strict=True):
+        assert a["effective_delta_s"] == b["effective_delta_s"]
+        np.testing.assert_equal(a["xy"], b["xy"])
+
+
 def test_empty_collection_single_sample_and_insufficient_budget():
     line = [{"id": "z", "H_0": [0, 0, 0], "H_1": [0, 0, 1]}]
     args = (1.0, 0.0, 1, (20, 20), (0, 0))

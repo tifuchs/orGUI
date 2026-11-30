@@ -563,13 +563,10 @@ def _stationary_rectangles(context, trajectories):
         for key in ("left", "right", "top", "bottom")
     ]
     options = selector.roioptions.get_parameters()
-    exact = None
-    if (selector.scanstab.currentIndex() != 1
-            and (options["project_sample_size"] or options["detector_inclination"])):
-        exact = ROIutils.calc_corrections(
-            xy, detector, sizes, options if options["project_sample_size"] else None,
-            options["detector_inclination"], options["factor"],
-        )
+    exact = ROIutils.corrected_roi_sizes(
+        xy, detector, sizes, options,
+        enabled=selector.scanstab.currentIndex() != 1,
+    )
     bounds = prepare_rocking_rectangles(
         xy, np.zeros(len(xy), dtype=np.intp), shape, sizes, strips, size_exact=exact,
     )
@@ -1259,27 +1256,14 @@ def _intkey(self, coords):
 
     roioptions = self.scanSelector.roioptions.get_parameters()
     current_mode = self.scanSelector.scanstab.currentIndex()
-    if (
-        roioptions["detector_inclination"] or roioptions["project_sample_size"]
-    ) and current_mode != 1:
-        if roioptions["project_sample_size"]:
-            size_exact = ROIutils.calc_corrections(
-                coord_restr,
-                self.ubcalc.detectorCal,
-                np.array([hsize, vsize]),
-                roioptions,
-                roioptions["detector_inclination"],
-                roioptions["factor"],
-            )
-        else:
-            size_exact = ROIutils.calc_corrections(
-                coord_restr,
-                self.ubcalc.detectorCal,
-                np.array([hsize, vsize]),
-                None,
-                roioptions["detector_inclination"],
-                roioptions["factor"],
-            )
+    size_exact = ROIutils.corrected_roi_sizes(
+        coord_restr,
+        self.ubcalc.detectorCal,
+        np.array([hsize, vsize]),
+        roioptions,
+        enabled=current_mode != 1,
+    )
+    if size_exact is not None:
         hsize = size_exact[0][0]
         vsize = size_exact[0][1]
 

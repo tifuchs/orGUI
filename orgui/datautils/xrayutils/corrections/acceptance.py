@@ -145,6 +145,10 @@ def rectangular_rod_acceptance(
     patch, with each edge crossing the azimuth plane at most once. Return NaN
     for a degenerate or unresolved intersection.
 
+    This is the acceptance the production rocking reduction divides out
+    (:mod:`orgui.app.peak1Dintegr`); its result is what the stored correction
+    label ``out_of_plane_acceptance`` refers to.
+
     :param row: Peak detector row in pixels.
     :param column: Peak detector column in pixels.
     :param row_edges: Pair of lower and upper physical pixel coordinates.
@@ -251,6 +255,11 @@ def out_of_plane_acceptance(
     :rtype: numpy.ndarray
     :raises ValueError: If a region height is not positive, or exactly one
         arm angle is given.
+
+    .. note::
+       Not used by the production rocking reduction, which calls
+       :func:`rectangular_rod_acceptance`. Kept as a public analysis and
+       diagnostic helper.
     """
     row = np.asarray(row, dtype=np.float64)
     column = np.asarray(column, dtype=np.float64)
@@ -304,6 +313,11 @@ def gamma_range(
     :returns: The full span, broadcast over the inputs and always positive.
     :rtype: numpy.ndarray
     :raises ValueError: If a region size is not positive.
+
+    .. note::
+       Not used by the production rocking reduction, which calls
+       :func:`rectangular_rod_acceptance`. Kept as a public analysis and
+       diagnostic helper.
     """
     row = np.asarray(row, dtype=np.float64)
     column = np.asarray(column, dtype=np.float64)
@@ -352,6 +366,10 @@ def pixel_acceptance(detector, row, column, alpha, gamma_arm=None, delta_arm=Non
     :param delta_arm: Detector arm position, in radian.
     :returns: The angular height of that pixel, broadcast over the inputs.
     :rtype: numpy.ndarray
+
+    .. note::
+       The special case ``row_size = 1`` of :func:`out_of_plane_acceptance`,
+       to which it delegates. Not used by the production rocking reduction.
     """
     return out_of_plane_acceptance(
         detector, row, column, 1.0, alpha, gamma_arm, delta_arm

@@ -190,6 +190,16 @@ def framewise_illumination_divisor(
     and any integral over them is NaN rather than silently integrating over a
     gap.
 
+    This is the model for a sample described only by its length along the
+    beam and a known horizontal fraction. :func:`frame_correction_policy`
+    uses it whenever the sample-shape interception
+    (``sample_interception["enabled"]``) is off; when it is on,
+    :func:`~orgui.app.sample_interception_config.shape_frame_factors`
+    replaces it for the whole scan. The two share the valid-incidence rule
+    :func:`~orgui.datautils.xrayutils.corrections.activearea.physical_incidence`;
+    the shape model additionally excludes frames without a finite azimuth or
+    without sample/beam overlap.
+
     :param alpha: Incidence angle(s) per frame, in radian.
     :param float sample_length: Sample length along the beam, in meter.
     :param profile: A :class:`~.beamprofile.BeamProfile`.
@@ -204,7 +214,7 @@ def framewise_illumination_divisor(
         geometry or profile is otherwise invalid.
     """
     alpha = np.asarray(alpha, dtype=np.float64)
-    valid = np.isfinite(alpha) & (alpha > 0) & (alpha <= np.pi / 2)
+    valid = activearea.physical_incidence(alpha)
     if not np.any(valid):
         if allow_empty_selection:
             return np.full(alpha.shape, np.nan), np.full(alpha.shape, np.nan), valid

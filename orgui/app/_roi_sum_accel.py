@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-import os
 from operator import index
 from pathlib import Path
+
+from ..datautils._accel_backend import (
+    ACCEL_BACKEND_ENV_VAR as _ACCEL_BACKEND_ENV_VAR,
+    requested_accel_backend as _requested_accel_backend,
+)
 
 _CPP_BACKEND = None
 _NUMBA_BACKEND = None
 _NUMBA_IMPORT_ATTEMPTED = False
 _NUMBA_IMPORT_ERROR = None
-_ACCEL_BACKEND_ENV_VAR = "ORGUI_ACCEL_BACKEND"
 
 
 class _NoAccelerationBackend:
@@ -89,14 +92,14 @@ def _default_backend():
 
 
 def _select_counter_backend():
-    requested = os.environ.get(_ACCEL_BACKEND_ENV_VAR)
-    if requested is None:
+    backend = _requested_accel_backend()
+    if backend is None:
         return _default_backend()
-    backend = requested.strip().lower()
     if backend == "cpp":
         return "cpp", _load_cpp_backend()
     if backend == "numpy":
         return "numpy", _NoAccelerationBackend
+    # requested_accel_backend admits only cpp, numpy and numba.
     if backend == "numba":
         numba_backend = _load_numba_backend()
         if numba_backend is None:
@@ -108,10 +111,7 @@ def _select_counter_backend():
                 message += f" Import failed: {_NUMBA_IMPORT_ERROR}"
             raise RuntimeError(message)
         return "numba", numba_backend
-    raise ValueError(
-        f"{_ACCEL_BACKEND_ENV_VAR} must be 'cpp', 'numba', or 'numpy', "
-        f"got {backend!r}"
-    )
+    raise AssertionError(f"unhandled acceleration backend {backend!r}")
 
 
 def _bind_backend(name, backend):

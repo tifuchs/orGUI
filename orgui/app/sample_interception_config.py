@@ -16,6 +16,7 @@ import numpy as np
 
 from ..backend.scans import sample_azimuth, sample_incidence
 from ..datautils.xrayutils.corrections import beamprofile as bp
+from ..datautils.xrayutils.corrections.activearea import physical_incidence
 from ..datautils.xrayutils.corrections.sample_interception import SampleShape, overlap
 
 logger = logging.getLogger(__name__)
@@ -216,12 +217,12 @@ def _shape_frame_inputs(settings, alpha, azimuth, *, allow_empty_selection=False
         raise ValueError("shape offset must have two coordinates, in metres")
     reference_alpha = np.deg2rad(settings.get("reference_incidence_deg", 0))
     if "reference_incidence_deg" not in settings:
-        candidates = alpha[np.isfinite(alpha) & (alpha > 0) & (alpha <= np.pi / 2)]
+        candidates = alpha[physical_incidence(alpha)]
         if candidates.size:
             reference_alpha = candidates.flat[0]
     if not np.isfinite(reference_alpha) or not 0 < reference_alpha <= np.pi / 2:
         raise ValueError("reference incidence must be in (0, 90] degrees")
-    valid = np.isfinite(alpha) & (alpha > 0) & (alpha <= np.pi / 2) & np.isfinite(psi)
+    valid = physical_incidence(alpha) & np.isfinite(psi)
     if not valid.any() and not allow_empty_selection:
         raise ValueError(
             "shape interception needs at least one frame with valid angles"
@@ -277,6 +278,14 @@ def shape_frame_factors(settings, vertical, alpha, azimuth, *, progress=None,
     ``orientation_deg`` is the UI rotation offset. Only the readback difference
     rotates the sample-fixed origin displacement, preserving its orbit.
     Invalid angles/zero overlap are recorded as NaN divisors, never as unity.
+
+    When the sample-shape interception is enabled this replaces
+    :func:`~orgui.app.integration_corrections.framewise_illumination_divisor`
+    for the whole scan. A frame is valid only where
+    :func:`~orgui.datautils.xrayutils.corrections.activearea.physical_incidence`
+    holds, the azimuth is finite and the overlap is positive.
+
+    :returns: ``(H, f_hit, area_fraction, valid, error)`` per frame.
     """
     shape, horizontal, alpha, psi, valid, geometry = _shape_frame_inputs(
         settings, alpha, azimuth, allow_empty_selection=allow_empty_selection
@@ -337,7 +346,7 @@ def sample_angle_inputs(scan, settings, alpha, *, count=None, omega=None):
     alpha = sample_incidence(scan, settings, count, alpha)
     azimuth = sample_azimuth(scan, settings, count, omega=omega)
     if "reference_incidence_deg" not in settings:
-        valid = alpha[np.isfinite(alpha) & (alpha > 0) & (alpha <= np.pi / 2)]
+        valid = alpha[physical_incidence(alpha)]
         if valid.size:
             settings["reference_incidence_deg"] = float(np.rad2deg(valid.flat[0]))
     return alpha, azimuth, settings

@@ -34,6 +34,7 @@ from .. import util
 import scipy.optimize as opt
 import warnings
 from scipy.spatial.transform import Rotation
+from .corrections.detector import _unclipped_polarization
 
 
 # needs to be multiplied with K = 2*pi/lambda to get Qphi
@@ -1837,16 +1838,21 @@ class GeometryCorrection:
         return 1.0 / (np.sin(delta) * np.cos(beta_in) * np.cos(gamma))
 
     def polarization(self, delta, gamma, alpha, fraction_horiz=1.0):
-        P_hor = (
-            1.0
-            - (
-                np.sin(alpha) * np.cos(delta) * np.cos(gamma)
-                + np.cos(alpha) * np.sin(gamma)
-            )
-            ** 2
-        )
-        P_vert = 1.0 - (np.sin(delta) ** 2) * (np.cos(gamma) ** 2)
-        return fraction_horiz * P_hor + (1.0 - fraction_horiz) * P_vert
+        """Polarization factor of the z-axis geometry, without axis rotation.
+
+        Deprecated together with this class. Delegates to the formula behind
+        :func:`~orgui.datautils.xrayutils.corrections.detector.polarization_from_surface_angles`
+        with a polarization-axis rotation of zero, and, unlike that function,
+        does not clip the result to ``[0, 1]``.
+
+        :param delta: In-plane detector angle, in radian.
+        :param gamma: Out-of-plane exit angle, in radian.
+        :param alpha: Incidence angle, in radian.
+        :param float fraction_horiz: Fraction of horizontal polarization,
+            dimensionless.
+        :returns: Polarization factor, dimensionless.
+        """
+        return _unclipped_polarization(alpha, gamma, delta, 0.0, fraction_horiz)
 
     # without footprint correction
     def activeSurfaceArea(self, delta, alpha, beta_in):

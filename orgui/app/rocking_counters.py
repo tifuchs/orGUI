@@ -10,7 +10,14 @@ from silx.io.dictdump import dicttonx
 from ..datautils.xrayutils.corrections.measurement import relative_f2_flux_multiplier
 from ..datautils.xrayutils.HKLVlieg import crystalAngles_singleArray
 from .ctr_extraction import rocking_refraction_index
-from .ctr_layout import SCHEMA_VERSION, counter_recipe, finalize_ctr_links
+from .ctr_layout import (
+    ACCEPTANCE_LABEL,
+    FOOTPRINT_LABEL,
+    ROCKING_F2_LABELS,
+    SCHEMA_VERSION,
+    counter_recipe,
+    finalize_ctr_links,
+)
 
 
 def _attributes(group, name, labels, quantity, scale, units, **metadata):
@@ -23,9 +30,9 @@ def _attributes(group, name, labels, quantity, scale, units, **metadata):
     )
     if any(label in labels for label in ("exposure", "monitor")):
         attrs["normalization_divisor"] = "normalization/C_norm"
-    if "footprint" in labels:
+    if FOOTPRINT_LABEL in labels:
         attrs["illumination_metadata"] = "illumination"
-    if "out_of_plane_acceptance" in labels:
+    if ACCEPTANCE_LABEL in labels:
         attrs["acceptance_divisor"] = "reduction/detector_acceptance"
     for counter in (name, name + "_errors"):
         for key, value in attrs.items():
@@ -328,14 +335,7 @@ def publish_rocking_counters(result, source, record, metadata, valid, row_axis):
             for key in ("F2_hkl", "F2_hkl_errors"):
                 counters[key] = np.where(eligible, counters[key] * calibration, np.nan)
             photon_labels = list(source[input_path].attrs["applied_corrections"])
-            labels = [
-                *photon_labels,
-                norm,
-                "footprint",
-                "lorentz",
-                "rod_interception",
-                "out_of_plane_acceptance",
-            ]
+            labels = [*photon_labels, norm, *ROCKING_F2_LABELS]
             _attributes(
                 counters,
                 "F2_hkl",

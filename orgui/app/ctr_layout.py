@@ -63,6 +63,19 @@ INTERCEPTION_COUNTERS = (
     "interception_error_H",
 )
 
+# Correction labels stored in ``applied_corrections``. These strings are
+# stored data read back by post-processing scripts: never rename them.
+FOOTPRINT_LABEL = "footprint"
+ACCEPTANCE_LABEL = "out_of_plane_acceptance"
+#: Labels the rocking F2_hkl reduction appends after the photon labels and
+#: the normalization label, in stored order.
+ROCKING_F2_LABELS = (
+    FOOTPRINT_LABEL,
+    "lorentz",
+    "rod_interception",
+    ACCEPTANCE_LABEL,
+)
+
 
 def counter_recipe(
     stem="croibg",
@@ -93,8 +106,8 @@ def counter_recipe(
             "q" if calibrated else "m" if normalization == "monitor" else "e",
             normalization,
         ),
-        (footprint, "f", "footprint"),
-        (acceptance, "a", "out_of_plane_acceptance"),
+        (footprint, "f", FOOTPRINT_LABEL),
+        (acceptance, "a", ACCEPTANCE_LABEL),
     ):
         if applied:
             tokens.append(token)

@@ -35,6 +35,7 @@ from .app.sample_interception_config import (
 )
 from .backend.scans import ScanReference, _alpha_centers, _frame_values
 from .datautils.xrayutils.corrections import detector as detector_corrections
+from .datautils.xrayutils.corrections.activearea import physical_incidence
 from .datautils.xrayutils.corrections.normalization import (
     _warn_legacy_normalization,
 )
@@ -1373,7 +1374,7 @@ def _prepare_illumination_inputs(config, scan):
             base_path=getattr(correction, "_profile_root", None),
         )
         return convention, settings
-    if not np.any(np.isfinite(alpha) & (alpha > 0) & (alpha <= np.pi / 2)):
+    if not np.any(physical_incidence(alpha)):
         raise ValueError(
             "illumination needs at least one frame with physical incidence"
         )

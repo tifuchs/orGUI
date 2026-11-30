@@ -64,11 +64,15 @@ __all__ = [
 ]
 
 
-def polarization_from_surface_angles(alpha, gamma, delta, axis, fraction):
-    """Return the direct polarization factor for the outgoing z-axis ray.
+def _unclipped_polarization(alpha, gamma, delta, axis, fraction):
+    """Polarization factor before clipping to its physical bounds.
 
-    Incidence, exit, in-plane scattering and polarization-axis rotation are
-    in radians. The fraction of horizontal polarization is dimensionless.
+    The single formula behind :func:`polarization_from_surface_angles` and
+    the deprecated
+    :meth:`~orgui.datautils.xrayutils.HKLVlieg.GeometryCorrection.polarization`.
+    All angles are in radians; ``fraction`` is dimensionless. Not clipped, so
+    a fraction outside ``[0, 1]`` or roundoff in the squared direction cosine
+    is passed through unchanged.
     """
     horizontal = (
         np.sin(alpha) * np.cos(delta) * np.cos(gamma) + np.cos(alpha) * np.sin(gamma)
@@ -77,8 +81,19 @@ def polarization_from_surface_angles(alpha, gamma, delta, axis, fraction):
     cosine, sine = np.cos(axis), np.sin(axis)
     p_hor = 1.0 - (cosine * horizontal + sine * vertical) ** 2
     p_ver = 1.0 - (-sine * horizontal + cosine * vertical) ** 2
+    return fraction * p_hor + (1.0 - fraction) * p_ver
+
+
+def polarization_from_surface_angles(alpha, gamma, delta, axis, fraction):
+    """Return the direct polarization factor for the outgoing z-axis ray.
+
+    Incidence, exit, in-plane scattering and polarization-axis rotation are
+    in radians. The fraction of horizontal polarization is dimensionless.
+    """
     # Roundoff in the squared direction cosine can cross either physical bound.
-    return np.clip(fraction * p_hor + (1.0 - fraction) * p_ver, 0.0, 1.0)
+    return np.clip(
+        _unclipped_polarization(alpha, gamma, delta, axis, fraction), 0.0, 1.0
+    )
 
 
 def _inverse_polarization(values, numerator=1.):
