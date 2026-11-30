@@ -266,9 +266,18 @@ py.extension_module(
   subdir: 'orgui/app'
 )
 
+# Source checkouts may contain extensions from an earlier local build. Never
+# copy them over the freshly built targets (or ship another Python ABI).
+source_excludes = run_command(
+  py,
+  files('buildtools/source_install_excludes.py'),
+  meson.current_source_dir() / 'orgui',
+  check: true
+).stdout().strip().split('\n')
+
 install_subdir(
   'orgui',
   install_dir: py.get_install_dir(),
   exclude_directories: ['__pycache__'],
-  exclude_files: ['_build_config.py.in']
+  exclude_files: source_excludes
 )

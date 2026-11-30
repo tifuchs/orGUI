@@ -80,6 +80,9 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install --upgrade pip pytest ${{ matrix.qt-binding }}
 
+      - name: Check source artifact exclusions
+        run: pytest buildtools/test_source_install_excludes.py
+
       # -Dstatic_xxhash=true matches build-wheels.yml and release.yml, which
       # also pass --vsenv on Windows (see the matrix entry above).
       # -Dstrict_fp_contract=true is test-only: it keeps the native results

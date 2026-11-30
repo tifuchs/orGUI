@@ -153,6 +153,8 @@ jobs:
             orgui.datautils.xrayutils.test.test_reconstruction_group
             orgui.datautils.xrayutils.test.test_sample_interception
             orgui.datautils.xrayutils.test.test_sample_interception_native
+            orgui.app.test.test_roi_repair_covariance
+            orgui.app.test.test_roi_polynomial
         with:
           output-dir: wheelhouse
 
