@@ -234,12 +234,10 @@ def test_auto_bragg_options_show_shared_controls_and_contextual_advanced_fields(
     assert dialog.maxSeedHypotheses.isHidden()
     assert not options["intensity_ratio_check"]
     assert options["peak_alpha"] == pytest.approx(.01)
-    assert options["peak_half_width"] == 1
+    assert "peak_half_width" not in options
     dialog.intensityRatioCheck.setChecked(True)
     dialog.peakAlphaPercent.setValue(.25)
-    dialog.peakHalfWidth.setValue(2)
     assert dialog.get_options()["peak_alpha"] == pytest.approx(.0025)
-    assert dialog.get_options()["peak_half_width"] == 2
     dialog.hklMode.setCurrentIndex(1)
     assert dialog.assignmentReflections.isHidden()
     assert dialog.maxSeedHypotheses.isVisible()

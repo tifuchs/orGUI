@@ -21,6 +21,31 @@ def test_rocking_count_test_sparse_sidebands_and_search_correction():
     assert autoBraggSearch.rocking_count_test(counts * 0, offsets, 1.).scan_p == 1.
 
 
+@pytest.mark.parametrize("width,strength", [(0, 25), (1, 10), (4, 6), (4, 2000)])
+def test_automatic_rocking_window_tracks_peak_and_corrects_for_widths(width, strength):
+    """Recover narrow and broad excesses against the same Poisson background."""
+    offsets = np.arange(-12, 13)
+    counts = 5 + strength * (np.abs(offsets) <= width)
+    test = autoBraggSearch.rocking_count_test
+    result = test(counts, offsets, 1., trials=3, half_width=None)
+    assert result.half_width == width
+    local_p = min(test(counts, offsets, 1., half_width=w).local_p
+                  for w in [0, 1, 2, 4, 8])
+    assert result.local_p == local_p
+    assert result.scan_p == pytest.approx(min(1., 3 * 5 * local_p))
+
+
+def test_automatic_window_keeps_sparse_noise_and_truncated_scans_unassigned():
+    """Searching widths still requires two sidebands and a significant excess."""
+    offsets = np.arange(-8, 9)
+    counts = (offsets == 0).astype(int)
+    test = autoBraggSearch.rocking_count_test
+    result = test(counts, offsets, 1., half_width=None)
+    assert result.half_width == 0
+    assert result.scan_p == pytest.approx(4 / 15)
+    assert test(counts[7:], offsets[7:], 1., half_width=None) is None
+
+
 @pytest.mark.parametrize("bad", [np.nan, -1., .5])
 def test_rocking_test_requires_true_counts_exposure_and_both_sidebands(bad):
     """Missing counts and incomplete sidebands cannot substantiate a peak."""
@@ -49,7 +74,7 @@ def test_refinement_tests_original_raw_aperture_with_mask_and_exposure():
     peak = autoBraggSearch.refine_peak_3d(
         scan, autoBraggSearch.ImageMaximum(6, np.array([5, 5]), 60.),
         axis_half_width=6., fine_axis_half_width=3., roi_size=(10, 10),
-        fine_roi_size=(3, 3), mask=mask, excluded_images=[1],
+        fine_roi_size=(3, 3), mask=mask, excluded_images=[1], peak_half_width=1,
         background_image=np.full(mask.shape, 9.),
     )
     assert peak.xy[0] > 6

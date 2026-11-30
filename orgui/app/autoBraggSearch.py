@@ -50,17 +50,19 @@ class RockingEvidence:
     excess: float
     local_p: float
     scan_p: float
+    half_width: int = 1
 
 
 def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1):
-    """Test a fixed rocking window for a positive excess over local background.
+    """Test for a positive count excess around a fixed candidate frame.
 
     :param counts: Independent raw photon counts in a fixed masked detector ROI.
     :param offsets: Frame indices relative to the original candidate frame.
     :param exposure: Positive exposure times in seconds, or equal weights.
     :param int trials: Number of candidate windows for Bonferroni correction.
-    :param int half_width: Signal half-width in frames. Skip one guard frame
-        on either side before pooling the two background sidebands.
+    :param half_width: Signal half-width in frames. With None, compare half-widths
+        0, 1, 2, 4, ... that leave a guard frame and background on each side.
+        Include the number of widths in the Bonferroni correction.
     :returns: Count evidence, or None for missing sidebands or invalid data.
     """
     counts = np.asarray(counts, dtype=float)
@@ -69,26 +71,45 @@ def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1):
         raise ValueError("counts and frame offsets must be matching 1D arrays")
     if not isinstance(trials, (int, np.integer)) or trials < 1:
         raise ValueError("trials must be a positive integer")
-    if not isinstance(half_width, (int, np.integer)) or half_width < 0:
-        raise ValueError("half_width must be a nonnegative integer in frames")
-    exposure = np.broadcast_to(np.asarray(exposure, dtype=float), counts.shape)
-    on = np.abs(offsets) <= half_width
-    left = offsets < -half_width - 1
-    right = offsets > half_width + 1
-    off = left | right
-    used = on | off
-    sample = counts[used]
-    times = exposure[used]
-    if not (np.any(offsets == 0) and left.any() and right.any()
-            and np.all(np.isfinite(sample)) and np.all(sample >= 0)
-            and np.all(sample == np.floor(sample))
-            and np.all(np.isfinite(times)) and np.all(times > 0)):
+    if half_width is not None and (
+        not isinstance(half_width, (int, np.integer)) or half_width < 0
+    ):
+        raise ValueError("half_width must be None or a nonnegative integer in frames")
+    if not np.any(offsets == 0):
         return None
-    x, y = int(counts[on].sum()), int(counts[off].sum())
-    e_on, e_off = exposure[on].sum(), exposure[off].sum()
-    local_p = float(binom.sf(x - 1, x + y, e_on / (e_on + e_off)))
-    return RockingEvidence(x, y, x - y * e_on / e_off, local_p,
-                           min(1., trials * local_p))
+    # Choose the family before looking at counts. Each width needs at least
+    # one measured sideband frame beyond the guard on both sides.
+    largest = int(min(-offsets.min(), offsets.max())) - 2
+    if largest < 0:
+        return None
+    widths = [half_width]
+    if half_width is None:
+        widths = [0] + [2**i for i in range(largest.bit_length())]
+    elif half_width > largest:
+        return None
+    exposure = np.broadcast_to(np.asarray(exposure, dtype=float), counts.shape)
+    valid = (np.isfinite(counts) & (counts >= 0) & (counts == np.floor(counts))
+             & np.isfinite(exposure) & (exposure > 0))
+    distance = np.abs(offsets)
+    best = None
+    best_key = (np.inf, np.inf)
+    for width in widths:
+        on = distance <= width
+        off = distance > width + 1
+        if not valid[on | off].all():
+            continue
+        x, y = int(counts[on].sum()), int(counts[off].sum())
+        e_on, e_off = exposure[on].sum(), exposure[off].sum()
+        q = e_on / (e_on + e_off)
+        local_p = float(binom.sf(x - 1, x + y, q))
+        # Very bright peaks can underflow at several widths. Use log mass
+        # at the observed count to distinguish those extreme tails.
+        key = (local_p, binom.logpmf(x, x + y, q) if local_p == 0 else 0.)
+        if key < best_key:
+            best_key = key
+            best = RockingEvidence(x, y, x - y * e_on / e_off, local_p,
+                                   min(1., trials * len(widths) * local_p), width)
+    return best
 
 
 @dataclass
@@ -459,7 +480,7 @@ def refine_peak_3d(
     excluded_images=(),
     max_workers=1,
     check_cancelled=None,
-    peak_half_width=1,
+    peak_half_width=None,
 ):
     """Refine one Bragg-peak candidate by detector COM and rocking COM.
 
@@ -488,7 +509,8 @@ def refine_peak_3d(
         Worker count used by the existing image-range peak search.
     :param callable check_cancelled:
         Optional caller-thread cancellation checkpoint during image reads.
-    :param int peak_half_width: Count-test signal half-width in frames.
+    :param peak_half_width: Optional fixed count-test half-width in frames.
+        By default select the window from the raw rocking counts.
     :returns:
         Refined peak.
     :rtype: RefinedPeak

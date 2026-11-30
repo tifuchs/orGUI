@@ -1435,8 +1435,8 @@ class AutoBraggOptionsDialog(qt.QDialog):
         )
         self.peakAlphaPercent = self._number(
             basic, "Peak false-positive limit:", 100. * DEFAULT_PEAK_ALPHA,
-            0.0001, 99., " %", "Maximum scan-adjusted Poisson p-value. "
-            "Smaller values require stronger count evidence.",
+            0.0001, 99., " %", "Maximum Poisson p-value after accounting for "
+            "the detector positions, frames and peak widths searched.",
         )
         self.intensityRatioCheck = qt.QCheckBox("Also require calculated |F|² match")
         self.intensityRatioCheck.setToolTip(
@@ -1513,11 +1513,6 @@ class AutoBraggOptionsDialog(qt.QDialog):
         )
 
         form = self._advanced_form("Peak refinement")
-        self.peakHalfWidth = self._number(
-            form, "Count-test peak half-width:", 1, 0, 10000, " frames",
-            "Frames on each side of the candidate included as signal. One guard "
-            "frame separates each sideband from the signal window.",
-        )
         self.axisHalfWidth = self._number(form, "Coarse rocking half-width:",
                                           1., 0.001, 100000., "°")
         self.fineAxisHalfWidth = self._number(form, "Fine rocking half-width:",
@@ -1640,7 +1635,6 @@ class AutoBraggOptionsDialog(qt.QDialog):
             "confirmation_reflections": self.confirmationReflections.value(),
             "intensity_ratio_check": self.intensityRatioCheck.isChecked(),
             "peak_alpha": self.peakAlphaPercent.value() / 100.,
-            "peak_half_width": self.peakHalfWidth.value(),
         }
 
 

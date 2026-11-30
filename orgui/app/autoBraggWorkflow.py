@@ -40,10 +40,10 @@ logger = logging.getLogger(__name__)
 
 def _count_options(options):
     alpha = float(options.get("peak_alpha", autoBraggSearch.DEFAULT_PEAK_ALPHA))
-    width = options.get("peak_half_width", 1)
+    width = options.get("peak_half_width")
     if not 0 < alpha < 1:
         raise ValueError("peak_alpha must be a probability between zero and one")
-    if not isinstance(width, (int, np.integer)) or width < 0:
+    if width is not None and (not isinstance(width, (int, np.integer)) or width < 0):
         raise ValueError("peak_half_width must be a nonnegative integer in frames")
     return alpha, width
 
@@ -55,7 +55,8 @@ def _significant_peak(peak, alpha, status_callback):
         reason = ("count test unavailable (requires raw counts, valid exposure "
                   "and sidebands on both sides; check coarse rocking width)")
     else:
-        reason = (f"on/off={evidence.on}/{evidence.off}, excess={evidence.excess:.4g} "
+        reason = (f"window={2 * evidence.half_width + 1} frames, "
+                  f"on/off={evidence.on}/{evidence.off}, excess={evidence.excess:.4g} "
                   f"counts, local p={evidence.local_p:.3g}, "
                   f"scan p={evidence.scan_p:.3g} (limit {alpha:.3g})")
     message = f"Rocking test at candidate image {peak.candidate.imageno}: {reason}."
@@ -203,7 +204,7 @@ class AutoBraggWorkflow:
         :param float peak_alpha:
             Maximum scan-adjusted Poisson p-value (default 0.01).
         :param int peak_half_width:
-            Signal half-width about the candidate frame (default one frame).
+            Optional fixed signal half-width in frames. Omit for automatic selection.
         :param float qnorm_tolerance:
             Allowed Q-norm mismatch in Angstrom^-1 when matching Bragg
             reflections. Defaults to ``0.05``.
@@ -1773,7 +1774,7 @@ class AutoBraggWorkflow:
         gamma_allowed=None,
         angle_limits=None,
         peak_alpha=autoBraggSearch.DEFAULT_PEAK_ALPHA,
-        peak_half_width=1,
+        peak_half_width=None,
     ):
         """Confirm an automatic seed by finding another predicted Bragg peak.
 

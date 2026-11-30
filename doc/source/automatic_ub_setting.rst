@@ -137,12 +137,13 @@ when adding calculated reflections after a successful seed and when running
    scale from the unmatched peaks.
 
 ``Peak false-positive limit``
-   Let :math:`X` and :math:`Y` be the raw photon counts in the peak window and
-   pooled sidebands, with respective exposures :math:`E_P` and :math:`E_B`.
+   The search compares centred peak windows of 1, 3, 5, 9, … frames that leave
+   background on both sides, using raw peak and sideband counts :math:`X_w,Y_w`
+   and the peak fraction of their combined exposure :math:`q_w` at each width.
    For a locally constant Poisson background, the peak passes when
-   :math:`p_{\rm scan}=\min\!\left(1,M\Pr\!\left[\mathrm{Binomial}\!\left(X+Y,\frac{E_P}{E_P+E_B}\right)\ge X\right]\right)\le\alpha`,
-   where :math:`M` is the number of detector pixels times the number of frames
-   and :math:`\alpha` is the selected limit (default 1%).
+   :math:`p_{\rm scan}=\min(1,MK\min_w\Pr[\mathrm{Binomial}(X_w+Y_w,q_w)\ge X_w])\le\alpha`,
+   where :math:`K` counts the widths tested, :math:`M` is detector pixels times
+   scan frames, and the default limit :math:`\alpha` is 1%.
 
 ``Also require calculated |F|² match``
    This optional check is off by default. When enabled, the seed and
