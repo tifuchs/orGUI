@@ -71,17 +71,46 @@ def test_refinement_tests_original_raw_aperture_with_mask_and_exposure():
     mask[5, 6] = True
     scan.exposure_time = np.ones(13)
     scan.exposure_time[5:8] = 2.
-    peak = autoBraggSearch.refine_peak_3d(
-        scan, autoBraggSearch.ImageMaximum(6, np.array([5, 5]), 60.),
+    options = dict(
         axis_half_width=6., fine_axis_half_width=3., roi_size=(10, 10),
         fine_roi_size=(3, 3), mask=mask, excluded_images=[1], peak_half_width=1,
         background_image=np.full(mask.shape, 9.),
     )
+    peak = autoBraggSearch.refine_peak_3d(
+        scan, autoBraggSearch.ImageMaximum(6, np.array([5, 5]), 60.),
+        **options,
+    )
     assert peak.xy[0] > 6
+    assert peak.evidence is None
+    scan.images[6, 5, 8] -= 2000
+    peak = autoBraggSearch.refine_peak_3d(
+        scan, autoBraggSearch.ImageMaximum(6, np.array([5, 5]), 60.), **options,
+    )
     result = peak.evidence
     assert (result.on, result.off) == (3 * 80 + 50, 7 * 80)
     assert result.excess == pytest.approx(result.on - 6 / 7 * result.off)
-    assert result.scan_p == pytest.approx(min(1., result.local_p * 13 * 144))
+    assert result.scan_p == 1.  # Negative temporal excess despite a local spot.
+
+
+def test_reported_counts_distinguish_diffuse_excess_from_localized_spot():
+    """Identical rocking sums at image 4432 can have opposite spatial evidence."""
+    offsets = np.arange(-30, 31)
+    on = np.abs(offsets) <= 16
+    off = np.abs(offsets) > 17
+    counts = np.zeros(61, dtype=int)
+    counts[on] = np.diff(np.linspace(0, 46469, 34).astype(int))
+    counts[off] = np.diff(np.linspace(0, 32627, 27).astype(int))
+    core = counts // 4
+    test = autoBraggSearch.rocking_count_test
+    opts = dict(trials=6_800_000_000, half_width=16, core_trials=9, refined_offset=-8)
+    diffuse = test(counts, offsets, 1., core_counts=core, **opts)
+    assert diffuse.local_p == pytest.approx(6.4e-58, rel=.01, abs=0.)
+    assert diffuse.scan_p == 1.
+    core[on] += 115  # Redistribute the same counts towards the measured position.
+    spot = test(counts, offsets, 1., core_counts=core, **opts)
+    assert (spot.on, spot.off) == (diffuse.on, diffuse.off)
+    assert spot.local_p == diffuse.local_p
+    assert spot.scan_p < .01
 
 
 class CountingScan(SimulationScan):

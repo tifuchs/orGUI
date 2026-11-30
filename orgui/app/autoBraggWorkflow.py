@@ -52,13 +52,17 @@ def _significant_peak(peak, alpha, status_callback):
     evidence = peak.evidence
     accepted = evidence is not None and evidence.scan_p <= alpha
     if evidence is None:
-        reason = ("count test unavailable (requires raw counts, valid exposure "
-                  "and sidebands on both sides; check coarse rocking width)")
+        reason = ("count test unavailable: check raw counts, exposure, both sidebands "
+                  "and whether the refined point is inside the tested ROI and window")
     else:
+        spot = ""
+        if evidence.core_counts is not None:
+            core_on, core_off = evidence.core_counts
+            spot = f"core on/off={core_on}/{core_off}, spot p={evidence.spot_p:.3g}, "
         reason = (f"window={2 * evidence.half_width + 1} frames, "
                   f"on/off={evidence.on}/{evidence.off}, excess={evidence.excess:.4g} "
-                  f"counts, local p={evidence.local_p:.3g}, "
-                  f"scan p={evidence.scan_p:.3g} (limit {alpha:.3g})")
+                  f"counts, rocking p={evidence.local_p:.3g}, "
+                  f"{spot}scan p={evidence.scan_p:.3g} (limit {alpha:.3g})")
     message = f"Rocking test at candidate image {peak.candidate.imageno}: {reason}."
     if status_callback is not None:
         event = "peak_significance" if accepted else "rejected"

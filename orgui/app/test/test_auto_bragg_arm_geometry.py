@@ -467,7 +467,7 @@ def test_calculated_add_checks_counts_before_updating_u():
     scan = SimulationScan((12, 12), -1.2, 1.2, 25)
     gui.fscan = scan
     scan.images[:] = 1.
-    scan.images[6, 6, 6] += 1
+    scan.images[6] *= 100  # Strong temporal excess across the entire detector.
     scan.images[18, 6, 6] += 100
     gui.background_image, gui.numberthreads = None, 1
     gui.get_detector_mask = lambda: np.zeros((12, 12), bool)

@@ -8,8 +8,8 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 Other user-visible changes:
 
 - Automatic UB assignments require a significant rocking peak in raw photon
-  counts. The search selects the signal window from each rocking curve and
-  accounts for the widths tested in the dialog's false-positive limit.
+  counts and a localized increase at the refined detector position. The
+  false-positive limit accounts for the rocking widths and apertures tested.
   Matching the calculated structure-factor intensity ratio is now opt-in.
 - Automatic UB search and calculated Bragg reflection addition can exclude
   peaks above or below the sample horizon using surface-frame gamma.

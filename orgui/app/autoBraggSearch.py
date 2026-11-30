@@ -31,7 +31,7 @@ from dataclasses import dataclass
 import logging
 
 import numpy as np
-from scipy.stats import binom
+from scipy.stats import binom, hypergeom
 
 from ..datautils.xrayutils import HKLVlieg, ReciprocalNavigation as rn
 from . import _peak_search_accel
@@ -51,9 +51,12 @@ class RockingEvidence:
     local_p: float
     scan_p: float
     half_width: int = 1
+    spot_p: float | None = None
+    core_counts: tuple[int, int] | None = None
 
 
-def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1):
+def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1, *,
+                       core_counts=None, core_trials=1, refined_offset=0):
     """Test for a positive count excess around a fixed candidate frame.
 
     :param counts: Independent raw photon counts in a fixed masked detector ROI.
@@ -63,6 +66,11 @@ def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1):
     :param half_width: Signal half-width in frames. With None, compare half-widths
         0, 1, 2, 4, ... that leave a guard frame and background on each side.
         Include the number of widths in the Bonferroni correction.
+    :param core_counts: Optional raw counts in the aperture containing the
+        refined spot, a subset of the ROI used for counts. Require the core's
+        share of the ROI counts to increase in the signal window.
+    :param int core_trials: Number of possible core apertures in the ROI.
+    :param int refined_offset: Frame offset that the signal window must contain.
     :returns: Count evidence, or None for missing sidebands or invalid data.
     """
     counts = np.asarray(counts, dtype=float)
@@ -90,10 +98,20 @@ def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1):
     exposure = np.broadcast_to(np.asarray(exposure, dtype=float), counts.shape)
     valid = (np.isfinite(counts) & (counts >= 0) & (counts == np.floor(counts))
              & np.isfinite(exposure) & (exposure > 0))
+    if core_counts is not None:
+        core_counts = np.asarray(core_counts, dtype=float)
+        if core_counts.shape != counts.shape:
+            raise ValueError("core counts must match the ROI curve")
+        if not isinstance(core_trials, (int, np.integer)) or core_trials < 1:
+            raise ValueError("core_trials must be a positive integer")
+        valid &= ((core_counts >= 0) & (core_counts <= counts)
+                  & (core_counts == np.floor(core_counts)))
     distance = np.abs(offsets)
     best = None
     best_key = (np.inf, np.inf)
     for width in widths:
+        if abs(refined_offset) > width:
+            continue
         on = distance <= width
         off = distance > width + 1
         if not valid[on | off].all():
@@ -102,13 +120,27 @@ def rocking_count_test(counts, offsets, exposure, trials=1, half_width=1):
         e_on, e_off = exposure[on].sum(), exposure[off].sum()
         q = e_on / (e_on + e_off)
         local_p = float(binom.sf(x - 1, x + y, q))
+        spot_p = None
+        core_totals = None
+        joint_p = local_p
+        if core_counts is not None:
+            core_on = int(core_counts[on].sum())
+            core_off = int(core_counts[off].sum())
+            core_totals = (core_on, core_off)
+            # One-sided Fisher exact test on [core, surrounding ROI] x [on, off].
+            # Conditional on the margins, common-mode flux changes cancel.
+            spot_p = 1.
+            if core_on * y > core_off * x:
+                spot_p = float(hypergeom.sf(core_on - 1, x + y, core_on + core_off, x))
+            joint_p = max(local_p, core_trials * spot_p)
         # Very bright peaks can underflow at several widths. Use log mass
         # at the observed count to distinguish those extreme tails.
-        key = (local_p, binom.logpmf(x, x + y, q) if local_p == 0 else 0.)
+        key = (joint_p, binom.logpmf(x, x + y, q) if joint_p == 0 else local_p)
         if key < best_key:
             best_key = key
             best = RockingEvidence(x, y, x - y * e_on / e_off, local_p,
-                                   min(1., trials * len(widths) * local_p), width)
+                                   min(1., trials * len(widths) * joint_p), width,
+                                   spot_p, core_totals)
     return best
 
 
@@ -526,7 +558,7 @@ def refine_peak_3d(
     if background_image is not None:
         kwargs["background_image"] = background_image
     axis0 = float(fscan.axis[candidate.imageno])
-    result = imagePeakFinder.find_COM_Image(
+    coarse = imagePeakFinder.find_COM_Image(
         candidate.xy,
         roi_size[1],
         roi_size[0],
@@ -535,34 +567,23 @@ def refine_peak_3d(
         count_roi=(candidate.xy, fine_roi_size),
         **kwargs,
     )
-    counts = result["raw_counts"]
-    frames = result["first_frame"] + np.arange(len(counts))
-    included = ~np.isin(frames, list(excluded_images))
-    times = getattr(fscan, "exposure_time", None)
-    times = np.asarray(1. if times is None else times, dtype=float)
-    evidence = None
-    if times.size == 1 or times.shape == (len(fscan),):
-        times = np.broadcast_to(times.reshape(-1), (len(fscan),))
-        # Every retry tests the same aperture and window for a given integer
-        # pixel and frame. This finite bound also covers data-selected seeds.
-        evidence = rocking_count_test(
-            counts[included], frames[included] - candidate.imageno,
-            times[frames[included]], len(fscan) * result["detector_pixels"],
-            peak_half_width,
-        )
     result = imagePeakFinder.find_COM_Image(
-        result["xy"],
+        coarse["xy"],
         fine_roi_size[1],
         fine_roi_size[0],
         fscan,
         [
-            result["axis_com"] - fine_axis_half_width,
-            result["axis_com"] + fine_axis_half_width,
+            coarse["axis_com"] - fine_axis_half_width,
+            coarse["axis_com"] + fine_axis_half_width,
         ],
         return_rocking_curve=True,
         **kwargs,
     )
     imageno = int(np.argmin(np.abs(fscan.axis - result["axis_com"])))
+    evidence = _refined_count_evidence(
+        fscan, coarse, result["xy"], imageno, candidate.imageno,
+        excluded_images, peak_half_width,
+    )
     return RefinedPeak(
         candidate=candidate,
         xy=np.asarray(result["xy"], dtype=float),
@@ -572,6 +593,35 @@ def refine_peak_3d(
         rocking_curve=result.get("rocking_curve"),
         rocking_axis=result.get("rocking_axis"),
         evidence=evidence,
+    )
+
+
+def _refined_count_evidence(scan, coarse, xy, frame, predicted, excluded, half_width):
+    """Test the aperture nearest the measured position using the original raw reads."""
+    bounds = coarse["core_bounds"]
+    if bounds is None:
+        return None
+    # Pixel coordinates denote centres. The physical edge is half a pixel
+    # before either exclusive slice bound.
+    inside = np.all((xy >= bounds[:, :2] - .5) & (xy < bounds[:, 2:] - .5), axis=1)
+    indices = np.flatnonzero(inside)
+    if not indices.size:
+        return None
+    centers = (bounds[indices, :2] + bounds[indices, 2:] - 1) / 2
+    core = indices[np.argmin(np.linalg.norm(centers - xy, axis=1))]
+    counts = coarse["raw_counts"]
+    frames = coarse["first_frame"] + np.arange(len(counts))
+    included = ~np.isin(frames, list(excluded))
+    times = getattr(scan, "exposure_time", None)
+    times = np.asarray(1. if times is None else times, dtype=float)
+    if times.size != 1 and times.shape != (len(scan),):
+        return None
+    times = np.broadcast_to(times.reshape(-1), (len(scan),))
+    return rocking_count_test(
+        counts[included], frames[included] - predicted, times[frames[included]],
+        len(scan) * coarse["detector_pixels"], half_width,
+        core_counts=coarse["core_counts"][included, core], core_trials=len(bounds),
+        refined_offset=frame - predicted,
     )
 
 

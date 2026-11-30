@@ -104,17 +104,33 @@ def calc_image_range(fscan, axis_range, **kargs):
     rocking_curve = np.full(len(list(range(idx_min, idx_max + 1))), np.nan, dtype=float)
     rocking_axis = fscan.axis[idx_min : idx_max + 1]
     raw_counts = None
+    core_counts = core_bounds = None
     if "count_roi" in kargs:
         # A fixed aperture at the original candidate, independent of either COM.
         xy, size = kargs["count_roi"]
         center = np.rint(xy).astype(int)[::-1]
         start = center - np.asarray(size) // 2
         stop = np.minimum(start + size, image.img.shape)
-        region = tuple(slice(a, b) for a, b in zip(np.maximum(0, start), stop))
+        start = np.maximum(0, start)
+        region = tuple(slice(a, b) for a, b in zip(start, stop))
         mask = kargs.get("mask")
-        usable = () if mask is None else ~np.asarray(mask[region], dtype=bool)
+        usable = None if mask is None else ~np.asarray(mask[region], dtype=bool)
         raw_counts = np.full(rocking_curve.shape, np.nan)
         on_detector = np.all((center >= 0) & (center < image.img.shape))
+        if on_detector:
+            # Overlapping half-size apertures cover the prediction ROI, including
+            # detector edges. The refined position chooses one after the reads.
+            shape = stop - start
+            core = (shape + 1) // 2
+            span = shape - core
+            rows, cols = [np.unique([0, n // 2, n]) for n in span]
+            slices = [(slice(y, y + core[0]), slice(x, x + core[1]))
+                      for y in rows for x in cols]
+            core_bounds = np.array([
+                [start[1] + x.start, start[0] + y.start,
+                 start[1] + x.stop, start[0] + y.stop] for y, x in slices
+            ])
+            core_counts = np.full((len(raw_counts), len(slices)), np.nan)
     lock = threading.Lock()
 
     with concurrent.futures.ThreadPoolExecutor(
@@ -125,10 +141,14 @@ def calc_image_range(fscan, axis_range, **kargs):
                 return imgno
             image = fscan.get_raw_img(imgno)  # here speedup during file read
             if raw_counts is not None and on_detector:
-                pixels = image.img[region][usable]
+                patch = image.img[region]
+                pixels = patch if usable is None else patch[usable]
                 if (pixels.size and np.all(np.isfinite(pixels))
                         and np.all(pixels >= 0) and np.all(pixels == np.floor(pixels))):
                     raw_counts[idx] = pixels.sum(dtype=np.float64)
+                    if usable is not None:
+                        patch = np.where(usable, patch, 0)
+                    core_counts[idx] = [patch[s].sum(dtype=np.float64) for s in slices]
             img = image.img.astype(np.float64, order="C", copy=False)
             background = None
             if background_image is not None and background_image.shape == img.shape:
@@ -182,6 +202,8 @@ def calc_image_range(fscan, axis_range, **kargs):
         "rocking_curve": rocking_curve,
         "rocking_axis": rocking_axis,
         "raw_counts": raw_counts,
+        "core_counts": core_counts,
+        "core_bounds": core_bounds,
         "first_frame": idx_min,
     }
 
@@ -258,6 +280,8 @@ def find_COM_Image(xy_start, xsize, ysize, fscan, axis_range, **kargs):
     result = {"xy": yxcenter[::-1], "axis_com": axis_com, "axis_peak": axis_peak}
     if "count_roi" in kargs:
         result.update(raw_counts=images["raw_counts"],
+                      core_counts=images["core_counts"],
+                      core_bounds=images["core_bounds"],
                       first_frame=images["first_frame"], detector_pixels=img_max.size)
     if return_rocking_curve:
         result["rocking_curve"] = images["rocking_curve"]
