@@ -28,3 +28,10 @@ large 2D detectors.
    api
    release_notes
    developer
+
+AI use in development
+---------------------
+
+Version 1.4.1 was the last orGUI release with no recorded AI assistance.
+Since then, the maintainers have used OpenAI Codex and Claude Code to
+write and review code, develop tests, and draft documentation.
