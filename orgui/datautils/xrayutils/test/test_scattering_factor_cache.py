@@ -12,6 +12,24 @@ class TestScatteringFactorCaching(unittest.TestCase):
         CTRutil._readWaasmaier_cached.cache_clear()
         CTRutil._readDispersion_cached.cache_clear()
 
+    def test_waasmaier_coefficients_reproduce_xraydb_f0(self):
+        """Compare the coefficient layout and Q convention with XrayDB's f0."""
+        q = np.array([0.0, 0.3, 2.0, 8.0])
+        species_and_ions = (
+            ("Pt", "Pt"),
+            (26, "Fe"),
+            (np.int64(8), "O"),
+            (" fe2+ ", "Fe2+"),
+            ("O2-", "O2-"),
+        )
+        for species, ion in species_and_ions:
+            with self.subTest(species=species):
+                coeff = CTRutil.readWaasmaier(species)
+                self.assertEqual(coeff.shape, (11,))
+                f0 = coeff[10] + np.exp(-q[:, None] ** 2 * coeff[5:10]) @ coeff[:5]
+                expected = xraydb.f0(ion, q / (4 * np.pi))
+                np.testing.assert_allclose(f0, expected, rtol=1e-12, atol=1e-12)
+
     def test_cached_values_match_xraydb_and_cannot_be_mutated(self):
         for species in ("Fe", "Re", "O", "Ti", "O2-", "Fe2+"):
             coefficients = CTRutil.readWaasmaier(species)

@@ -31,7 +31,6 @@ __email__ = "tfuchs@cornell.edu"
 import numpy as np
 import xraydb
 import warnings
-import json
 from functools import cache, lru_cache
 
 # random.seed(45)
@@ -42,19 +41,15 @@ import typing
 import enum
 from abc import ABC
 
+from . import _xraydb_compat
+
 
 special_elementcolors = {"Pt2+": (1.0, 0.75, 0.0), "Pt4+": (0.0, 0.0, 1.0)}
 
 special_formfactors = OrderedDict()
 # special_eDensity = OrderedDict([('H2O' , eDens_water_fun )])
 special_eDensity = OrderedDict()
-__db = xraydb.get_xraydb()
-if hasattr(__db, "atomic_symbols"):  # XrayDB <= 4.5
-    special_onset = len(__db.atomic_symbols)
-else:
-    __elems = __db.get_cache("elements")
-    special_onset = len([e.element for e in __elems])
-__db.close()
+special_onset = _xraydb_compat.element_count()
 
 special_numbers = OrderedDict(
     zip(special_formfactors.keys(), np.arange(len(special_formfactors)) + special_onset)
@@ -722,16 +717,15 @@ SQRT2pi = np.sqrt(2 * np.pi)
 
 
 def _eDensity_old(z, element, deltaZ, Qpara, deltaPara, E):
-    atom_parameters = xraydb.read_Waasmaier(element)
-    atom_parameters["exponents"] /= (4 * np.pi) ** 2
+    coefficients = readWaasmaier(element)
     dispersion = xraydb.f1_chantler(element, E) + 1j * xraydb.f2_chantler(element, E)
 
-    rho_c = ((atom_parameters["c"] + dispersion) / (SQRT2pi * deltaZ)) * np.exp(
+    rho_c = ((coefficients[10] + dispersion) / (SQRT2pi * deltaZ)) * np.exp(
         -0.5 * ((deltaPara**2) * (Qpara**2) + (z**2) / (deltaZ**2))
     )
 
     rho_0 = np.zeros_like(z)
-    for a, b in zip(atom_parameters["scale"], atom_parameters["exponents"]):
+    for a, b in zip(coefficients[:5], coefficients[5:10]):
         exp_dpara = b + 0.5 * (deltaPara**2)
         exp_dz = b + 0.5 * (deltaZ**2)
         rho_0 += (a / (np.sqrt(4.0 * np.pi * exp_dz))) * np.exp(
@@ -746,38 +740,27 @@ def DWtoDisorder(dw):
     return np.sqrt(dw / (8 * np.pi**2))
 
 
-# returns a,b,c for Q = 4pi/lambda * sin th (instead of s)
 def _normalize_species(element):
     """Return a stable lookup key for an element or ion name."""
-    if isinstance(element, int):
-        return int(element)
+    if isinstance(element, (int, np.integer)):
+        return xraydb.atomic_symbol(int(element))
     return str(element).strip().title()
 
 
 @cache
 def _readWaasmaier_cached(element):
     """Read immutable Waasmaier coefficients for a normalized species."""
-    xraydb_t = xraydb.get_xraydb()
-    wtab = xraydb_t.tables["Waasmaier"]
-
-    row = xraydb_t.query(wtab)
-    if isinstance(element, int):
-        row = row.filter(wtab.c.atomic_number == element).one()
-    else:
-        row = row.filter(wtab.c.ion == element).one()
-
-    c = row.offset
-    a = json.loads(row.scale)
-    b = np.array(json.loads(row.exponents)) / (4 * np.pi) ** 2
-    xraydb_t.close()
-    return tuple(np.concatenate((a, b, [c])))
+    scales, exponents, offset = _xraydb_compat.waasmaier_coefficients(element)
+    return tuple(np.concatenate((scales, exponents / (4 * np.pi) ** 2, [offset])))
 
 
 def readWaasmaier(element):
     """Return Waasmaier coefficients for an element or ion.
 
-    The database result is cached by normalized species name. A new array is
-    returned on each call so callers cannot modify the cache.
+    An atomic number selects the neutral atom. The returned array contains
+    five scales, five exponents for momentum transfer Q in inverse Angstrom
+    (Q = 4 pi sin(theta) / wavelength), and the constant offset. Each call
+    returns a copy of the cached coefficients.
     """
     return np.array(_readWaasmaier_cached(_normalize_species(element)))
 

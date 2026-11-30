@@ -49,6 +49,9 @@ Other user-visible changes:
   predicted peak. It reads the images needed across the selected lines and
   stores covered samples in dense-shaped HDF5 arrays. The Config menu now
   includes a shared ROI integration RAM limit in MiB.
+- Bragg searches and CTR calculations now read atomic scattering factors
+  with XrayDB 4.6's compressed database as well as older JSON databases.
+
 - The View menu now lets you turn off **Automatically plot rocking scans**.
   Extracted curves are still saved to the database.
 

@@ -33,7 +33,6 @@ from .HKLVlieg import Lattice
 import numpy as np
 import numpy.linalg as LA
 from .. import util
-import xraydb
 import warnings
 import random
 import math
@@ -53,6 +52,7 @@ from .element_data import cov_radii_array, rgb_array
 
 from .CTRutil import (
     special_elementcolors,
+    special_onset as _special_onset,
     ParameterType,
     Parameter,
     _ensure_contiguous,
@@ -926,13 +926,7 @@ class UnitCell(Lattice):
     special_formfactors = OrderedDict()
     # special_eDensity = OrderedDict([('H2O' , eDens_water_fun )])
     special_eDensity = OrderedDict()
-    __db = xraydb.get_xraydb()
-    if hasattr(__db, "atomic_symbols"):  # XrayDB <= 4.5
-        special_onset = len(__db.atomic_symbols)
-    else:
-        __elems = __db.get_cache("elements")
-        special_onset = len([e.element for e in __elems])
-    __db.close()
+    special_onset = _special_onset
 
     special_numbers = OrderedDict(
         zip(
