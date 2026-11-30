@@ -170,6 +170,8 @@ Other user-visible changes:
   unsupported.
 
 - Copying plots to the clipboard works with silx 3.1.3 and PySide6 again.
+  The main plot takes a single snapshot including the colorbar. If the snapshot
+  fails, orGUI reports the error and stays open so the copy can be retried.
   PNG buffer exports used by copying and printing retain the colorbar.
 
 - Water models now support terrace-following attachment to `PoissonSurface`,

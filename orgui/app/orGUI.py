@@ -5371,6 +5371,10 @@ class Plot2DHKL(silx.gui.plot.PlotWindow):
             mask=True,
         )
 
+        copy_action = self.getCopyAction()
+        copy_action.triggered.disconnect(copy_action.copyPlot)
+        copy_action.triggered.connect(self._copyPlotToClipboard)
+
         self._tunePositionFieldWidths()
 
         if parent is None:
@@ -5394,6 +5398,23 @@ class Plot2DHKL(silx.gui.plot.PlotWindow):
                 break
 
         self.sigActiveImageChanged.connect(self.__activeImageChanged)
+
+    def _copyPlotToClipboard(self):
+        """GUI-only: copy the plot and its colorbar in one snapshot."""
+        try:
+            # silx's PNG buffer fallback repaints this widget twice on PySide6.
+            # The clipboard accepts the image directly.
+            image = self.centralWidget().grab().toImage()
+            if image.isNull():
+                raise RuntimeError("Qt returned an empty plot snapshot")
+            qt.QApplication.clipboard().setImage(image)
+        except Exception:
+            # A failed export must not reach the application's fatal Qt hook.
+            logger.warning(
+                "Could not copy the plot to the clipboard. Try copying it again.",
+                exc_info=True,
+                extra={"show_dialog": True, "title": "Copy plot", "parent": self},
+            )
 
     def keyPressEvent(self, event):
         """GUI-only: emit delete-key signal for plot interactions."""

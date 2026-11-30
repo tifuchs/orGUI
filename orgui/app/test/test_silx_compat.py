@@ -51,6 +51,36 @@ def test_copy_plot_png(qapp, compatible_plots, monkeypatch, plot_class):
         plot.close()
 
 
+def test_main_plot_copy_recovers_from_snapshot_failure(qapp, monkeypatch, caplog):
+    """A failed toolbar copy leaves the clipboard intact and can be retried."""
+    from orgui.app.orGUI import Plot2DHKL
+
+    plot = Plot2DHKL(lambda x, y: (0,) * 8, backend="matplotlib")
+    clipboard = Mock()
+    monkeypatch.setattr(qt.QApplication, "clipboard", lambda: clipboard)
+    try:
+        plot.addImage([[1., 2.], [3., 4.]])
+        plot.show()
+        qapp.processEvents()
+        widget = plot.centralWidget()
+        snapshot = widget.grab()
+        assert not snapshot.isNull()
+        grab = Mock(side_effect=[RuntimeError("display scale unavailable"), snapshot])
+        monkeypatch.setattr(widget, "grab", grab)
+
+        action = plot.getCopyAction()
+        action.trigger()
+        clipboard.setImage.assert_not_called()
+        assert "Could not copy the plot" in caplog.text
+        assert "display scale unavailable" in caplog.text
+
+        action.trigger()
+        clipboard.setImage.assert_called_once_with(snapshot.toImage())
+        assert grab.call_count == 2
+    finally:
+        plot.close()
+
+
 def test_png_buffer_dpi(qapp, compatible_plots):
     """PNG buffers preserve explicit resolution metadata."""
     plot = PlotWindow(backend="matplotlib")
