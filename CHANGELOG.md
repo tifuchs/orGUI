@@ -11,6 +11,11 @@ Other user-visible changes:
   one-sigma errors and the applied divisors under each measurement. Scripts
   reading `ctr_curve_v3` should use `structure_factor_input` and the result's
   normalization and illumination groups. New rocking data require a v4 reader.
+  The stored counters are renamed: `croibg`, `ctr_croibg` and `croibg_bgimg`
+  are now written under names that list their applied operations, for example
+  `croibg_ps`, `croibg_p` and `croibg_bgimg_ps`, and each dataset's
+  `applied_corrections` attribute states the corrections. Unsuffixed names
+  occur only in files written by earlier versions.
 - New `F2_hkl` values use a relative scale. Calibrated results can also
   provide bare photon yield (`croibg_q`) and canonical flux reflectivity
   (`R_hkl`). Rocking points require valid detector acceptance for F² and R.

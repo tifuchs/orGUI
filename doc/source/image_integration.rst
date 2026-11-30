@@ -806,7 +806,12 @@ can include the following groups and counters. Each signal has a matching
        reduction/{detector_acceptance, detector_acceptance_valid, windows_complete, angular_factors_valid}
 
 The signal name records the operations applied to its stored values, in the
-order ``p``, ``s``, one of ``m/e/q``, ``f``, then ``a``. The dataset attributes
+order ``p``, ``s``, one of ``m/e/q``, then ``f``. On rocking lines the signal
+counter carries only the pixel corrections; its frame divisors are applied when
+the window integrals are formed, so the ``f`` combinations occur only in
+stationary results. The out-of-plane acceptance :math:`\Delta\gamma` is not
+part of any counter name: it is divided out when ``F2_hkl`` is formed and
+listed in that dataset's ``applied_corrections``. The dataset attributes
 ``applied_corrections``, ``scale_convention`` and ``units`` give the numerical
 meaning. The matching ``_errors`` dataset contains one-sigma counting
 uncertainties. Each result stores the combinations it uses.
@@ -831,18 +836,16 @@ uncertainties. Each result stores the combinations it uses.
      - Bare net detected counts per calibrated incident photon in the frame
      - Monitor or exposure, calibrated scale
    * - ``croibg_f``
-     - Net counts divided by the saved illumination divisor
+     - Net counts divided by the saved illumination divisor (stationary results)
      - Footprint
    * - ``croibg_mf``
-     - Net counts after relative monitor and footprint normalization
+     - Net counts after relative monitor and footprint normalization (stationary
+       results)
      - Monitor, footprint
    * - ``croibg_psmf``
      - Diagnostic intensity with both pixel corrections and both frame divisors
+       (stationary results)
      - Polarization, solid angle, monitor, footprint
-   * - ``croibg_ma`` (suffix convention)
-     - A monitor-normalized rocking integral in radians divided by the CTR acceptance
-       :math:`\Delta\gamma` in radians
-     - Monitor, out-of-plane acceptance
    * - ``F2_hkl``
      - Relative squared structure factor, including the mode's geometric corrections
        and the recorded polarization treatment
@@ -859,9 +862,9 @@ the standard deviation that corresponds to the old stored variance.
 ``absolute_scale/`` record the applicable settings at extraction. Existing
 files can be opened in place. **Use a schema-4-capable reader for new files.**
 An earlier reader can silently apply legacy normalization when it finds
-the unsuffixed ``rois/croibg``. Schema 4 is currently available in the
-development build. Re-reducing historical extractions uses their original
-correction convention.
+the unsuffixed ``rois/croibg``. Schema 4 is written by orGUI versions after
+1.5.0. Re-reducing historical extractions uses their original correction
+convention.
 
 For example, a rate monitor ``ic2`` at 120 counts/s and an exposure of
 2 s give a relative divisor of 240 counts. A calibration of 1000 photons

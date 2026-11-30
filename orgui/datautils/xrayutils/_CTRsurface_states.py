@@ -567,9 +567,11 @@ class _SurfaceStatePlan:
         if index > 0:
             exposed = (self.top_film.name,)
         elif keep:
-            interval = self._intervals[keep-1]
+            # Use the same topmost retained step as above, not the ladder
+            # position: by height they can differ for relaxed interfaces.
+            intervals = {r.interval for r in top}
             protected = {r.owner or "__bulk__" for r in self._protected
-                         if r.interval == interval and r.weight > 0}
+                         if r.interval in intervals and r.weight > 0}
             exposed = tuple(sorted(set(exposed) | protected))
         return _SurfaceHeightState(index, float(height), exposed, inventory,
                                 self._crystal(records))

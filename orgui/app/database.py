@@ -130,11 +130,20 @@ def _reflectivity_curve(roi, source):
                      if "sample_incidence_rad" in profile else alpha)
         exit_angle = np.abs(gamma)
         physical &= (incidence > 0) & (exit_angle > 0)
-        inverse = roi["counters/Pfactor_croi"][()]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            polarization = np.where(
-                np.isfinite(inverse) & (inverse > 0), 1.0 / inverse, np.nan
-            )
+        switch = roi.get(
+            "configuration/orgui/integration_corrections/switches/use_polarization"
+        )
+        if switch is not None and not bool(switch[()]):
+            # Polarization was not divided out of the saved F². Its stored
+            # inverse factor is then not a polarization (0 when none was
+            # accumulated), so the conversion must use no polarization.
+            polarization = 1.0
+        else:
+            inverse = roi["counters/Pfactor_croi"][()]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                polarization = np.where(
+                    np.isfinite(inverse) & (inverse > 0), 1.0 / inverse, np.nan
+                )
     else:
         config = source["configuration"]
         switches = config["orgui/integration_corrections/switches"]

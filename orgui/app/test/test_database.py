@@ -57,6 +57,44 @@ def test_temporary_database_is_open_after_creation(database):
     assert os.path.isfile(database._filepath)
 
 
+def _undeclared_stationary(group, use_polarization, inverse_polarization):
+    """Write a pre-schema-4 calibrated stationary result into ``group``."""
+    profile = group.create_group("ctr_curve_v3/profile")
+    profile["wavelength_angstrom"] = 1.5
+    profile["unitcell_area_angstrom2"] = 30.
+    identity = group.create_group("ctr_curve_v3/identity")
+    identity["scale_convention"] = "total_flux_calibrated"
+    switches = group.create_group(
+        "configuration/orgui/integration_corrections/switches")
+    switches["use_polarization"] = use_polarization
+    angles = group.create_group("sixc_angles")
+    angles.attrs["unit"] = "deg"
+    angles["alpha"] = [1., 2.]
+    angles["gamma"] = [3., 5.]
+    group["counters/F2_hkl"] = [1e4, 2e4]
+    group["counters/F2_hkl_errors"] = [10., 20.]
+    group["counters/Pfactor_croi"] = np.full(2, inverse_polarization)
+    return group
+
+
+def test_stationary_reflectivity_without_polarization(tmp_path):
+    """Polarization off: the stored inverse factor of 0 must not void the curve."""
+    from orgui.app.database import _absolute_f2_source, _reflectivity_curve
+
+    with h5py.File(tmp_path / "stationary.h5", "w") as f:
+        off = _undeclared_stationary(f.create_group("off"), False, 0.)
+        unit = _undeclared_stationary(f.create_group("unit"), True, 1.)
+        assert _absolute_f2_source(off) == off
+        value, error = _reflectivity_curve(off, off)
+        expected, expected_error = _reflectivity_curve(unit, unit)
+        assert np.all(np.isfinite(value)) and np.all(value > 0)
+        np.testing.assert_allclose(value, expected, rtol=1e-14)
+        np.testing.assert_allclose(error, expected_error, rtol=1e-14)
+        # With polarization applied, a zero stored factor stays invalid.
+        on = _undeclared_stationary(f.create_group("on"), True, 0.)
+        assert np.all(np.isnan(_reflectivity_curve(on, on)[0]))
+
+
 @pytest.mark.parametrize("select_counter", [False, True])
 def test_plot_absolute_reflectivity_from_rocking_reduction(database, select_counter):
     """The menu plots calibrated peak reflectivity and its one-sigma error."""
