@@ -903,7 +903,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
         iconSize = qt.QSize(fontMetric.height(), fontMetric.height())
         self.filedialogdir = "."
         self._currentRoInfo = {}
-        self._idx = 0
+        self._idx = None
         self.footprint_action = FOOTPRINT_KEEP
         self.replacement_illumination = None
         self._replacement_beam = None
@@ -1581,7 +1581,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
         #    self.database.add_nxdict(roi1D_info, update_mode='modify', h5path=ro_info['name'] + '/integration')  # noqa: E501
 
         self._currentRoInfo = ro_info
-        self._idx = 0
+        self._idx = None
 
         if ro_info["type"] == "fixed_pixel":
             self.curveSlider.setAxis(ro_info["point_index"], "pixel ROI index")
@@ -1847,6 +1847,13 @@ class RockingPeakIntegrator(qt.QMainWindow):
                 _set_roi_info(roi_info)
                 return
 
+            if not (np.isfinite(pk_pos).all() and np.isfinite(pk_pos_exact).all()):
+                raise ValueError("Interpolation requires finite reference angles")
+            if pk_pos.size < 2 or np.unique(pk_pos).size != pk_pos.size:
+                raise ValueError(
+                    "Interpolation requires at least two distinct reference angles "
+                    "and one window per reference angle"
+                )
             if np.abs(np.amax(pk_pos) - np.amax(pk_pos_exact)) >= pktol:
                 raise ValueError(
                     "peak position mismatch tolerance exceeded at max by %s"
@@ -1963,6 +1970,7 @@ class RockingPeakIntegrator(qt.QMainWindow):
         :raises ValueError:
             If required columns are missing.
         """
+        data = np.atleast_1d(data)
         if data.dtype.names is None or "peakpos" not in data.dtype.names:
             raise ValueError("ROI file does not contain required column peakpos")
 
@@ -2000,53 +2008,32 @@ class RockingPeakIntegrator(qt.QMainWindow):
     #        "id": id(self),
     #    }
 
-    def onToNextAnchor(self):
+    def _anchorRows(self):
         try:
             self._check_ro_present()
-        except Exception:  # non essential: silent
-            return
-        if (
-            self._currentRoInfo
-            and self._currentRoInfo["name"] + "/integration/" in self.database.nxfile
-        ):
-            roi_info = h5todict(
-                self.database.nxfile, self._currentRoInfo["name"] + "/integration/"
-            )
-            anchors_all = []
-            for roikey in roi_info:
-                if roikey.startswith("sig") or roikey.startswith("bg"):
-                    rdict = roi_info[roikey]
-                    anchors = np.nonzero(rdict["anchor"])[0]
-                    anchors_all.append(anchors)
-            anchors_all = np.sort(np.unique(np.concatenate(anchors_all)))
+        except (OSError, ValueError):
+            return np.empty(0, dtype=np.intp)
+        scan = self.database.nxfile[self._currentRoInfo["name"]]
+        bands = scan.get("integration", {})
+        anchors = [
+            np.flatnonzero(band["anchor"][()])
+            for key, band in bands.items() if key.startswith(("sig", "bg"))
+        ]
+        return np.unique(np.concatenate(anchors)) if anchors else np.empty(0, np.intp)
 
-            anchors_next = anchors_all[anchors_all > self._idx]
-            if anchors_next.size > 0:
-                self.plotRoCurve(anchors_next[0])
+    def onToNextAnchor(self):
+        if self._idx is not None:
+            anchors = self._anchorRows()
+            following = anchors[anchors > self._idx]
+            if following.size:
+                self._navigateToRow(following[0])
 
     def onToPreviousAnchor(self):
-        try:
-            self._check_ro_present()
-        except Exception:  # non essential: silent
-            return
-        if (
-            self._currentRoInfo
-            and self._currentRoInfo["name"] + "/integration/" in self.database.nxfile
-        ):
-            roi_info = h5todict(
-                self.database.nxfile, self._currentRoInfo["name"] + "/integration/"
-            )
-            anchors_all = []
-            for roikey in roi_info:
-                if roikey.startswith("sig") or roikey.startswith("bg"):
-                    rdict = roi_info[roikey]
-                    anchors = np.nonzero(rdict["anchor"])[0]
-                    anchors_all.append(anchors)
-            anchors_all = np.sort(np.unique(np.concatenate(anchors_all)))
-
-            anchors_prev = anchors_all[anchors_all < self._idx]
-            if anchors_prev.size > 0:
-                self.plotRoCurve(anchors_prev[-1])
+        if self._idx is not None:
+            anchors = self._anchorRows()
+            previous = anchors[anchors < self._idx]
+            if previous.size:
+                self._navigateToRow(previous[-1])
 
     # def get_anchors(self):
 
@@ -3073,15 +3060,35 @@ class RockingPeakIntegrator(qt.QMainWindow):
         self._refreshReductionCorrectionStatus()
 
     def onSliderValueChanged(self, ddict):
+        self._navigateToRow(ddict["idx"])
+
+    def _navigateToRow(self, idx):
+        previous = self._idx
         try:
-            self.plotRoCurve(ddict["idx"])
-        except Exception:  # non essential: silent
-            try:
-                self._check_ro_present()
-            except Exception:
-                return
+            self.plotRoCurve(idx)
+        except Exception as error:
+            if previous is not None:
+                with qt.QSignalBlocker(self.curveSlider):
+                    self.curveSlider.setIndex(previous)
+                if self._idx != previous:
+                    # Drawing had already replaced part of the old plot.
+                    try:
+                        self.plotRoCurve(previous)
+                    except Exception:
+                        self._idx = None
+                        logger.warning("Could not restore rocking curve %s",
+                                       previous, exc_info=True)
+            logger.warning(
+                "Cannot display rocking curve %s: %s", idx, error, exc_info=True,
+                extra={"show_dialog": True, "title": "Cannot display rocking curve",
+                       "description": ("Select a curve to resume ROI editing."
+                                       if self._idx is None else ""),
+                       "parent": self},
+            )
 
     def onRoiChanged(self, roi):
+        if self._idx is None:
+            return
         try:
             self._check_ro_present()
         except Exception as e:
@@ -3565,14 +3572,13 @@ class RockingPeakIntegrator(qt.QMainWindow):
             title = "Rocking scan at s = {}, HKL = [{:.2f} {:.2f} {:.2f}]".format(
                 s, *hkl
             )  # noqa: E501
+        roi_dict = self.get_roi1D_info(idx)
+        # Curve and band reads can fail independently. Keep the old view until
+        # both are ready, and disallow ROI writes while replacing its widgets.
+        self._idx = None
         self.plotROIselect.setGraphTitle(title)
-        # print('before table clear')
         self.roiwidget.roiTable.clear()
-        # print('after table clear')
-
-        # print('before plot clear')
         self.plotROIselect.clear()
-        # print('after plot clear')
 
         lbl = self.plotROIselect.addCurve(
             ro_curve["axis"],
@@ -3585,58 +3591,31 @@ class RockingPeakIntegrator(qt.QMainWindow):
         )
 
         self.plotROIselect.setActiveCurve(lbl)
-        self._idx = idx
+        minfrom = np.inf
+        maxto = -np.inf
+        table = self.roiwidget.roiTable
+        # Suppress the table's change signal while installing stored anchors.
+        table.isModelSetting = True
+        try:
+            for key, roi_d in roi_dict.items():
+                roi = AnchorROI(
+                    key,
+                    fromdata=roi_d["from"],
+                    todata=roi_d["to"],
+                    type_=str(roi_d["type"]),
+                    anchor=roi_d["anchor"],
+                )
+                minfrom = min(minfrom, roi_d["from"])
+                maxto = max(maxto, roi_d["to"])
+                table.addRoi(roi)
+                table._updateRoiInfo(roi.getID())
+                roi.sigChanged.connect(partial(self.onRoiChanged, key))
+        finally:
+            table.isModelSetting = False
 
         with qt.QSignalBlocker(self.curveSlider):
             self.curveSlider.setIndex(idx)
-
-        roi_dict = self.get_roi1D_info(idx)
-        # with qt.QSignalBlocker(self.anchorROIButton):
-        #    for k in roi_dict:
-        #        dk = roi_dict[k]
-        #        if dk['anchor']:
-        #            self.anchorROIButton.setChecked(True)
-        #            break
-        #    else:
-        #        self.anchorROIButton.setChecked(False)
-
-        minfrom = np.inf
-        maxto = -np.inf
-        for key in roi_dict:
-            if key.startswith("sig"):
-                roi_d = roi_dict[key]
-                roi = AnchorROI(
-                    key,
-                    fromdata=roi_d["from"],
-                    todata=roi_d["to"],
-                    type_=str(roi_d["type"]),
-                    anchor=roi_d["anchor"],
-                )
-                minfrom = min(minfrom, roi_d["from"])
-                maxto = max(maxto, roi_d["to"])
-                self.roiwidget.roiTable.isModelSetting = True  # workaround for a signal loop, which resets anchor status to False  # noqa: E501
-                # took me 2 days to concede, do not try to fix this bug. Workaround is enough  # noqa: E501
-                self.roiwidget.roiTable.addRoi(roi)
-                self.roiwidget.roiTable._updateRoiInfo(roi.getID())
-                roi.sigChanged.connect(partial(self.onRoiChanged, key))
-                self.roiwidget.roiTable.isModelSetting = False
-            elif key.startswith("bg"):  # color?
-                roi_d = roi_dict[key]
-                roi = AnchorROI(
-                    key,
-                    fromdata=roi_d["from"],
-                    todata=roi_d["to"],
-                    type_=str(roi_d["type"]),
-                    anchor=roi_d["anchor"],
-                )
-                minfrom = min(minfrom, roi_d["from"])
-                maxto = max(maxto, roi_d["to"])
-                self.roiwidget.roiTable.isModelSetting = True  # workaround for a signal loop, which resets anchor status to False  # noqa: E501
-                # took me 2 days to concede, do not try to fix this bug. Workaround is enough  # noqa: E501
-                self.roiwidget.roiTable.addRoi(roi)
-                self.roiwidget.roiTable._updateRoiInfo(roi.getID())
-                roi.sigChanged.connect(partial(self.onRoiChanged, key))
-                self.roiwidget.roiTable.isModelSetting = False
+        self._idx = idx
 
         # toDo: set from GUI
         if self.autozoom_checkbox.isChecked():

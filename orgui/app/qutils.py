@@ -529,7 +529,6 @@ class DataRangeSlider(qt.QWidget):
             last = qt.QSlider().maximum()
         else:
             first, last = data[0], data[-1]
-            self.slider.setMaximum(data.size)
 
         self._lineEdit.setFixedWidth(
             self._lineEdit.fontMetrics().boundingRect(f"{last:.5f}").width()
@@ -545,31 +544,30 @@ class DataRangeSlider(qt.QWidget):
 
         self._lineTxt = self._lineEdit.text()
 
-        """0-based index"""
-
         self.firstButton.clicked.connect(self._firstClicked)
         self.previousButton.clicked.connect(self._previousClicked)
         self.nextButton.clicked.connect(self._nextClicked)
         self.lastButton.clicked.connect(self._lastClicked)
         self._lineEdit.editingFinished.connect(self._textChangedSlot)
         self.slider.valueChanged.connect(self._sliderChangedSlot)
+        if data is not None:
+            self.setAxis(data, unit)
 
     def setAxis(self, data, unit=None):
         self._data = np.copy(data)
         first, last = self._data[0], self._data[-1]
-        self.slider.setMaximum(self._data.size - 1)
+        with qt.QSignalBlocker(self.slider):
+            self.slider.setMaximum(self._data.size - 1)
+            self.slider.setValue(0)
 
         self._lineEdit.validator().setData(self._data)
-        txt = self._lineEdit.validator().fixup(first)
-        self._lineEdit.setText(txt)
-        self._lineTxt = self._lineEdit.text()
+        self._lineTxt = f"{first:.5f}"
+        self._lineEdit.setText(self._lineTxt)
 
         if unit is None:
             self._label.setText(f"of {last:.5f}")
         else:
             self._label.setText(f"of {last:.5f} {unit}")
-
-        self._textChangedSlot()
 
     def lineEdit(self):
         """Returns the line edit provided by this widget.
@@ -607,7 +605,7 @@ class DataRangeSlider(qt.QWidget):
         """Select last/highest frame number"""
         if self._data is None:
             return
-        self.setIndex(self.getRange()[1] - 1)
+        self.setIndex(self.getRange()[1])
 
     def _textChangedSlot(self):
         """Select frame number typed in the line edit widget"""
@@ -616,19 +614,7 @@ class DataRangeSlider(qt.QWidget):
         txt = self._lineEdit.text()
         if txt == self._lineTxt:
             return
-        idx = self.getIndex()
-        with qt.QSignalBlocker(self.slider):
-            self.slider.setValue(idx)
-        ddict = {
-            "event": "indexChanged",
-            "oldtxt": self._lineTxt,
-            "newtxt": txt,
-            "idx": idx,
-            "value": self._data[idx],
-            "id": id(self),
-        }
-        self._lineTxt = txt
-        self.sigValueChanged.emit(ddict)
+        self.setValue(txt)
 
     def _sliderChangedSlot(self):
         if self._data is None:
@@ -636,9 +622,7 @@ class DataRangeSlider(qt.QWidget):
         idx = self.slider.value()
         value = self._data[idx]
 
-        txt = self._lineEdit.validator().fixup(value)
-        if txt == self._lineTxt:
-            return
+        txt = f"{value:.5f}"
         self._lineEdit.setText(txt)
         ddict = {
             "event": "indexChanged",
@@ -661,14 +645,13 @@ class DataRangeSlider(qt.QWidget):
     def getIndex(self):
         if self._data is None:
             raise ValueError("Data is not set.")
-        return self._lineEdit.validator().getIndex(self._lineEdit.text())
+        return self.slider.value()
 
     def setValue(self, value):
-        if self._lineEdit.validator().validate(value, 0) == qt.QValidator.Invalid:
-            raise ValueError(f"Invalid value: {value}")
-        txt = self._lineEdit.validator().fixup(value)
-        self._lineEdit.setText(txt)
-        self._textChangedSlot()
+        if self._data is None:
+            self._lineEdit.setText(self._lineEdit.validator().fixup(value))
+            return
+        self.setIndex(self._lineEdit.validator().getIndex(value))
 
     def getValue(self):
         """Return current frame index"""
@@ -693,10 +676,11 @@ class DataRangeSlider(qt.QWidget):
         elif idx > top:
             idx = top
 
-        value = self._data[idx]
-        txt = self._lineEdit.validator().fixup(value)
-        self._lineEdit.setText(txt)
-        self._textChangedSlot()
+        if idx == self.slider.value():
+            # Typing the current coordinate can still require reformatting.
+            self._lineEdit.setText(self._lineTxt)
+        else:
+            self.slider.setValue(idx)
 
 
 class AxisValidator(

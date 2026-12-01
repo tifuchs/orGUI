@@ -435,6 +435,11 @@ windows, or supply one reference per ROI in the imported window table.
 These references place the windows. Measured peak geometry is required to
 publish canonical reflectivity.
 
+The 1D peak editor can reload a single curve's saved signal and background
+windows from a DAT, CSV, or NumPy file at the same reference angle. To
+interpolate windows onto different peak positions, supply at least two
+reference angles in degrees, with one row per distinct angle.
+
 New extractions store the external exit circle in degrees and mark it with
 ``gamma_angle_frame="external"`` on the angle group (``sixc_angles`` or
 ``rois``). The reciprocal-space calculation uses crystal angles. A measured
