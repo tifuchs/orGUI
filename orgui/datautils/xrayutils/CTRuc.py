@@ -52,6 +52,8 @@ import glob
 from .element_data import cov_radii_array, rgb_array
 
 from .CTRutil import (
+    _model_number,
+    _parameter_sort_key,
     special_elementcolors,
     special_onset as _special_onset,
     ParameterType,
@@ -768,25 +770,15 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
     def waterModelToStr(self, showErrors=True):
         param = self.basis
         if (self.errors is not None) and showErrors:
-            err = self.errors
-            l = []  # noqa: E741
-            for t in zip(param, err):
-                [l.append(ti) for ti in t]
-            return (
-                "Water layer  ({:.5f} +- {:.5f})  ({:.5f} +- {:.5f})  ({:.5f} +- {:.5f})  ({:.4f} +- {:.4f})  ({:.4f} +- {:.4f})".format(  # noqa: E501
-                    *tuple(l)
-                )  # noqa: E501
-            )
-        else:
-            return "{:.5f}     {:.5f}     {:.5f}  {:.5f}  {:.5f}".format(*tuple(param))
+            return "Water layer  " + "  ".join(
+                f"({_model_number(v, 5)} +- {_model_number(e, 5)})"
+                for v, e in zip(param, self.errors))
+        return "  ".join(_model_number(v, 5) for v in param)
 
     def latticeRODStr(self):
         a, alpha, _, _ = self.getLatticeParameters()
-        return "return\n{}\n{:.4f} {:.4f} {:.4f} {:.4f} {:.4f} {:.4f}".format(
-            self.type,
-            *a,
-            *np.rad2deg(alpha),
-        )
+        return f"return\n{self.type}\n" + " ".join(
+            _model_number(v, 4) for v in (*a, *np.rad2deg(alpha)))
 
     def parameterStr(self, showErrors=True):
         """Return water-model parameters as plain text.
@@ -1175,7 +1167,7 @@ class UnitCell(Lattice, DomainParticipant):
         self.basis_0[:] = basis_0
         self.dw_increase_constraint = d["dw_increase_constraint"].astype(np.bool_)
         for p in self.parameters:
-            for dkey in sorted(d.get(p, {}).keys()):
+            for dkey in sorted(d.get(p, {}), key=_parameter_sort_key):
                 self.parameters[p].append(Parameter(**d[p][dkey]))
 
         if override_values:
@@ -4465,7 +4457,13 @@ class UnitCell(Lattice, DomainParticipant):
     def atomToStr(self, no, showErrors=True):
         param = self.basis[no][1:]
         name = self.names[no]
-        if self.stacking_translation != (0.0, 0.0, 1.0):
+        digits = (5, 5, 5, 4, 4, 4, 0)
+        with_errors = self.errors is not None and showErrors
+        needs_precision = any(float(f"{v:.{n}f}") != v for v, n in zip(param, digits))
+        if with_errors:
+            needs_precision |= any(float(f"{v:.{n}f}") != v
+                                   for v, n in zip(self.errors[no][1:], digits))
+        if self.stacking_translation != (0.0, 0.0, 1.0) or needs_precision:
             if self.errors is not None and showErrors:
                 values = [f"({value:.17g} +- {error:.17g})"
                           for value, error in zip(param, self.errors[no][1:])]
@@ -4515,7 +4513,8 @@ class UnitCell(Lattice, DomainParticipant):
         s = self._inc_rows_to_text()
         for mat, occu in zip(self.coherentDomainMatrix, self.coherentDomainOccupancy):
             matT = np.vstack((mat[:, :-1], mat[:, -1]))
-            if self.stacking_translation != (0.0, 0.0, 1.0):
+            if (self.stacking_translation != (0.0, 0.0, 1.0)
+                    or any(float(f"{v:.5f}") != v for v in (*matT.flat, occu))):
                 values = " ".join(format(value, ".17g") for value in matT.flat)
                 s += f"Coherent {occu:.17g} {values}\n"
                 continue
@@ -4532,12 +4531,7 @@ class UnitCell(Lattice, DomainParticipant):
 
     def latticeRODStr(self):
         a, alpha, _, _ = self.getLatticeParameters()
-        if self.stacking_translation != (0.0, 0.0, 1.0):
-            return " ".join(format(value, ".17g") for value in
-                            (*a, *np.rad2deg(alpha)))
-        return "{:.4f} {:.4f} {:.4f} {:.4f} {:.4f} {:.4f}".format(
-            *a, *np.rad2deg(alpha)
-        )  # noqa: E501
+        return " ".join(_model_number(v, 4) for v in (*a, *np.rad2deg(alpha)))
 
     def parameterStr(self, showErrors=True):
         """Return atom and layer parameters as plain text.

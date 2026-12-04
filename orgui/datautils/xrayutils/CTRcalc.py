@@ -41,9 +41,8 @@ from pathlib import Path
 from dataclasses import dataclass
 
 # random.seed(45)
-import errno
 
-from .CTRutil import ParameterType, Parameter, next_skip_comment
+from .CTRutil import ParameterType, Parameter, _model_number, _parameter_sort_key, next_skip_comment
 
 from .CTRuc import WaterModel, UnitCell
 from ._CTRdomains import (
@@ -457,6 +456,9 @@ class SXRDCrystal(_IncCrystal):
             d["stack_policy"] = dict(self._stack_policy)
         d["weights_0"] = self.weights_0
         d["_parIdNo"] = self._parIdNo
+        if self._inc_table:
+            d["inc_domain_keys"] = json.dumps(list(self._inc_table))
+            d["inc_domain_fractions"] = self._inc_fractions.copy()
 
         for p in self.parameters:
             d[p] = dict()
@@ -481,6 +483,12 @@ class SXRDCrystal(_IncCrystal):
         self.uc_bulk.clearParameters()
 
     def parametersFromDict(self, d, override_values=True):
+        if "inc_domain_keys" in d:
+            keys = [tuple(key) for key in json.loads(d["inc_domain_keys"])]
+            if keys != list(self._inc_table):
+                raise ValueError("Crystal domain fit settings refer to different targets or ordering")
+            if override_values:
+                self._set_inc_fractions(d["inc_domain_fractions"])
         if "stack_policy" in d:
             policy = self._parse_stack_policy(d["stack_policy"])
             if self._stack_policy is not None and policy != self._stack_policy:
@@ -494,11 +502,16 @@ class SXRDCrystal(_IncCrystal):
 
         for p in self.parameters:
             if p in d:
-                for dkey in sorted(d[p].keys()):
+                for dkey in sorted(d[p], key=_parameter_sort_key):
                     self.parameters[p].append(Parameter(**d[p][dkey]))
 
         for uc in d["unitcells"]:
             self[uc].parametersFromDict(d["unitcells"][uc], override_values)
+        self.fit_metadata_cache = None
+        for par in self.parameters["domain"]:
+            i = int(par.indices[0])
+            if i >= len(self._inc_fractions) or tuple(par.settings["incoherent_domain"]) != tuple(self._inc_table)[i]:
+                raise ValueError("Crystal domain fit target does not match its stored index")
 
         if override_values:
             try:
@@ -517,6 +530,12 @@ class SXRDCrystal(_IncCrystal):
             self._surface_state_plan()._snapshot()
 
     def updateFromParameters(self):
+        if self.parameters["domain"]:
+            fractions = self._inc_fractions.copy()
+            for parameter in self.parameters["domain"]:
+                self._check_inc_coordinate(parameter.value, parameter.limits)
+                fractions[parameter.indices[0]] = parameter.value
+            self._set_inc_fractions(fractions)
         self.weights = np.copy(self.weights_0)
         self.werrors = np.full_like(self.weights, np.nan)
         no_errors = False
@@ -981,6 +1000,8 @@ class SXRDCrystal(_IncCrystal):
 
         prior = keyargs.get("prior", None)
         name = keyargs.get("name", f"{self.name}_weight_{self._parIdNo}")
+        if any(par.name == name for par in self.parameters["domain"]):
+            raise ValueError(f"Duplicate fit parameter name {name!r}")
         limits = keyargs.get("limits", (-np.inf, np.inf))
         initial = keyargs.get("initial", None)
         basis_init = keyargs.get("basis_init", None)
@@ -1007,7 +1028,7 @@ class SXRDCrystal(_IncCrystal):
 
         return par
 
-    def addFitParameter(self, parameter, limits=(-np.inf, np.inf), **keyargs):
+    def addFitParameter(self, parameter=None, limits=None, *, incoherent_domain=None, **keyargs):
         """Add a coupled fit parameter to crystal components.
 
         ``parameter`` maps component names to dictionaries containing
@@ -1036,8 +1057,18 @@ class SXRDCrystal(_IncCrystal):
             The created coupled parameter.
         :rtype: Parameter
         """
+        if incoherent_domain is not None:
+            if parameter is not None:
+                raise ValueError("Choose a crystal domain or component parameter target")
+            return self._add_inc_parameter(incoherent_domain, limits, keyargs)
+        if parameter is None:
+            raise ValueError("A fit parameter target is required")
+        if limits is None:
+            limits = (-np.inf, np.inf)
         prior = keyargs.get("prior", None)
         name = keyargs.get("name", f"{self.name}_par_{self._parIdNo}")
+        if any(par.name == name for par in self.parameters["domain"]):
+            raise ValueError(f"Duplicate fit parameter name {name!r}")
         keyargs["name"] = name
         keyargs["prior"] = prior
 
@@ -1403,7 +1434,7 @@ class SXRDCrystal(_IncCrystal):
             par_names.append(par.name)
 
         for par in self.parameters["domain"]:
-            raise NotImplementedError("Domain fitting not yet implemented")
+            x0.append(float(self._inc_fractions[par.indices[0]]))
             lower.append(par.limits[0])
             higher.append(par.limits[1])
             par_names.append(par.name)
@@ -1504,6 +1535,13 @@ class SXRDCrystal(_IncCrystal):
             self.fit_metadata_cache["par_idx_sortarray"]
         ]  # reorder fitpars, including coupled absolute Wyckoff parameters
         x_ucs = x_r[self.fit_metadata_cache["number_xtalpar"] :]
+        domains = self.parameters["domain"]
+        if domains:
+            offset = self.fit_metadata_cache["number_coupled"] + len(self.parameters["weight"])
+            fractions = self._inc_fractions.copy()
+            for par, value in zip(domains, x_r[offset:]):
+                self._check_inc_coordinate(value, par.limits)
+                fractions[par.indices[0]] = value
         uc_numberpars = self.fit_metadata_cache["uc_numberpars"]
 
         lower = 0
@@ -1522,6 +1560,10 @@ class SXRDCrystal(_IncCrystal):
             idx += 1
 
         self._weights_parvalues = np.copy(self.weights)
+        if domains:
+            self._set_inc_fractions(fractions)
+            for par in domains:
+                par.value = float(fractions[par.indices[0]])
 
     def setLimits(self, lim):
         """fit bounds.
@@ -1557,6 +1599,11 @@ class SXRDCrystal(_IncCrystal):
                     "Upper fit bound of weight pars must be larger than the lower bound."  # noqa: E501
                 )
             par.limits = (x_r[idx][0], x_r[idx][1])
+            idx += 1
+
+        for par in self.parameters["domain"]:
+            self._check_inc_coordinate(par.value, x_r[idx])
+            par.limits = tuple(x_r[idx])
             idx += 1
 
     def setFitErrors(self, errors):
@@ -1597,6 +1644,9 @@ class SXRDCrystal(_IncCrystal):
             self.werrors[par.indices] += par.factors * errors_r[idx]
             par.error = errors_r[idx]
             idx += 1
+        for par in self.parameters["domain"]:
+            par.error = float(errors_r[idx])
+            idx += 1
         self._werrors_parvalues = np.copy(self.werrors)
 
     def getFitErrors(self):
@@ -1625,9 +1675,8 @@ class SXRDCrystal(_IncCrystal):
             par_names.append(par.name)
 
         for par in self.parameters["domain"]:
-            raise NotImplementedError("Domain fitting not yet implemented")
-            # lower.append(par.limits[0]); higher.append(par.limits[1])
-            # par_names.append(par.name)
+            err0.append(par.error)
+            par_names.append(par.name)
 
         # uc_numberpars = []
         p = self.uc_bulk.getFitErrors()
@@ -1945,7 +1994,7 @@ class SXRDCrystal(_IncCrystal):
 
     def _model_to_str(self, showErrors=True, wrapper_config=None):
         self._domain_plan()
-        s = f"E = {self.uc_bulk._E * 1e-3:.5f} keV\n"
+        s = f"E = {_model_number(self.uc_bulk._E / 1000., 5)} keV\n"
         reference = None if self.reference_uc is self.uc_bulk else [
             self.reference_uc.a.tolist(), np.rad2deg(self.reference_uc.alpha).tolist()]
         metadata = {
@@ -1962,9 +2011,9 @@ class SXRDCrystal(_IncCrystal):
         ):
             s += f"# {uc.__class__.__name__} {uc.name}\n"
             if showErrors and self.werrors is not None:
-                s += f"{no:04d} occupancy = {w:.5f} +- {self.werrors[i]:.5f}\n"
+                s += f"{no:04d} occupancy = {_model_number(w, 5)} +- {_model_number(self.werrors[i], 5)}\n"
             else:
-                s += f"{no:04d} occupancy = {w:.5f}\n"
+                s += f"{no:04d} occupancy = {_model_number(w, 5)}\n"
             rows = self._inc_placements.get(uc.name)
             if rows:
                 for matrix, prob, name in zip(rows.incoherentDomainMatrix,

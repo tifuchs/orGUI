@@ -96,3 +96,51 @@ def test_automatic_id_ignores_later_reserved_name():
     restored = CTRcalc.SXRDCrystal.fromStr(source)
     assert restored["first"].incoherentDomainId == ["xtal_domain_1"]
     assert restored["second"].incoherentDomainId == ["xtal_domain_0"]
+
+
+def test_round_trip_retains_fitted_cell_values():
+    """Portable numerical values reproduce fractional coordinates and coherent copies."""
+    patch = _cell("patch")
+    patch.basis[0, 1:4] = [.12345678901234567, .1321648765432, .193000000002]
+    patch.coherentDomainMatrix = [_matrix(shift=(.12345678901234, 0, 0))]
+    patch.coherentDomainOccupancy = [.6789123456789]
+    crystal = CTRcalc.SXRDCrystal(_cell("substrate"), patch)
+    crystal.weights[0] = .718112348912
+    restored = CTRcalc.SXRDCrystal.fromStr(crystal.toStr())
+    assert list(restored["patch"].names) == list(patch.names)
+    np.testing.assert_array_equal(restored["patch"].basis[:, 1:], patch.basis[:, 1:])
+    np.testing.assert_array_equal(restored.weights, crystal.weights)
+    np.testing.assert_array_equal(restored["patch"].coherentDomainMatrix,
+                                  patch.coherentDomainMatrix)
+    np.testing.assert_allclose(restored.F2(*_hkl()), crystal.F2(*_hkl()), rtol=1e-13)
+
+
+def test_domain_fit_coordinates_restart_and_limits(tmp_path):
+    """Conditional fractions survive exhausted upstream mass and numeric key ordering."""
+    patch = _cell("patch")
+    names = [f"state-{i}" for i in range(13)]
+    patch.set_inc_domains([_matrix()] * len(names), [1 / 13] * 13, names=names)
+    crystal = CTRcalc.SXRDCrystal(_cell("substrate"), patch)
+    crystal.set_inc_domain_occupancies(dict.fromkeys(names, 1 / 13))
+    for i, name in enumerate(names[:-1]):
+        crystal.addFitParameter(incoherent_domain=name, name=f"pop-{i}")
+    with pytest.raises(ValueError, match="already"):
+        crystal.addFitParameter(incoherent_domain=names[0])
+    with pytest.raises(ValueError, match="last"):
+        crystal.addFitParameter(incoherent_domain=names[-1])
+    x, lo, hi = crystal.getStartParamAndLimits()
+    x[0], x[1] = 1., .61
+    crystal.setParameters(x)
+    crystal.setLimits(list(zip(lo, hi)))
+    errors = np.arange(len(x)) * .001
+    crystal.setFitErrors(errors)
+    assert list(crystal.incoherentDomainOccupancy.values()) == [1.] + [0.] * 12
+    path = tmp_path / "populations.xpr"
+    crystal.toFile(path, fit_settings=True)
+    restored = CTRcalc.SXRDCrystal.fromFile(path, fit_settings=True)
+    assert list(restored.fitparnames) == list(crystal.fitparnames)
+    np.testing.assert_array_equal(restored.getStartParamAndLimits()[0], x)
+    np.testing.assert_array_equal(restored.getFitErrors(), errors)
+    x[0] = .3
+    restored.setParameters(x)
+    assert restored.incoherentDomainOccupancy[(names[1],)] == pytest.approx(.7 * .61)

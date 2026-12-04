@@ -44,6 +44,17 @@ from abc import ABC
 from . import _xraydb_compat
 
 
+def _parameter_sort_key(key):
+    ordinal, _, name = key.partition("_")
+    return (0, int(ordinal), name) if ordinal.isdecimal() else (1, 0, key)
+
+
+def _model_number(value, digits):
+    """Keep legacy display precision whenever it preserves the numeric value."""
+    short = f"{value:.{digits}f}"
+    return short if float(short) == value else format(value, ".17g")
+
+
 special_elementcolors = {"Pt2+": (1.0, 0.75, 0.0), "Pt4+": (0.0, 0.0, 1.0)}
 
 special_formfactors = OrderedDict()
@@ -138,7 +149,7 @@ class LinearFitFunctions(ABC):
 
         self.basis_0 = d["basis_0"].astype(np.float64)
         for p in self.parameters:
-            for dkey in sorted(d[p].keys()):
+            for dkey in sorted(d[p], key=_parameter_sort_key):
                 self.parameters[p].append(Parameter(**d[p][dkey]))
 
         if override_values:

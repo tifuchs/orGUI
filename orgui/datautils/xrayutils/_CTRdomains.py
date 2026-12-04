@@ -11,6 +11,8 @@ import re
 
 import numpy as np
 
+from .CTRutil import Parameter, ParameterType
+
 
 def _canonical(names):
     if isinstance(names, str):
@@ -332,6 +334,7 @@ class _IncCrystal:
         self._inc_placements = {}
         self._selected_placements = {}
         self._inc_table = {}
+        self._inc_fractions = np.array([], dtype=float)
         self._inc_next_id = 0
         self._inc_eval_cache = None
         self._inc_bulk_key = None
@@ -403,7 +406,65 @@ class _IncCrystal:
         if self.parameters["domain"] and tuple(table) != tuple(self._inc_table):
             raise ValueError("Clear domain fits before replacing or reordering their targets")
         _DomainPlan(self, table)
+        probabilities = list(table.values())
+        fractions = []
+        for i, value in enumerate(probabilities[:-1]):
+            remaining = math.fsum(probabilities[i:])
+            fractions.append(value / remaining if remaining else 0.)
+        for par in self.parameters["domain"]:
+            i = int(par.indices[0])
+            if not math.fsum(probabilities[i:]):
+                fractions[i] = float(par.value)
+            self._check_inc_coordinate(fractions[i], par.limits)
         self._inc_table = table
+        self._inc_fractions = np.array(fractions)
+        for par in self.parameters["domain"]:
+            par.value = float(self._inc_fractions[par.indices[0]])
+
+    @staticmethod
+    def _check_inc_coordinate(value, limits):
+        lo, hi = limits
+        if not (0. <= lo <= hi <= 1. and lo <= value <= hi):
+            raise ValueError("Incoherent domain fractions and limits must satisfy 0 <= lower <= value <= upper <= 1")
+
+    def _set_inc_fractions(self, fractions):
+        fractions = np.asarray(fractions, dtype=float)
+        if (fractions.shape != (max(0, len(self._inc_table)-1),)
+                or not np.isfinite(fractions).all() or np.any((fractions < 0) | (fractions > 1))):
+            raise ValueError("Invalid incoherent conditional fractions")
+        self._inc_fractions = fractions.copy()
+        remaining = 1.
+        for i, key in enumerate(self._inc_table):
+            value = remaining * fractions[i] if i < len(fractions) else remaining
+            self._inc_table[key] = float(value)
+            remaining -= value
+
+    def _add_inc_parameter(self, target, limits, options):
+        self._domain_plan()
+        key = _canonical(target)
+        if key not in self._inc_table:
+            raise KeyError(key)
+        index = list(self._inc_table).index(key)
+        if index == len(self._inc_table)-1:
+            raise ValueError("The last crystal domain receives the remaining population")
+        if any(int(p.indices[0]) == index for p in self.parameters["domain"]):
+            raise ValueError(f"Domain {key!r} already has a fit target")
+        name = options.get("name", f"{self.name}_par_{self._parIdNo}")
+        if name in self.fitparnames:
+            raise ValueError(f"Duplicate fit parameter name {name!r}")
+        limits = (0., 1.) if limits is None else tuple(limits)
+        value = float(options.get("initial", self._inc_fractions[index]))
+        self._check_inc_coordinate(value, limits)
+        options = dict(options, incoherent_domain=key, name=name)
+        par = Parameter(name, [index], ParameterType.ABSOLUTE, limits, options.get("prior"),
+                        options, value=value)
+        fractions = self._inc_fractions.copy()
+        fractions[index] = value
+        self._set_inc_fractions(fractions)
+        self.parameters["domain"].append(par)
+        self._parIdNo += 1
+        self.fit_metadata_cache = None
+        return par
 
     def _has_inc_domains(self):
         return bool(self._inc_table or self._inc_placements or any(
