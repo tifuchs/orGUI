@@ -4,7 +4,10 @@ from dataclasses import dataclass
 from itertools import product
 from types import MappingProxyType
 import copy
+import base64
+import json
 import math
+import re
 
 import numpy as np
 
@@ -80,6 +83,129 @@ class DomainParticipant:
         matrix, scale = self.incoherentDomainMatrix[i], self.incoherentDomainAmplitudeScale[i]
         self._init_inc_domains()
         self._inc_motif = (matrix.copy(), scale)
+
+    def _inc_rows_to_text(self):
+        if not self.incoherentDomainId and not self.incoherentDomainMatrix:
+            return ""
+        mats, pops, names, scales = _check_rows(
+            self.incoherentDomainMatrix, self.incoherentDomainOccupancy,
+            self.incoherentDomainId, self.incoherentDomainAmplitudeScale)
+        return "".join(_domain_line("Incoherent", matrix, prob, name, scale=scale)
+                       for matrix, prob, name, scale in zip(mats, pops, names, scales))
+
+
+def _domain_line(keyword, matrix, weight, name, *, scale=1., pivot=None):
+    values = [weight, *matrix[:, :3].flat, *matrix[:, 3]]
+    row = keyword + " " + " ".join(format(x, ".17g") for x in values)
+    row += " id=" + json.dumps(name, ensure_ascii=True)
+    if scale != 1.:
+        row += f" scale={scale:.17g}"
+    if pivot is not None:
+        row += " pivot=" + ",".join(format(x, ".17g") for x in pivot)
+    return row + "\n"
+
+
+def _parse_domain_line(line):
+    keyword, rest = line.strip().split(None, 1)
+    numbers, options = [], {}
+    decoder = json.JSONDecoder()
+    while rest:
+        rest = rest.lstrip()
+        if not rest or rest.startswith("//"):
+            break
+        option = re.match(r"(id|scale|pivot)=", rest)
+        if option:
+            key = option[1]
+            if key in options:
+                raise ValueError(f"Duplicate {key} in domain row")
+            rest = rest[option.end():]
+            if key == "id" and rest.startswith('"'):
+                value, end = decoder.raw_decode(rest)
+                if rest[end:] and not rest[end:].startswith("//") and not rest[end].isspace():
+                    raise ValueError("Expected whitespace after quoted domain name")
+                rest = rest[end:]
+            else:
+                match = re.match(r"\S+", rest)
+                if not match:
+                    raise ValueError(f"Empty domain {key}")
+                value, rest = match[0], rest[match.end():]
+            options[key] = value
+        else:
+            match = re.match(r"\S+", rest)
+            numbers.append(float(match[0]))
+            rest = rest[match.end():]
+    if len(numbers) not in (10, 13):
+        raise ValueError("Incoherent rows require a probability, nine matrix entries and optional translation")
+    m = np.column_stack((np.reshape(numbers[1:10], (3, 3)), numbers[10:] or [0.]*3))
+    name = options.get("id")
+    if name is not None and not name:
+        raise ValueError("Empty domain name")
+    if keyword == "Incoherent" and "pivot" in options or keyword == "IncoherentComponent" and "scale" in options:
+        raise ValueError(f"Invalid {keyword} row options")
+    return m, numbers[0], name, float(options.get("scale", 1.)), np.fromstring(
+        options.get("pivot", "0,0,0"), sep=",")
+
+
+def _domain_keyword(line):
+    first = line.lstrip().split(None, 1)
+    return first[0] if first and first[0] in ("Incoherent", "IncoherentComponent") else None
+
+
+def _name_domain_lines(text, allocate):
+    lines = text.splitlines()
+    records = [(i, _domain_keyword(line), _parse_domain_line(line))
+               for i, line in enumerate(lines) if _domain_keyword(line) is not None]
+    reserved = {record[2] for _, _, record in records if record[2] is not None}
+    for i, keyword, (matrix, prob, name, scale, pivot) in records:
+        if name is None:
+            if allocate is None:
+                raise ValueError("An unlabelled domain requires the destination crystal")
+            name = allocate()
+            while name in reserved:
+                name = allocate()
+            reserved.add(name)
+        lines[i] = _domain_line(keyword, matrix, prob, name, scale=scale,
+                                pivot=pivot if keyword == "IncoherentComponent" else None).rstrip()
+    return "\n".join(lines) + "\n"
+
+
+def _local_domain_rows(text, crystal):
+    if "Incoherent" not in text:
+        return text, []
+    text = _name_domain_lines(text, crystal.newIncoherentDomainId if crystal is not None else None)
+    rows, body = [], []
+    for line in text.splitlines():
+        if _domain_keyword(line) == "Incoherent":
+            rows.append(_parse_domain_line(line))
+        else:
+            body.append(line)
+    return "\n".join(body) + "\n", rows
+
+
+def _attach_local_rows(owner, rows):
+    if rows:
+        mats, pops, names, scales, _ = zip(*rows)
+        owner.set_inc_domains(mats, pops, names=names, amplitude_scales=scales)
+    return owner
+
+
+def _json_default(value):
+    if isinstance(value, np.ndarray) and not value.dtype.hasobject:
+        return {"__ctr_array__": base64.b64encode(value.tobytes()).decode("ascii"),
+                "shape": value.shape, "dtype": value.dtype.str}
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"Unsupported persisted model value {type(value).__name__}")
+
+
+def _json_object(obj):
+    if "__ctr_array__" in obj:
+        dtype = np.dtype(obj["dtype"])
+        if dtype.hasobject:
+            raise ValueError("Invalid object-array payload")
+        data = base64.b64decode(obj["__ctr_array__"], validate=True)
+        return np.frombuffer(data, dtype=dtype).reshape(obj["shape"]).copy()
+    return obj
 
 
 @dataclass

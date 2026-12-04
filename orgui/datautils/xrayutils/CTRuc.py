@@ -37,7 +37,7 @@ import warnings
 import random
 import math
 import copy
-from ._CTRdomains import DomainParticipant
+from ._CTRdomains import DomainParticipant, _attach_local_rows, _local_domain_rows
 import dataclasses
 from scipy.ndimage import gaussian_filter1d
 import os
@@ -813,6 +813,8 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
             f.write(st)
 
     def toRODStr(self):
+        if self.incoherentDomainId:
+            raise ValueError("ROD text cannot represent incoherent water domains")
         return (
             self.latticeRODStr() + "\n" + self.parameterStrRod()
             + self._settings_text()
@@ -829,7 +831,7 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
         :rtype: str
         """
         return (
-            self.latticeRODStr()
+            self._inc_rows_to_text() + self.latticeRODStr()
             + "\n"
             + WaterModel.parameterOrder
             + "\n"
@@ -861,7 +863,8 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
             return WaterModel.fromStr(f.read().strip().removeprefix("return\n"))
 
     @staticmethod
-    def fromStr(string):
+    def fromStr(string, *, crystal=None):
+        string, rows = _local_domain_rows(string, crystal)
         with util.StringIO(string) as f:
             # next_skip_comment(f) # return line
             nline = next_skip_comment(f).split()
@@ -900,7 +903,7 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
         uc._read_settings_text(string, watertype)
         uc.errors = errors
         uc.basis_0 = np.copy(uc.basis)
-        return uc
+        return _attach_local_rows(uc, rows)
 
 
 class UnitCell(Lattice, DomainParticipant):
@@ -4509,7 +4512,7 @@ class UnitCell(Lattice, DomainParticipant):
         ).rstrip()
 
     def domainsToStr(self):
-        s = ""
+        s = self._inc_rows_to_text()
         for mat, occu in zip(self.coherentDomainMatrix, self.coherentDomainOccupancy):
             matT = np.vstack((mat[:, :-1], mat[:, -1]))
             if self.stacking_translation != (0.0, 0.0, 1.0):
@@ -4586,6 +4589,8 @@ class UnitCell(Lattice, DomainParticipant):
             f.write(st)
 
     def toRODStr(self):
+        if self.incoherentDomainId:
+            raise ValueError("ROD text cannot represent incoherent unit-cell domains")
         return (
             "return\n"
             + self.domainsToStr()
@@ -4798,7 +4803,13 @@ class UnitCell(Lattice, DomainParticipant):
             return uc  # no atoms
 
     @classmethod
-    def fromStr(cls, string):
+    def fromStr(cls, string, *, crystal=None):
+        """Read a unit-cell block, allocating unlabelled states on its destination crystal."""
+        string, rows = _local_domain_rows(string, crystal)
+        return _attach_local_rows(cls._from_coherent_str(string), rows)
+
+    @classmethod
+    def _from_coherent_str(cls, string):
         xprfile = False
         with util.StringIO(string) as f:
             line = next_skip_comment(f).split()

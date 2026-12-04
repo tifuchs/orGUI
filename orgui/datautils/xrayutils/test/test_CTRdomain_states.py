@@ -65,3 +65,34 @@ def test_placed_rotation_and_pivot_on_two_occurrences():
     np.testing.assert_allclose(crystal.F(*hkl, domain_id=b), expected)
     np.testing.assert_allclose(crystal.F(*hkl, domain_id=a), before.total)
     np.testing.assert_allclose(crystal.F2(*hkl), .2*abs(before.total)**2 + .8*abs(expected)**2)
+
+
+@pytest.mark.parametrize("suffix", [".xtal", ".xpr"])
+def test_portable_local_placement_and_reference(tmp_path, suffix):
+    """Local and occurrence-level records retain independent names and frames."""
+    cell = _cell("patch")
+    crystal = CTRcalc.SXRDCrystal(_cell("substrate"), cell, atten=.045)
+    name = 'A # // BottomUnitCell "rot"'
+    cell.set_inc_domains([_matrix(), _matrix(shift=(.1, .25, .4))], [.4, .6],
+                         names=[name, "01"], amplitude_scales=[1, .3])
+    crystal.set_component_inc_domains("patch", [_matrix(), _matrix(shift=(.2, 0, 0))],
+                                      [.4, .6], names=[name, "01"])
+    crystal.set_inc_domain_occupancies({name: .22, "01": .78})
+    path = tmp_path / ("model" + suffix)
+    crystal.toFile(path)
+    restored = CTRcalc.SXRDCrystal.fromFile(path)
+    assert restored.atten == .045
+    assert restored["patch"].incoherentDomainId == [name, "01"]
+    assert restored.incoherentDomainOccupancy == {(name,): .22, ("01",): .78}
+    np.testing.assert_allclose(restored.F2(*_hkl()), crystal.F2(*_hkl()), rtol=1e-8)
+
+
+def test_automatic_id_ignores_later_reserved_name():
+    """File-wide allocation skips later explicit names before parsing nested cells."""
+    x, y = _cell("first"), _cell("second")
+    x.set_inc_domains([_matrix()], [1.], names=["replace_me"])
+    y.set_inc_domains([_matrix()], [1.], names=["xtal_domain_0"])
+    source = CTRcalc.SXRDCrystal(_cell("bulk"), x, y).toStr().replace(' id="replace_me"', '')
+    restored = CTRcalc.SXRDCrystal.fromStr(source)
+    assert restored["first"].incoherentDomainId == ["xtal_domain_1"]
+    assert restored["second"].incoherentDomainId == ["xtal_domain_0"]

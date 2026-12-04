@@ -33,6 +33,11 @@ from .. import util
 import warnings
 import os
 import json
+import hashlib
+import re
+import tempfile
+from itertools import count
+from pathlib import Path
 from dataclasses import dataclass
 
 # random.seed(45)
@@ -41,7 +46,10 @@ import errno
 from .CTRutil import ParameterType, Parameter, next_skip_comment
 
 from .CTRuc import WaterModel, UnitCell
-from ._CTRdomains import _IncCrystal, DomainEvent  # noqa: F401
+from ._CTRdomains import (
+    _IncCrystal, DomainEvent, _domain_keyword, _domain_line, _json_default,
+    _json_object, _name_domain_lines, _parse_domain_line,
+)
 from .CTRfilm import (
     EpitaxyInterface, Film, FiniteFilmBoundary, PoissonSurface, RoughSurface,
     SkellamSurface,
@@ -1911,6 +1919,8 @@ class SXRDCrystal(_IncCrystal):
         return result.reshape(alpha_array.shape)
 
     def toRODStr(self):
+        if self._has_inc_domains():
+            raise ValueError("ROD text cannot represent incoherent domain ensembles")
         if self._has_height_boundary():
             self._surface_state_plan()._snapshot()
         s = f"E = {self.uc_bulk._E * 1e-3:.5f} keV\n"
@@ -1931,7 +1941,19 @@ class SXRDCrystal(_IncCrystal):
             Plain-text crystal representation.
         :rtype: str
         """
+        return self._model_to_str(showErrors)
+
+    def _model_to_str(self, showErrors=True, wrapper_config=None):
+        self._domain_plan()
         s = f"E = {self.uc_bulk._E * 1e-3:.5f} keV\n"
+        reference = None if self.reference_uc is self.uc_bulk else [
+            self.reference_uc.a.tolist(), np.rad2deg(self.reference_uc.alpha).tolist()]
+        metadata = {
+            "version": 1, "attenuation": float(self.atten), "reference": reference,
+            "rotation": self.reference_rotation.tolist(), "wrapper": wrapper_config,
+            "occupancies": [[list(k), p] for k, p in self._inc_table.items()],
+        }
+        s += "// CTRModel " + json.dumps(metadata, default=_json_default) + "\n"
         if self._stack_policy is not None:
             self.apply_stacking()
             s += "// StackPolicy " + json.dumps(self._stack_policy) + "\n"
@@ -1943,13 +1965,32 @@ class SXRDCrystal(_IncCrystal):
                 s += f"{no:04d} occupancy = {w:.5f} +- {self.werrors[i]:.5f}\n"
             else:
                 s += f"{no:04d} occupancy = {w:.5f}\n"
+            rows = self._inc_placements.get(uc.name)
+            if rows:
+                for matrix, prob, name in zip(rows.incoherentDomainMatrix,
+                                              rows.incoherentDomainOccupancy, rows.incoherentDomainId):
+                    s += _domain_line("IncoherentComponent", matrix, prob, name, pivot=rows.pivot)
             s += uc.toStr(showErrors=showErrors) + "\n"
 
         s += "# UnitCell bulk\n" + self.uc_bulk.toStr(showErrors=showErrors)
         return s
 
     @staticmethod
-    def fromStr(string, atten=0.01):
+    def fromStr(string, atten=None, *, forward_model=False):
+        """Read a crystal or restore its recorded wrapper with forward_model=True."""
+        records = [line[len("// CTRModel "):] for line in string.splitlines()
+                   if line.startswith("// CTRModel ")]
+        if len(records) > 1:
+            raise ValueError("Duplicate CTR model metadata")
+        metadata = json.loads(records[0], object_hook=_json_object) if records else {}
+        if records and metadata.get("version") != 1:
+            raise ValueError("Unsupported CTR model version")
+        if atten is None:
+            atten = metadata.get("attenuation", .01)
+        if "Incoherent" in string:
+            seq = count()
+            string = _name_domain_lines(string, lambda: f"xtal_domain_{next(seq)}")
+        placements = []
         policies = [line.strip()[len("// StackPolicy"):].strip()
                     for line in string.splitlines()
                     if line.strip().startswith("// StackPolicy")]
@@ -1972,24 +2013,21 @@ class SXRDCrystal(_IncCrystal):
         E = float(Estr) * 1e3
         string = strio.read()
         errors = False
-        splstring = string.split("#")
+        splstring = re.split(r"(?m)^[ \t]*#[ \t]*", string)
         unitCells = splstring[1:]
-        for i in range(
-            len(splstring) - 1, 0, -1
-        ):  # ugly fix for commenting of line with #
-            lineprefix = splstring[i - 1][
-                splstring[i - 1].rfind("\n") :
-            ]  # get contents of line before '#'
-            if "//" in lineprefix:
-                del unitCells[
-                    i - 1
-                ]  # index of unitCells is already shifted by 1 in "unitCells = splstring[1:]"  # noqa: E501
 
         for ucstr in unitCells[:-1]:
             strio = util.StringIO(ucstr)
             line1 = next_skip_comment(strio)
             classname, name = line1.split(maxsplit=1)
             name = name.strip()
+            body = strio.read().splitlines()
+            placement_rows = [_parse_domain_line(line) for line in body
+                              if _domain_keyword(line) == "IncoherentComponent"]
+            if placement_rows:
+                placements.append((name, placement_rows))
+                body = [line for line in body if _domain_keyword(line) != "IncoherentComponent"]
+            strio = util.StringIO("\n".join(body))
             line2 = next_skip_comment(strio).split()
             uc_stacking.append(int(line2[0]))
             if "+-" in line2:
@@ -2029,10 +2067,29 @@ class SXRDCrystal(_IncCrystal):
         xtal.weights_0 = np.copy(weights)
         xtal.werrors = np.array(werrors) if errors else None
         xtal._stack_policy = policy
+        ref = metadata.get("reference")
+        if records:
+            xtal.setGlobalReferenceUnitCell(uc_bulk if ref is None else UnitCell(*ref),
+                                            metadata["rotation"])
+        for target, rows in placements:
+            mats, probs, names, _, pivots = zip(*rows)
+            if any(not np.array_equal(p, pivots[0]) for p in pivots):
+                raise ValueError("All placement rows on one component require the same pivot")
+            xtal.set_component_inc_domains(target, mats, probs, names=names, pivot_ref_frac=pivots[0])
+        if metadata.get("occupancies"):
+            entries = metadata["occupancies"]
+            table = {tuple(key): value for key, value in entries}
+            if len(table) != len(entries):
+                raise ValueError("Duplicate persisted crystal population")
+            xtal.set_inc_domain_occupancies(table)
+        xtal._domain_plan()
         if policy is not None:
             xtal.apply_stacking()
         if xtal._has_height_boundary():
             xtal._surface_state_plan()._snapshot()
+        if forward_model and metadata.get("wrapper") is not None:
+            from .CTRincoherent import create_incoherent_model_from_config
+            return create_incoherent_model_from_config(xtal, metadata["wrapper"])
         return xtal
 
     def __getitem__(self, uc_name_or_index):
@@ -2140,71 +2197,98 @@ class SXRDCrystal(_IncCrystal):
     def _ipython_key_completions_(self):
         return self.getUcNames()
 
-    def toFile(self, filename):
-        """Write a plain-text ``.xtal`` or ``.xpr`` model.
+    def toFile(self, filename, *, fit_settings=False):
+        """Write a crystal in .xtal/.xpr format and optionally its fit companion."""
+        return self._model_to_file(filename, fit_settings=fit_settings)
 
-        ``.xtal`` files store fitted values without propagated errors.
-        ``.xpr`` files additionally store propagated errors for weights,
-        CTRfilm parameters, and atom parameters.
-
-        :param str filename:
-            Output path ending in ``.xtal`` or ``.xpr``.
-        :raises ValueError:
-            If the filename has another extension.
-        """
-        extension = os.path.splitext(filename)[1].lower()
-        if extension not in (".xtal", ".xpr"):
+    def _model_to_file(self, filename, *, fit_settings, wrapper=None):
+        path = Path(filename)
+        ext = path.suffix.lower()
+        if ext not in (".xtal", ".xpr"):
             raise ValueError("CTR model filename must end in .xtal or .xpr")
-        with open(filename, "w") as f:
-            f.write(self.toStr(showErrors=extension == ".xpr"))
+        config = wrapper.to_config() if wrapper is not None else None
+        text = self._model_to_str(ext == ".xpr", config)
+        temporary = []
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+                temporary.append(Path(staged.name))
+                staged.write(text.encode("utf-8"))
+            if fit_settings:
+                import shutil
+                import h5py
+                companion = path.with_suffix(".h5")
+                state = self if wrapper is None else wrapper
+                payload = json.dumps(state.parametersToDict(), default=_json_default)
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as other:
+                    temporary.append(Path(other.name))
+                if companion.exists():
+                    shutil.copyfile(companion, temporary[1])
+                with h5py.File(temporary[1], "a" if companion.exists() else "w") as h5:
+                    if "ctr_model_fit" in h5:
+                        del h5["ctr_model_fit"]
+                    group = h5.create_group("ctr_model_fit")
+                    group.attrs["version"] = 1
+                    group.attrs["sha256"] = digest
+                    group.create_dataset("parameters", data=payload, dtype=h5py.string_dtype("utf-8"))
+                os.replace(temporary[1], companion)
+            os.replace(temporary[0], path)
+        finally:
+            for staged in temporary:
+                staged.unlink(missing_ok=True)
 
     def toRODFile(self, filename):
+        """Write a crystal in the coherent ROD format."""
+        text = self.toRODStr()
         with open(filename, "w") as f:
-            f.write(self.toRODStr())
+            f.write(text)
 
     @staticmethod
-    def fromFile(filename):
-        """Read a plain-text ``.xtal`` or ``.xpr`` crystal model.
-
-        Values and propagated errors are reconstructed from the text. Fit
-        parameter definitions remain in the optional companion ``.h5`` file
-        used by the existing fitting workflow.
-
-        :param str filename:
-            Model path, or basename for automatic ``.xpr``/``.xtal`` lookup.
-        :returns:
-            Reconstructed crystal model.
-        :rtype: SXRDCrystal
-        """
-        f, ext = os.path.splitext(filename)
-        if ext == "":
-            for fext in [".xpr", ".xtal"]:
-                if os.path.isfile(filename + fext):
-                    with open(filename + fext) as f:
-                        fstr = f.read()
-                    xtal = SXRDCrystal.fromStr(fstr)
-                    xtal.name = os.path.basename(filename + fext)
+    def fromFile(filename, *, forward_model=False, fit_settings=None):
+        """Read an explicit model or basename, optionally restoring wrapper and fit state."""
+        path = Path(filename)
+        basename = not path.suffix
+        if basename:
+            for ext in (".xpr", ".xtal"):
+                candidate = path.with_suffix(ext)
+                if candidate.is_file():
+                    path = candidate
                     break
             else:
-                raise FileNotFoundError(
-                    errno.ENOENT, os.strerror(errno.ENOENT), filename
-                )
-            if os.path.isfile(filename + ".h5"):
-                try:
+                raise FileNotFoundError(f"No .xpr or .xtal model for {filename}")
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            text = path.read_text()
+        model = SXRDCrystal.fromStr(text, forward_model=forward_model)
+        crystal = getattr(model, "coherent_model", model)
+        crystal.name = path.name
+        companion = path.with_suffix(".h5")
+        if fit_settings is False or (fit_settings is None and (not basename or not companion.exists())):
+            return model
+        try:
+            import h5py
+            with h5py.File(companion, "r") as h5:
+                if "ctr_model_fit" in h5:
+                    group = h5["ctr_model_fit"]
+                    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    if group.attrs["version"] != 1 or group.attrs["sha256"] != digest:
+                        raise ValueError(f"Stale or unsupported CTR fit companion: {companion}")
+                    state = json.loads(group["parameters"].asstr()[()], object_hook=_json_object)
+                else:
                     from silx.io import dictdump
-
-                    fitdict = dictdump.h5todict(filename + ".h5")
-                    xtal.parametersFromDict(fitdict)
-                except Exception as e:
-                    warnings.warn(
-                        f"Fitsettings for SXRDCrystal {os.path.basename(filename)} seem to exist, but cannot be read: {e}"  # noqa: E501
-                    )
-        else:
-            with open(filename) as f:
-                fstr = f.read()
-            xtal = SXRDCrystal.fromStr(fstr)
-            xtal.name = os.path.basename(filename)
-        return xtal
+                    state = dictdump.h5todict(str(companion))
+            if model is crystal:
+                crystal.parametersFromDict(state.get("coherent", state))
+            elif "coherent" in state:
+                model.parametersFromDict(state)
+            else:
+                crystal.parametersFromDict(state)
+        except Exception as exc:
+            if fit_settings is not None or isinstance(exc, ValueError) and "Stale or unsupported" in str(exc):
+                raise
+            warnings.warn(f"Fit settings for {path.name} could not be loaded: {exc}")
+        return model
 
     def __repr__(self):
         return self.toStr()
