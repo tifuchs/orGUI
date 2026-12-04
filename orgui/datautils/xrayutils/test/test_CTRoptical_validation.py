@@ -1,0 +1,100 @@
+"""Independent zero-edit and fully disordered controls for optical-window checks."""
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+from .. import CTRoptics
+from ..CTRdwba import _amplitude_prefactor
+from ..CTRfilm import Film
+from ..CTRopticalfit import OpticalProfileModel
+from ..CTRplotutil import CTRCollection
+from .._CTRoptical_validation import _planar_contrast, _prepare
+from .test_CTRdomain_integration import _material, _stack, _wrapper
+from .test_CTRopt_dwba import _ctr
+
+
+def _measurement(crystal):
+    rod = _ctr(crystal, l_values=[0.065, 0.01, 0.032], records=False)
+    return CTRCollection([rod])
+
+
+@pytest.mark.parametrize("policy", ["single", "shared", "state_specific"])
+def test_zero_edits_agree_with_native_full_model(policy):
+    source = (
+        _stack([Film(_material(0), width_layers=4, name="film")])
+        if policy == "single"
+        else _wrapper(0.37)
+    )
+    crystal = source
+    if policy != "single":
+        source.optical_reference = policy
+        crystal = source.coherent_model
+    rods = _measurement(crystal)
+    model = OpticalProfileModel.from_model(source)
+    result = model.validate_dwba(source, rods, sigma_limit=1e6)
+    (check,) = result.rods
+    expected = source.dwba.evaluate(0, 0, rods[0].l).reflectivity
+    assert_allclose(check.dwba, expected, rtol=1e-8, atol=1e-14)
+    assert_allclose(result.selected_measurements()[0].l, rods[0].l)
+
+
+def test_edited_disordered_crystal_contains_only_total_optical_reflection():
+    crystal = _stack([Film(_material(0), width_layers=4, name="film")])
+    crystal.uc_bulk.crystallinity = 0.0
+    crystal["film"].unitcell.crystallinity = 0.0
+    model = OpticalProfileModel.from_model(crystal)
+    rods = _measurement(crystal)
+    (base,) = model.validate_dwba(crystal, rods).rods
+    model.add_layer(
+        "cap",
+        anchor="surface",
+        material="film",
+        thickness=7.0,
+        electron_density=0.2,
+        roughness=0.7,
+    )
+    (edited,) = model.validate_dwba(crystal, rods).rods
+    assert_allclose(edited.dwba, edited.optical, rtol=2e-10, atol=1e-14)
+    assert np.any(abs(edited.optical - base.optical) > 1e-6)
+    crystal["film"].unitcell.crystallinity = 1.0
+    with pytest.raises(ValueError, match="original fitted"):
+        model.validate_dwba(crystal, rods)
+
+
+@pytest.mark.parametrize("pol", ["s", "p"])
+def test_signed_planar_response_matches_perturbed_slab_amplitude(pol):
+    """The shared state-minus-mean term has the correct sign and scale."""
+    crystal = _stack([Film(_material(0), width_layers=4, name="film")])
+    profile = crystal.dwba._atomic_model_snapshot()[2]
+    angles = np.array([0.003, 0.007, 0.013])
+    prep = _prepare(crystal, profile, angles, pol)
+    difference = np.zeros_like(profile.values[:, 1:])
+    difference[-2] = -1e-4 * profile.values[-2, 1:]
+    edited = profile.values.copy()
+    edited[:, 1:] += difference
+
+    def reflection(values):
+        return CTRoptics.solve_electric_field(
+            values, 10000.0, angles, pol, boundaries=profile.boundaries
+        ).r_S
+
+    direct = reflection(edited) - reflection(profile.values)
+    linear = _amplitude_prefactor(prep) * _planar_contrast(
+        crystal.dwba, prep, difference
+    )
+    assert_allclose(linear, direct, rtol=1e-5, atol=1e-14)
+
+
+def test_window_stops_at_first_failed_l_even_for_out_of_order_measurements():
+    crystal = _stack([Film(_material(0), width_layers=4, name="film")])
+    model = OpticalProfileModel.from_model(crystal)
+    rods = _measurement(crystal)
+    # Supply relative experimental precision so that the first and last
+    # points by L pass individually but the middle point fails.
+    (initial,) = model.validate_dwba(crystal, rods).rods
+    residual = abs(initial.optical - initial.dwba)
+    rods[0].err = residual / np.array([0.1, 0.1, 2.0])
+    check = model.validate_dwba(crystal, rods, sigma_limit=1.0)
+    np.testing.assert_array_equal(check.rods[0].accepted, [False, True, False])
+    assert_allclose(check.selected_measurements()[0].l, [rods[0].l[1]])

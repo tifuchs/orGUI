@@ -41,6 +41,7 @@ from .. import util
 
 from .CTRcalc import SXRDCrystal
 from .CTRincoherent import IncoherentModel
+from .CTRopticalfit import OpticalProfileModel
 from . import CTRplotutil, CTRresolution
 
 @dataclass(frozen=True)
@@ -147,8 +148,8 @@ class CTROptimizer:
         """Fit one forward model against a CTR collection.
 
         :param xtal:
-            Forward model. Either a coherent ``SXRDCrystal`` or an
-            ``IncoherentF2Model`` wrapping one. The model is deep-copied once,
+            A coherent crystal, an incoherent wrapper, or a frozen optical
+            profile model for specular reflectivity. The model is deep-copied once,
             so later changes to the caller's object do not reach the fit.
         :param CTRplotutil.CTRCollection CTRs:
             Measured CTRs.
@@ -162,7 +163,11 @@ class CTROptimizer:
         # constraints, and public `optimizer.xtal` access keep receiving an
         # SXRDCrystal whether or not the fit is wrapped.
         self.model = copy.deepcopy(xtal)
-        if isinstance(self.model, IncoherentModel):
+        self._optical_fit = isinstance(self.model, OpticalProfileModel)
+        self._optical_angles = ()
+        if self._optical_fit:
+            self.xtal = None  # The fitted snapshot has no mutable source crystal.
+        elif isinstance(self.model, IncoherentModel):
             self.xtal = self.model.coherent_model
         else:
             self.xtal = self.model
@@ -377,6 +382,8 @@ class CTROptimizer:
                 "bulk_attenuation must be a finite nonnegative scalar"
             )
         enabled = bool(enabled)
+        if enabled and self._optical_fit:
+            raise ValueError("Optical profile fits evaluate slab reflectivity directly")
         if enabled and self._uses_pointwise_resolution():
             raise ValueError("Per-point resolution requires kinematical fitting")
         if (
@@ -403,6 +410,8 @@ class CTROptimizer:
         **kwargs,
     ):
         """Register an additional parameterized crystal callback."""
+        if self._optical_fit:
+            raise ValueError("Crystal callbacks cannot change a frozen optical profile")
         callback = FitCallback(function, bounds_low, bounds_high, init, **kwargs)
         self.callbacks.insert(0, callback)
         self._require_reprepare()
@@ -430,6 +439,8 @@ class CTROptimizer:
     @dw_zconstraints.setter
     def dw_zconstraints(self, enabled):
         enabled = bool(enabled)
+        if enabled and self._optical_fit:
+            raise ValueError("Displacement constraints require a crystal fit")
         if enabled != self._dw_zconstraints:
             self._dw_zconstraints = enabled
             self._require_reprepare()
@@ -569,7 +580,9 @@ class CTROptimizer:
         )
         if calculation not in {"sample", "convolve"}:
             raise ValueError("calculation must be 'sample' or 'convolve'")
-        if self._dwba_enabled and (grid is not None or isinstance(resolution, Mapping)):
+        if (self._dwba_enabled or self._optical_fit) and (
+            grid is not None or isinstance(resolution, Mapping)
+        ):
             raise ValueError(
                 "Per-point resolution and source grids require kinematical fitting"
             )
@@ -601,6 +614,8 @@ class CTROptimizer:
             self._resolution_bounds = self.resolution_errors = None
             self._require_reprepare()
         self._invalidate_resolution_cache()
+        if self._optical_fit:
+            self._require_reprepare()
 
     def set_resolution_calculation(self, calculation):
         """Set how resolution-broadened calculated CTRs are evaluated.
@@ -617,6 +632,8 @@ class CTROptimizer:
             raise ValueError("A resolution source grid requires calculation='convolve'")
         self.resolution_calculation = calculation
         self._invalidate_resolution_cache()
+        if self._optical_fit:
+            self._require_reprepare()
 
     def calc_resolution_angles_zmode(
         self, vliegangles, fixedangle=np.deg2rad(0.1), fixed="in", **keyargs
@@ -643,6 +660,8 @@ class CTROptimizer:
         )
         self._resolution_input_ctrs = None
         self._invalidate_resolution_cache()
+        if self._optical_fit:
+            self._require_reprepare()
         return angles
 
     def fit_resolution(
@@ -1038,6 +1057,94 @@ class CTROptimizer:
             self._update_resolution_cache()
         return self._resolution_calculated_ctrs[index].sfI
 
+    def _optical_alpha(self, l_values):
+        """Convert specular reference L to the physical glancing angle in rad."""
+        q001 = self.model.reference_001
+        if np.linalg.norm(q001[:2]) > 1e-8 * np.linalg.norm(q001):
+            raise ValueError("The reference 00L rod is not normal to the surface")
+        sine = np.asarray(l_values) * q001[2] / (2 * self.model.ambient_wave_number)
+        if np.any(sine <= 0.0) or np.any(sine > 1.0):
+            raise ValueError("Optical fit requires physical positive specular angles")
+        return np.arcsin(sine)
+
+    def _prepare_optical_angles(self, ctr):
+        """Validate one specular R measurement and freeze its angle records."""
+        if ctr.reduction.quantity != "reflectivity":
+            raise ValueError("Optical profile fitting requires reflectivity data")
+        if np.any(np.abs(ctr.harr) > 1e-8) or np.any(np.abs(ctr.karr) > 1e-8):
+            raise ValueError("Optical profile fitting requires specular 00L data")
+        if ctr.reduction.polarization is None:
+            raise ValueError("Optical profile fitting requires polarization metadata")
+        alpha = self._optical_alpha(ctr.l)
+        angles = self._dwba_measured_angles(ctr)
+        if angles is None:
+            if ctr.scan_geometry is None or ctr.scan_geometry.fixed != "eq":
+                raise ValueError(
+                    "Specular 00L data require an equal-angle CTRScanGeometry"
+                )
+            # For specular z mode delta vanishes and the sample azimuth is free.
+            angles = np.zeros(len(alpha), dtype=CTRplotutil._ANGLE_DTYPE)
+            angles["alpha"] = angles["gamma"] = alpha
+            return angles
+        if self.model.has_water:
+            raise ValueError("External Vlieg angles require cell refraction geometry")
+        if any(np.any(np.abs(angles[name]) > 1e-12) for name in ("chi", "phi")):
+            raise ValueError("Optical Vlieg geometry requires chi=phi=0")
+        incident, outgoing = self._dwba_beam_directions(angles)
+        if not (
+            np.allclose(incident[:, :2], outgoing[:, :2], rtol=0, atol=1e-8)
+            and np.allclose(angles["alpha"], alpha, rtol=1e-7, atol=1e-8)
+            and np.allclose(angles["gamma"], alpha, rtol=1e-7, atol=1e-8)
+        ):
+            raise ValueError(
+                "Measured Vlieg angles do not reproduce the specular 00L points"
+            )
+        if (
+            self.resolution is not None and self.resolution_calculation == "sample"
+            and (ctr.scan_geometry is None or ctr.scan_geometry.fixed != "eq")
+        ):
+            raise ValueError("Specular sampling requires an equal-angle scan rule")
+        return angles.copy()
+
+    def _optical_predictions(self, channel_predictor=None):
+        """Return reduced specular R, sharing equal grids across measurements."""
+        if channel_predictor is None:
+            channel_predictor = self.model.reflectivity
+        cache = {}
+        predictions = []
+
+        def intensity(alpha, reduction):
+            values = np.zeros(alpha.shape, dtype=float)
+            grid_key = alpha.tobytes()
+            channels = (("s", reduction.s_fraction), ("p", 1.0 - reduction.s_fraction))
+            for pol, weight in channels:
+                if not weight or reduction.outgoing not in (pol, "unanalysed"):
+                    continue
+                key = pol, grid_key
+                if key not in cache:
+                    cache[key] = channel_predictor(alpha, polarization=pol)
+                values += weight * cache[key]
+            return values
+
+        for ctr, angles in zip(self.CTRs, self._optical_angles, strict=True):
+            reduction = ctr.reduction.polarization
+            coords = (ctr.harr, ctr.karr, ctr.l)
+            if self.resolution is not None and self.resolution_calculation == "sample":
+                def sampled(h, k, l_values, reduction=reduction):
+                    return intensity(self._optical_alpha(l_values), reduction)
+
+                values = CTRresolution.sample_intensity(
+                    *coords, sampled, self.resolution, angles
+                )
+            else:
+                values = intensity(angles["alpha"], reduction)
+                if self.resolution is not None:
+                    values = CTRresolution.fast_convolve_intensity(
+                        *coords, values, self.resolution, angles
+                    )
+            predictions.append(values)
+        return predictions
+
     def _angle_correction(self, ctr):
         """Return the multiplicative legacy correction for one measured CTR."""
         return 1.0
@@ -1045,7 +1152,9 @@ class CTROptimizer:
     def _calculation_inputs(self):
         """Return shared model, observation, and uncertainty values per CTR.
         """
-        if self._dwba_enabled:
+        if self._optical_fit:
+            predictions = self._optical_predictions()
+        elif self._dwba_enabled:
             with self.model.dwba.batch():
                 predictions = [
                     self._calculated_value(ctr, index)
@@ -1193,6 +1302,7 @@ class CTROptimizer:
                 self.set_parameters(x)
             elif (
                 not self._dwba_enabled
+                and not self._optical_fit
                 and self.resolution is not None
                 and (
                     self._resolution_calculated_ctrs is None
@@ -1275,7 +1385,11 @@ class CTROptimizer:
                 raise ValueError(f"Cannot prepare a fit without errors for {ctr!r}")
         try:
             self._validate_measurement_input()
-            if self._dwba_enabled:
+            if self._optical_fit:
+                self._optical_angles = tuple(
+                    self._prepare_optical_angles(ctr) for ctr in self.CTRs
+                )
+            elif self._dwba_enabled:
                 self._validate_dwba_input()
             else:
                 self._validate_kinematical_input()
@@ -1376,7 +1490,7 @@ class CTROptimizer:
             )
             counter += callback.n_pars
         self._set_model_parameters(x[counter:])
-        if not self._dwba_enabled:
+        if not self._dwba_enabled and not self._optical_fit:
             self._update_resolution_cache()
 
     def set_errors(self, xerror):
@@ -1928,6 +2042,8 @@ class FitCallback:
 class CTROptAngleCorrection(CTROptimizer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if self._optical_fit:
+            raise ValueError("Optical profile fitting requires CTROptimizer")
         self._use_anglecorr = False
         self.phasevelocity = 1.0
         self.phase_error = None

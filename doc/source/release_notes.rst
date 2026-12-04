@@ -9,6 +9,7 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- Specular XRR fits can start from a frozen CTR optical profile, add a smooth layer or extend and densify a film, and compare the optical fit with DWBA.
 - Stationary integration and rocking-curve reduction now save variable-length text metadata without compression. This avoids a Blosc crash during saving and keeps the selected compression on numeric counter arrays.
 - CTR models can name incoherent unit-cell and water motifs, link orientations across placed components, and fit their crystal-wide populations. Kinematic surface-height calculations expose complete amplitudes at signed heights. Fits can link material lattice lengths and use measurement-specific resolution widths while retaining one fitted scale per rod.
 - DWBA can mix named orientations that preserve the surface normal at fixed beam geometry. Water attached to a dissolving film follows each terrace down to the exposed substrate, including in state-specific DWBA.

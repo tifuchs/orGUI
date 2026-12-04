@@ -878,3 +878,68 @@ rule. The regression verifies this fixture, not arbitrary material repartition:
 group membership still depends on input origins, and nonzero material tails
 still affect optics. Keep the interface representation explicit and verify
 optical-profile and observable convergence before a DWBA refit.
+
+Refining a frozen optical profile with XRR
+------------------------------------------
+
+A high-angle CTR fit supplies the crystalline contribution to the planar
+optics. To refine additional density against specular reflectivity, capture
+the fitted forward model with its domain and terrace populations. Supply a
+CTRCollection of absolute reflectivities with uncertainties, polarization
+metadata and measured angles or an equal-angle scan rule.
+
+.. code-block:: python
+
+   from scipy.optimize import least_squares
+   from orgui.datautils.xrayutils.CTRopt import CTROptimizer
+   from orgui.datautils.xrayutils.CTRopticalfit import OpticalProfileModel
+
+   source = ctr_fit.model
+   model = OpticalProfileModel.from_model(source)
+   check = model.validate_dwba(source, specular_measurements, sigma_limit=0.25)
+   low_l = check.selected_measurements()
+   if not low_l:
+       raise ValueError("No measured low-L interval passes the optical error budget")
+
+   film = model.augment_film("RuO2", density_gain=0.05, extension=4.0,
+                             extension_roughness=1.0)
+   film.addFitParameter("density_gain", limits=(0, 0.30))
+   film.addFitParameter("extension", limits=(0, 20))
+   fit = CTROptimizer(model, low_l)
+   fit.prepareFit()
+   result = least_squares(fit.weighted_residues, fit.get_parameters(),
+                          bounds=fit.get_bounds())
+   fit.flat_prediction(result.x)
+   final_check = fit.model.validate_dwba(source, specular_measurements,
+                                         sigma_limit=0.25)
+
+The validation returns a signed difference in units of the measured
+uncertainty and a low-L selection for each curve. The example budget is
+illustrative. Inspect the final check and refit if the accepted interval
+shrinks. Use the same resolution model during selection, fitting and final
+validation. Fit parameters describe excess relative to the specified
+crystalline reference. The integrated excess is available in electrons per
+square angstrom through ``fit.model.added_areal_density()``.
+
+For the shipped RuO2/TiO2 Poisson model and the 00L example data, the
+first measured point at L = 0.015 gives optical R = 0.99227 and full
+DWBA R = 1.02038 at the stored model settings. The example budget therefore
+accepts no interval starting at that point. Apply the check to the actual
+CTR fit, uncertainty and measured range for the sample.
+
+The input optical reference must be stepwise constant. Sharp water
+references are supported where the source DWBA model supports those
+fields. Smooth continuous water references require a separate
+discretization or field solver. The snapshot preserves a wet sample's
+existing water distribution during a density addition. For wet specular
+measurements use an equal-angle scan in the incident medium; external
+cell angles require a refraction model.
+
+For an additional layer, use ``model.add_layer("cap", anchor=("RuO2", "top"),
+material="RuO2", offset=0., thickness=8., electron_density=.25,
+roughness=2.)`` and register its free parameters with ``addFitParameter``.
+Thickness, offset and interface widths are in angstrom, electron density in
+electrons per cubic angstrom. The common Gaussian width smooths both edges
+and preserves the layer inventory. Film extension uses a nonnegative local
+growth thickness. Densification scales the frozen contribution of the
+selected film only.

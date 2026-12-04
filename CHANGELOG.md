@@ -7,6 +7,8 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Specular XRR fits can start from a frozen CTR optical profile, add a smooth
+  layer or extend and densify a film, and compare the optical fit with DWBA.
 - Stationary integration and rocking-curve reduction now save variable-length
   text metadata without compression. This avoids a Blosc crash during saving
   and keeps the selected compression on numeric counter arrays.
