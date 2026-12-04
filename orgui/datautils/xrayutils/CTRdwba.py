@@ -30,6 +30,8 @@ __all__ = [
     "DWBAContribution",
     "DWBAResult",
     "DWBAState",
+    "DomainDWBAResult",
+    "PreparedDomainCTR",
     "PreparedCTR",
     "PreparedOpticalReference",
 ]
@@ -112,6 +114,7 @@ class _LiveAtomicRecord:
     component_weight: float
     outer_domains: tuple
     identity_token: tuple
+    shift_A: tuple = (0.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,76 @@ class _PreparedAtomicModel:
     decomposition_fingerprint: bytes
     layer_reference_shares: np.ndarray
     layer_reference_layout: tuple
+
+
+@dataclass(frozen=True)
+class PreparedDomainCTR:
+    """Frozen optical preparations for mutually exclusive physical crystal states."""
+
+    crystal_identity: int
+    source_identities: tuple
+    selection: object
+    states: tuple
+
+    @property
+    def hkl(self):
+        """Return the common measured reciprocal coordinates."""
+        return self.states[0][1].hkl
+
+    @property
+    def shape(self):
+        """Return the geometry broadcast shape."""
+        return self.states[0][1].shape
+
+    @property
+    def scalar(self):
+        """Whether the input geometry was scalar."""
+        return self.states[0][1].scalar
+
+    def __getattr__(self, name):
+        states = vars(self).get("states", ())
+        if (
+            states
+            and not name.startswith("_")
+            and (
+                len(states) == 1
+                or name
+                in {
+                    "alpha_i",
+                    "alpha_f",
+                    "Q_parallel",
+                    "vlieg_angles",
+                    "is_specular",
+                    "polarization_i",
+                    "polarization_f",
+                    "orientation",
+                    "energy_eV",
+                    "k0",
+                    "B_mat",
+                    "R_mat",
+                    "R_mat_inv",
+                    "ref_hkl_transform",
+                    "reference_area",
+                }
+            )
+        ):
+            return getattr(states[0][1], name)
+        raise AttributeError(name)
+
+
+@dataclass(frozen=True)
+class DomainDWBAResult:
+    """Population-weighted intensity at fixed laboratory beams."""
+
+    prepared: PreparedDomainCTR
+    field_intensity: object
+    reflectivity: object
+    amplitude_prefactor: object
+
+    @property
+    def flux_factor(self):
+        """Return the common outgoing-to-incoming normal-flux ratio."""
+        return _flux_factor(self.prepared.states[0][1])
 
 
 def _layer_reference_layout(records):
@@ -241,10 +314,33 @@ def _record_descriptor(record):
     )
 
 
-def _hash_record_geometry(records):
+def _placed_record_cells(component):
+    for role, cell in _component_record_cells(component):
+        transforms = getattr(cell, "_termination_transforms", None)
+        if transforms is None:
+            yield role, cell
+            continue
+        # A cycled termination may have a different stacking offset per atom.
+        # L(x-o) + t + o = L(x + L^-1 o - o) + t in material fractions.
+        offsets = cell._termination_offsets
+        for linear, shift, weight in transforms:
+            view = copy.copy(cell)
+            view.basis = cell.basis.copy()
+            view.basis[:, 1:4] += np.linalg.solve(linear, offsets.T).T - offsets
+            material_linear = cell.R_mat @ linear @ cell.R_mat_inv
+            view._inc_inner_domains = (
+                [np.column_stack((material_linear, shift))],
+                [weight],
+            )
+            yield role, view
+
+
+def _hash_record_geometry(records, *, include_identity=True):
     digest = hashlib.blake2b(digest_size=20)
     for record in records:
-        digest.update(repr(record.identity_token).encode("utf-8"))
+        if include_identity:
+            digest.update(repr(record.identity_token).encode("utf-8"))
+        digest.update(_hash_arrays(record.shift_A))
         cell = record.cell
         if isinstance(cell, WaterModel):
             digest.update(_hash_arrays(cell.B_mat, cell.refHKLTransform, [cell._E]))
@@ -425,6 +521,7 @@ class PreparedCTR:
     orientation: np.ndarray
     reference_area: float
     _atomic_model: _PreparedAtomicModel
+    _domain_preparation: object = None
 
     @property
     def k0(self):
@@ -910,9 +1007,6 @@ class DWBAState:
                 self._batch_reuse = True
 
     def _require_available(self):
-        crystal = self._crystal
-        if crystal._has_inc_domains() or crystal._inc_selection:
-            raise ValueError("Incoherent affine domains require kinematic evaluation")
         if not HAS_CPP_ACCEL or not hasattr(
             _CTRcalc_cpp, "unitcell_F_DWBA_records"
         ):
@@ -921,7 +1015,7 @@ class DWBAState:
             )
         if not hasattr(self._crystal.uc_bulk, "_E"):
             raise ValueError("Set the bulk unit-cell energy before using DWBA.")
-        self._water_components()
+        self._water_components(place=False)
         for component in self._crystal.uc_surface_list:
             if not isinstance(
                 component,
@@ -932,9 +1026,17 @@ class DWBAState:
                     f"Unsupported DWBA component {type(component).__name__}."
                 )
 
-    def _water_components(self):
-        if any(isinstance(c, RoughSurface) and c.water is not None
-               and c.underlying_film is None for c in self._crystal.uc_surface_list):
+    def _water_components(self, *, place=True):
+        if (
+            place
+            and not self._crystal._has_height_boundary()
+            and any(
+                isinstance(c, RoughSurface)
+                and c.water is not None
+                and c.underlying_film is None
+                for c in self._crystal.uc_surface_list
+            )
+        ):
             self._crystal.apply_stacking()
         result = []
         for index, component in enumerate(self._crystal.uc_surface_list):
@@ -945,25 +1047,86 @@ class DWBAState:
                     )
                 result.append((index, component))
             elif isinstance(component, RoughSurface) and component.water is not None:
-                result.append((index, component._sync_water()))
+                result.append((index, component.water))
         if len(result) > 1:
             raise ValueError("Only one water half-space is supported.")
-        return result
+        if place and result:
+            index, water = result[0]
+            owner = self._crystal.uc_surface_list[index]
+            if isinstance(owner, RoughSurface):
+                if self._crystal._has_height_boundary():
+                    average = self._crystal._surface_state_plan()._average()
+                    return [
+                        (index, water) for _, water in average.dwba._water_components()
+                    ]
+                result = [(index, owner._sync_water())]
+        physical = []
+        for index, water in result:
+            transform = self._crystal._selected_placements.get(
+                self._crystal.uc_surface_list[index].name
+            )
+            motif = getattr(water, "_inc_motif", None)
+            if transform is not None or motif is not None:
+                water = copy.copy(water)
+                shift = 0.0
+                if transform is not None:
+                    self._live_position_transform(water, transform[0])
+                    shift += self._lab_shift(transform[1])[2]
+                if motif is not None:
+                    matrix, scale = motif
+                    position = self._live_position_transform(water, np.eye(3))
+                    self._validate_planar_transform(position @ matrix[:, :3])
+                    shift += (position @ water.R_mat @ matrix[:, 3])[2]
+                    if not scale:
+                        continue
+                    water._dwba_domain_scale = scale
+                water.pos_absolute += shift
+            physical.append((index, water))
+        return physical
+
+    def _lab_shift(self, shift):
+        bulk = self._crystal.uc_bulk
+        reciprocal = self._orientation @ bulk.B_mat @ bulk.refHKLTransform
+        return 2.0 * np.pi * np.linalg.solve(reciprocal.T, shift)
+
+    @staticmethod
+    def _physical_cell(cell):
+        if (
+            getattr(cell, "_inc_motif", None) is None
+            and getattr(cell, "_inc_inner_domains", None) is None
+        ):
+            return cell
+        matrices, weights = cell._scattering_domains()
+        selected = copy.copy(cell)
+        if hasattr(cell, "_optical_bookkeeping_domains") and len(
+            cell.coherentDomainMatrix
+        ):
+            selected._optical_bookkeeping_domains = np.repeat(
+                cell._optical_bookkeeping_domains,
+                len(matrices) // len(cell.coherentDomainMatrix),
+            )
+        selected.coherentDomainMatrix = matrices
+        selected.coherentDomainOccupancy = weights
+        return selected
 
     def _ambient_index(self):
         from ._CTRwater_dwba import _scale
-        waters = self._water_components()
+
+        waters = self._water_components(place=False)
         if not waters:
             return 1.+0j
         index, water = waters[0]
-        return 1 - _scale(water._E)*water.bulk_density*self._crystal.weights[index]
+        return 1 - (
+            _scale(water._E)
+            * water.bulk_density
+            * self._crystal.weights[index]
+            * getattr(water, "_dwba_domain_scale", 1.0)
+        )
 
     def _live_records(self):
         if self._crystal._has_height_boundary():
             average = self._crystal._surface_state_plan()._average()
             return self._surface_records(average.dwba._live_records())
-        if self._crystal.enable_uc_stacking or self._crystal._stack_policy is not None:
-            self._crystal.apply_stacking()
         self._require_available()
         if (self._crystal.enable_uc_stacking
                 or self._crystal._stack_policy is not None):
@@ -978,7 +1141,7 @@ class DWBAState:
                 record_name=bulk.name,
                 role="bulk",
                 layer=None,
-                cell=bulk,
+                cell=self._physical_cell(bulk),
                 component_weight=1.0,
                 outer_domains=((np.identity(3, dtype=np.float64), 1.0),),
                 identity_token=("bulk", id(bulk)),
@@ -994,8 +1157,14 @@ class DWBAState:
             if not np.isfinite(component_weight):
                 raise ValueError("DWBA component weights must be finite.")
             outer_domains = tuple(outer_domains)
+            placement = self._crystal._selected_placements.get(component.name)
+            shift = (0.0, 0.0, 0.0)
+            if placement is not None:
+                rotation, delta = placement
+                outer_domains = tuple((m @ rotation, w) for m, w in outer_domains)
+                shift = tuple(self._lab_shift(delta))
             for record_index, (role, cell) in enumerate(
-                _component_record_cells(component)
+                _placed_record_cells(component)
             ):
                 records.append(
                     _LiveAtomicRecord(
@@ -1006,7 +1175,8 @@ class DWBAState:
                         record_name=cell.name,
                         role=role,
                         layer=_record_layer(cell),
-                        cell=cell,
+                        cell=self._physical_cell(cell),
+                        shift_A=shift,
                         component_weight=float(component_weight),
                         outer_domains=outer_domains,
                         identity_token=(
@@ -1020,7 +1190,9 @@ class DWBAState:
                     )
                 )
         for component_index, water in self._water_components():
-            weight = float(self._crystal.weights[component_index])
+            weight = float(self._crystal.weights[component_index]) * getattr(
+                water, "_dwba_domain_scale", 1.0
+            )
             if not np.isfinite(weight) or weight <= 0:
                 raise ValueError("Water component weight must be finite and positive.")
             domains = self._crystal.domains[component_index]
@@ -1032,11 +1204,25 @@ class DWBAState:
                 raise NotImplementedError(
                     "Water DWBA requires an identity outer domain."
                 )
-            records.append(_LiveAtomicRecord(
-                component_index, self._crystal.uc_surface_list[component_index].name,
-                "WaterModel", 0, water.name, "water", None, water, weight,
-                ((np.eye(3), 1.),), ("water", component_index, id(water)),
-            ))
+            records.append(
+                _LiveAtomicRecord(
+                    component_index,
+                    self._crystal.uc_surface_list[component_index].name,
+                    "WaterModel",
+                    0,
+                    water.name,
+                    "water",
+                    None,
+                    water,
+                    weight,
+                    ((np.eye(3), 1.0),),
+                    (
+                        "water",
+                        component_index,
+                        id(self._crystal.uc_surface_list[component_index]),
+                    ),
+                )
+            )
         return tuple(records)
 
     def _cell_profile(self, cell, *, layer=None, kind="finite"):
@@ -1105,6 +1291,7 @@ class DWBAState:
                 )
                 transformed = np.array(profile, copy=True)
                 transformed[:, 0] *= normal_stretch
+                transformed[:, 0] += record.shift_A[2]
                 transformed[:, 1:] *= scale
                 tagged = np.zeros((len(layout), len(profile), 2), dtype=np.float64)
                 slots = [(slot, layer) for slot, (owner, layer) in enumerate(layout)
@@ -1140,11 +1327,29 @@ class DWBAState:
                 result.append(replace(
                     record, identity_token=("bulk", id(crystal.uc_bulk))))
                 continue
-            index, component = by_name[record.component_name]
-            result.append(replace(
-                record, component_index=index, component_type=type(component).__name__,
-                identity_token=("bounded_surface", id(component), record.record_index,
-                                record.role, record.layer)))
+            name = (
+                getattr(
+                    record.cell, "_bounded_surface_owner_name", record.component_name
+                )
+                if record.role == "water"
+                else record.component_name
+            )
+            index, component = by_name[name]
+            result.append(
+                replace(
+                    record,
+                    component_index=index,
+                    component_name=name,
+                    component_type=type(component).__name__,
+                    identity_token=(
+                        "bounded_surface",
+                        id(component),
+                        record.record_index,
+                        record.role,
+                        record.layer,
+                    ),
+                )
+            )
         return tuple(result)
 
     def _atomic_model_snapshot(self, *, raw_structure=False):
@@ -1196,30 +1401,33 @@ class DWBAState:
         bulk_slots = [(slot, layer) for slot, (owner, layer) in enumerate(layout)
                       if owner == 0]
         if not self._crystal.uc_surface_list:
-            profile = homogeneous_bulk_profile(self._crystal.uc_bulk)
+            profile = homogeneous_bulk_profile(records[0].cell)
             shares = np.zeros((slot_count, 2, 2), dtype=np.float64)
             for slot, layer in bulk_slots:
-                partial = (profile if len(bulk_slots) == 1 else
-                           homogeneous_bulk_profile(_masked_layer_cell(
-                               self._crystal.uc_bulk, layer)))
+                partial = (
+                    profile
+                    if len(bulk_slots) == 1
+                    else homogeneous_bulk_profile(
+                        _masked_layer_cell(records[0].cell, layer)
+                    )
+                )
                 shares[slot, 0] = partial.values[0, 1:]
             stratified = profile
         else:
             if len(records) == 2 and records[-1].role == "water":
-                bulk_profile = homogeneous_bulk_profile(self._crystal.uc_bulk).values[
-                    :1
-                ]
+                bulk_profile = homogeneous_bulk_profile(records[0].cell).values[:1]
             else:
-                bulk_profile = self._cell_profile(self._crystal.uc_bulk, kind="bulk")
+                bulk_profile = self._cell_profile(records[0].cell, kind="bulk")
             bulk_shares = np.zeros(
                 (assembly_count, len(bulk_profile), 2), dtype=np.float64
             )
             for slot, layer in bulk_slots:
-                cell = _masked_layer_cell(self._crystal.uc_bulk, layer)
-                partial = (homogeneous_bulk_profile(cell).values[:1]
-                           if len(records) == 2 and records[-1].role == "water"
-                           else self._cell_profile(
-                               self._crystal.uc_bulk, layer=layer, kind="bulk"))
+                cell = _masked_layer_cell(records[0].cell, layer)
+                partial = (
+                    homogeneous_bulk_profile(cell).values[:1]
+                    if len(records) == 2 and records[-1].role == "water"
+                    else self._cell_profile(records[0].cell, layer=layer, kind="bulk")
+                )
                 bulk_shares[slot] = partial[:, 1:]
             component_values = [bulk_profile]
             component_shares = [bulk_shares]
@@ -1758,7 +1966,58 @@ class DWBAState:
         geometry_rtol,
         geometry_atol,
         cache,
+        domain_id=None,
+        cache_domains=True,
+        trace=None,
     ):
+        if domain_id is not None or self._crystal._has_inc_domains():
+            from ._CTRdomains import DomainEvent, _walk_sources
+
+            states = []
+            fields, references = OrderedDict(), OrderedDict()
+            for selection, _ in self._crystal._domain_plan().select(domain_id):
+                state = self._crystal._materialize_inc(selection).dwba
+                state.clear_cache()
+                if cache_domains:
+                    state._reference_cache, state._field_cache = references, fields
+                misses = state._cache_counters["field_misses"]
+                frozen = state._prepare_geometry(
+                    geometry,
+                    polarization_i=polarization_i,
+                    polarization_f=polarization_f,
+                    geometry_rtol=geometry_rtol,
+                    geometry_atol=geometry_atol,
+                    cache=False,
+                )
+                records = state._live_records()
+                states.append(
+                    (
+                        selection,
+                        frozen,
+                        _hash_record_geometry(records, include_identity=False),
+                    )
+                )
+                if trace is not None:
+                    reused = state._cache_counters["field_misses"] == misses
+                    action = (
+                        ("reuse" if reused else "compute")
+                        if cache_domains
+                        else "complete"
+                    )
+                    trace(
+                        DomainEvent(
+                            selection,
+                            "optical_fields",
+                            action,
+                            "fixed laboratory beams and optical reference",
+                        )
+                    )
+            return PreparedDomainCTR(
+                id(self._crystal),
+                tuple((path, id(obj)) for path, obj in _walk_sources(self._crystal)),
+                domain_id,
+                tuple(states),
+            )
         _, atomic_model, profile = self._atomic_model_snapshot()
         reference = self._reference(profile)
         key = self._prepared_key(
@@ -1810,6 +2069,9 @@ class DWBAState:
         geometry_rtol=1e-7,
         geometry_atol=1e-8,
         cache=True,
+        domain_id=None,
+        cache_domains=True,
+        trace=None,
     ):
         """Prepare and optionally cache DWBA state resolved from hkl.
 
@@ -1836,6 +2098,9 @@ class DWBAState:
             geometry_rtol=geometry_rtol,
             geometry_atol=geometry_atol,
             cache=bool(cache),
+            domain_id=domain_id,
+            cache_domains=cache_domains,
+            trace=trace,
         )
 
     def _l_from_glancing(self, h, k, alpha_i, alpha_f):
@@ -1877,6 +2142,9 @@ class DWBAState:
         geometry_rtol=1e-7,
         geometry_atol=1e-8,
         cache=True,
+        domain_id=None,
+        cache_domains=True,
+        trace=None,
     ):
         """Prepare from h, k and measured incident and exit glancing angles.
 
@@ -1915,6 +2183,9 @@ class DWBAState:
             geometry_rtol=geometry_rtol,
             geometry_atol=geometry_atol,
             cache=bool(cache),
+            domain_id=domain_id,
+            cache_domains=cache_domains,
+            trace=trace,
         )
 
     def prepare_from_vlieg(
@@ -1932,6 +2203,9 @@ class DWBAState:
         geometry_atol=1e-8,
         cache=True,
         angles_in_ambient=False,
+        domain_id=None,
+        cache_domains=True,
+        trace=None,
     ):
         """Prepare from measured six-circle Vlieg angles.
 
@@ -1955,9 +2229,27 @@ class DWBAState:
         :returns: Immutable measured-geometry preparation.
         :rtype: PreparedCTR
         """
+        geometry = self._geometry_from_vlieg(
+            alpha, delta, gamma, omega, chi, phi, angles_in_ambient=angles_in_ambient
+        )
+        return self._prepare_geometry(
+            geometry,
+            polarization_i=polarization_i,
+            polarization_f=polarization_f,
+            geometry_rtol=geometry_rtol,
+            geometry_atol=geometry_atol,
+            cache=bool(cache),
+            domain_id=domain_id,
+            cache_domains=cache_domains,
+            trace=trace,
+        )
+
+    def _geometry_from_vlieg(
+        self, alpha, delta, gamma, omega, chi, phi, *, angles_in_ambient=False
+    ):
         if not isinstance(angles_in_ambient, (bool, np.bool_)):
             raise TypeError("angles_in_ambient must be boolean.")
-        if self._water_components() and not angles_in_ambient:
+        if self._water_components(place=False) and not angles_in_ambient:
             raise ValueError(
                 "External Vlieg angles require cell refraction geometry; "
                 "use prepare_from_glancing with angles in water."
@@ -1988,7 +2280,7 @@ class DWBAState:
             self._crystal.uc_bulk.refHKLTransform, bulk_hkl
         )
         vlieg = np.stack(arrays, axis=-1)
-        geometry = _PreparedGeometry(
+        return _PreparedGeometry(
             shape=shape,
             scalar=arrays[0].ndim == 0,
             hkl_reference=_readonly_array(hkl_reference),
@@ -1996,15 +2288,6 @@ class DWBAState:
             alpha_f=_readonly_array(arrays[2].ravel()),
             vlieg_angles=_readonly_array(vlieg),
         )
-        return self._prepare_geometry(
-            geometry,
-            polarization_i=polarization_i,
-            polarization_f=polarization_f,
-            geometry_rtol=geometry_rtol,
-            geometry_atol=geometry_atol,
-            cache=bool(cache),
-        )
-
     def _position_transform(self, prepared, cell, outer_matrix):
         reference_q = (
             prepared.orientation
@@ -2153,7 +2436,7 @@ class DWBAState:
                     )
                     fractional = basis[:, 1:4] @ effective.T + matrix[:, 3]
                     cell_cartesian = fractional @ cell.R_mat.T
-                    positions = cell_cartesian @ position_transform.T
+                    positions = cell_cartesian @ position_transform.T + record.shift_A
                     scale = (
                         prepared.reference_area
                         / cell.uc_area
@@ -2318,6 +2601,8 @@ class DWBAState:
         *,
         bulk_mode="semi_infinite",
         bulk_attenuation=0.0,
+        cache_domains=True,
+        trace=None,
     ):
         """Evaluate current atomic parameters on a frozen DWBA preparation.
 
@@ -2332,6 +2617,19 @@ class DWBAState:
         :rtype: DWBAResult
         """
         self._require_available()
+        if (
+            isinstance(prepared, PreparedCTR)
+            and prepared._domain_preparation is not None
+        ):
+            prepared = prepared._domain_preparation
+        if isinstance(prepared, PreparedDomainCTR):
+            return self._evaluate_prepared_domains(
+                prepared, bulk_mode, bulk_attenuation, cache_domains, trace
+            )
+        if self._crystal._has_inc_domains():
+            raise ValueError(
+                "Crystal domain assignments changed; prepare the CTR again."
+            )
         if bulk_mode not in {"unit_cell", "semi_infinite"}:
             raise ValueError("bulk_mode must be 'unit_cell' or 'semi_infinite'.")
         if not np.isfinite(bulk_attenuation) or bulk_attenuation < 0.0:
@@ -2398,7 +2696,10 @@ class DWBAState:
                 if bulk_mode != "semi_infinite":
                     raise ValueError("Water DWBA requires semi_infinite bulk mode.")
                 contrast = _water_contrast(
-                    prepared, record, index, cache=self._water_contrast_cache
+                    prepared,
+                    record,
+                    index,
+                    cache=getattr(self, "_domain_water_cache", None),
                 )
                 atomic[index] = reference[index] + contrast
                 continue
@@ -2481,6 +2782,85 @@ class DWBAState:
             contributions=tuple(contributions),
         )
 
+    def _evaluate_prepared_domains(
+        self, prepared, mode, attenuation, cache_domains, trace
+    ):
+        from ._CTRdomains import DomainEvent, _walk_sources
+
+        crystal = self._crystal
+        if prepared.crystal_identity != id(
+            crystal
+        ) or prepared.source_identities != tuple(
+            (path, id(obj)) for path, obj in _walk_sources(crystal)
+        ):
+            raise ValueError(
+                "The prepared domain CTR belongs to a different crystal or material."
+            )
+        probabilities = dict(crystal._domain_plan().select(prepared.selection))
+        if probabilities.keys() - {s for s, _, _ in prepared.states}:
+            raise ValueError(
+                "A newly populated domain needs optical fields; prepare the CTR again."
+            )
+        field = reflection = 0.0
+        prefactor = None
+        water_cache = getattr(self, "_domain_water_cache", None)
+        if cache_domains and water_cache is None:
+            water_cache = OrderedDict()
+        for selection, frozen, signature in prepared.states:
+            if selection not in probabilities:
+                continue
+            current = crystal._materialize_inc(selection)
+            current.dwba._domain_water_cache = water_cache if cache_domains else None
+            if not cache_domains:
+                current.dwba.clear_cache()
+            records = current.dwba._live_records()
+            if signature != _hash_record_geometry(records, include_identity=False):
+                raise ValueError(
+                    "Selected DWBA record geometry changed; prepare the CTR again."
+                )
+            model = replace(
+                frozen._atomic_model,
+                geometry_fingerprint=_hash_record_geometry(records),
+            )
+            bound = replace(
+                frozen,
+                crystal_identity=id(current),
+                bulk_identity=id(current.uc_bulk),
+                _atomic_model=model,
+            )
+            result = current.dwba.evaluate_prepared(
+                bound, bulk_mode=mode, bulk_attenuation=attenuation
+            )
+            if trace is not None:
+                trace(
+                    DomainEvent(
+                        selection,
+                        "crystal",
+                        "compute" if cache_domains else "complete",
+                        "physical DWBA atomic positions at fixed laboratory beams",
+                    )
+                )
+            if len(prepared.states) == 1 and prepared.selection is not None:
+                return replace(
+                    result, prepared=replace(bound, _domain_preparation=prepared)
+                )
+            if prefactor is None:
+                prefactor = result.amplitude_prefactor
+            elif not np.allclose(
+                prefactor, result.amplitude_prefactor, rtol=1e-13, atol=0
+            ):
+                raise ValueError(
+                    "DWBA domains at fixed beams must share an incident medium."
+                )
+            field += probabilities[selection] * result.field_intensity
+            reflection += probabilities[selection] * result.reflectivity
+        return DomainDWBAResult(
+            prepared,
+            _readonly_result(field, prepared.shape, prepared.scalar),
+            _readonly_result(reflection, prepared.shape, prepared.scalar),
+            prefactor,
+        )
+
     def evaluate(self, h, k, l, **kwargs):  # noqa: E741
         """Prepare configured hkl if needed and return a DWBA result.
 
@@ -2495,6 +2875,9 @@ class DWBAState:
             key: kwargs.pop(key) for key in tuple(kwargs) if key in evaluation_keys
         }
         prepared = self.prepare(h, k, l, **kwargs)
+        evaluation.update(
+            {k: kwargs[k] for k in ("cache_domains", "trace") if k in kwargs}
+        )
         return self.evaluate_prepared(prepared, **evaluation)
 
     def evaluate_from_glancing(self, h, k, alpha_i, alpha_f, **kwargs):
@@ -2510,6 +2893,9 @@ class DWBAState:
         }
         prepared = self.prepare_from_glancing(
             h, k, alpha_i, alpha_f, **kwargs
+        )
+        evaluation.update(
+            {k: kwargs[k] for k in ("cache_domains", "trace") if k in kwargs}
         )
         return self.evaluate_prepared(prepared, **evaluation)
 
@@ -2528,6 +2914,9 @@ class DWBAState:
         }
         prepared = self.prepare_from_vlieg(
             alpha, delta, gamma, omega, chi, phi, **kwargs
+        )
+        evaluation.update(
+            {k: kwargs[k] for k in ("cache_domains", "trace") if k in kwargs}
         )
         return self.evaluate_prepared(prepared, **evaluation)
 

@@ -74,12 +74,155 @@ def _wrapper(kappa):
     )
 
 
-def test_native_dwba_rejects_affine_placements():
-    """Both declared and materialized orientations require kinematic evaluation."""
-    crystal = _wrapper(.37).coherent_model
-    for model in (crystal, crystal.materialize_domain_state(_NAMES[1])):
-        with pytest.raises(ValueError, match="kinematic"):
-            model.dwba.evaluate(*_HKL)
+@pytest.mark.parametrize("local", [False, True])
+def test_native_dwba_rotates_atoms_at_fixed_incident_and_exit_beams(local):
+    """A declared pose reproduces explicit atom positions and bulk interference."""
+    from .test_CTRdwba import _layered_cell
+    from .._CTRnative import HAS_CPP_ACCEL
+
+    if not HAS_CPP_ACCEL:
+        pytest.skip("Native CTR extension required")
+    rotation = _QUARTER_TURN
+    delta = np.array([0.19, -0.07, 0.0])
+    matrices = [
+        np.column_stack((linear, shift))
+        for linear, shift in [(np.eye(3), np.zeros(3)), (rotation, delta)]
+    ]
+    cell = _layered_cell("patch")
+    crystal = SXRDCrystal(_layered_cell("substrate"), cell)
+    explicit = copy.deepcopy(crystal)
+    explicit["patch"].basis[:, 1:4] = cell.basis[:, 1:4] @ rotation.T + delta
+    geometry = (0.6, -0.2, np.array([0.03, 0.04]), np.array([0.05, 0.055]))
+
+    def evaluate(model, **kwargs):
+        return model.dwba.evaluate_from_glancing(*geometry, **kwargs)
+
+    left, right = evaluate(crystal), evaluate(explicit)
+    if local:
+        cell.set_inc_domains(matrices, [0.3, 0.7], names=["left", "right"])
+    else:
+        crystal.set_component_inc_domains(
+            "patch", matrices, [0.3, 0.7], names=["left", "right"]
+        )
+    selected = evaluate(crystal, domain_id="right")
+    np.testing.assert_allclose(selected.F_atomic, right.F_atomic, rtol=1e-11)
+    np.testing.assert_allclose(
+        crystal.dwba.evaluate_prepared(selected.prepared).F_atomic,
+        right.F_atomic,
+        rtol=1e-11,
+    )
+    prepared = crystal.dwba.prepare_from_glancing(*geometry)
+    mixture = crystal.dwba.evaluate_prepared(prepared)
+    np.testing.assert_allclose(
+        mixture.field_intensity,
+        0.3 * left.field_intensity + 0.7 * right.field_intensity,
+        rtol=1e-11,
+    )
+    assert not hasattr(mixture, "total_amplitude")
+    events = []
+    direct = evaluate(crystal, cache_domains=False, trace=events.append)
+    np.testing.assert_allclose(direct.field_intensity, mixture.field_intensity)
+    assert {e.action for e in events} == {"complete"}
+    crystal.set_inc_domain_occupancies({"left": 0.8, "right": 0.2})
+    np.testing.assert_allclose(
+        crystal.dwba.evaluate_prepared(prepared).reflectivity,
+        0.8 * left.reflectivity + 0.2 * right.reflectivity,
+        rtol=1e-11,
+    )
+    crystal.set_inc_domain_occupancies({"left": 0.0, "right": 1.0})
+    endpoint = crystal.dwba.evaluate_prepared(prepared)
+    assert not hasattr(endpoint, "total_amplitude")
+    np.testing.assert_allclose(endpoint.reflectivity, right.reflectivity, rtol=1e-11)
+    endpoint_prepared = crystal.dwba.prepare_from_glancing(*geometry)
+    crystal.set_inc_domain_occupancies({"left": 0.3, "right": 0.7})
+    with pytest.raises(ValueError, match="newly populated"):
+        crystal.dwba.evaluate_prepared(endpoint_prepared)
+    if local:
+        cell.incoherentDomainMatrix[1][:, 3] += [0.1, 0.0, 0.0]
+    else:
+        crystal.set_component_inc_domains(
+            "patch", matrices[::-1], [0.3, 0.7], names=["left", "right"]
+        )
+    with pytest.raises(ValueError, match="geometry changed"):
+        crystal.dwba.evaluate_prepared(prepared)
+
+
+def test_dwba_rejects_a_tilted_interface():
+    """Tilting the optical normal is outside the planar reference model."""
+    from .test_CTRdwba import _layered_cell
+    from .._CTRnative import HAS_CPP_ACCEL
+
+    if not HAS_CPP_ACCEL:
+        pytest.skip("Native CTR extension required")
+    cell = _layered_cell("patch")
+    crystal = SXRDCrystal(_layered_cell("bulk"), cell)
+    tilt = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+    cell.set_inc_domains([np.column_stack((tilt, np.zeros(3)))], [1.0], names=["tilt"])
+    with pytest.raises((ValueError, NotImplementedError), match="normal|planar"):
+        crystal.dwba.evaluate_from_glancing(0.5, 0.2, 0.04, 0.05)
+
+
+def test_native_dwba_preserves_atom_specific_construction_offsets():
+    """Cycling a termination of a laterally shifted repeat follows its rotation."""
+    from ..CTRfilm import _FrozenMaterial, _rebase_termination
+    from .._CTRnative import HAS_CPP_ACCEL
+    from .test_CTRdwba import _layered_cell
+
+    if not HAS_CPP_ACCEL:
+        pytest.skip("Native CTR extension required")
+    cell = _layered_cell("cell")
+    explicit = copy.deepcopy(cell)
+    offsets = np.array([[0.17, 0.05, 1.0], [0.0, 0.0, 0.0]])
+    shift = np.array([0.12, -0.07, 0.0])
+    matrix = np.column_stack((_QUARTER_TURN, shift))
+    cell._inc_inner_domains = ([matrix], [1.0])
+    cycled = _rebase_termination(cell, offsets)
+    explicit.basis[:, 1:4] = (
+        (cell.basis[:, 1:4] - offsets) @ _QUARTER_TURN.T + shift + offsets
+    )
+
+    def result(material):
+        block = _FrozenMaterial([material], "termination", material.uc_area)
+        model = SXRDCrystal(_layered_cell("bulk"), block)
+        return model.dwba.evaluate_from_glancing(0.5, 0.1, 0.04, 0.05)
+
+    np.testing.assert_allclose(
+        result(cycled).F_atomic, result(explicit).F_atomic, rtol=1e-11
+    )
+
+
+def test_affine_dwba_moves_coherent_copies_and_depth_in_each_channel():
+    """A rigid operation acts on both coherent copies before slab fields are sampled."""
+    from .test_CTRdwba import _layered_cell
+    from .._CTRnative import HAS_CPP_ACCEL
+
+    if not HAS_CPP_ACCEL:
+        pytest.skip("Native CTR extension required")
+    cell = _layered_cell("patch")
+    initial = [
+        np.column_stack((np.eye(3), [0.08, 0.14, 0.0])),
+        np.column_stack((np.diag([-1.0, 1.0, 1.0]), [0.26, -0.17, 0.23])),
+    ]
+    cell.coherentDomainMatrix = initial
+    cell.coherentDomainOccupancy = [0.63, 0.37]
+    crystal = SXRDCrystal(_layered_cell("substrate"), cell)
+    control = copy.deepcopy(crystal)
+    linear = _QUARTER_TURN
+    delta = np.array([0.14, 0.27, 0.31])
+    control["patch"].coherentDomainMatrix = [
+        np.column_stack((linear @ m[:, :3], linear @ m[:, 3] + delta)) for m in initial
+    ]
+    crystal.set_component_inc_domains(
+        "patch", [np.column_stack((linear, delta))], [1.0], names=["turned"]
+    )
+    for h, k in [(0.0, 0.0), (0.5, 0.1)]:
+        rays = h, k, 0.04, 0.04
+        actual = crystal.dwba.evaluate_from_glancing(*rays, domain_id="turned")
+        expected = control.dwba.evaluate_from_glancing(*rays)
+        np.testing.assert_allclose(actual.F_atomic, expected.F_atomic, rtol=1e-11)
+        np.testing.assert_allclose(
+            actual.field_intensity, expected.field_intensity, rtol=1e-11
+        )
 
 
 @pytest.mark.parametrize("kappa", [0.0, 0.37, 1.0])
