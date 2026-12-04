@@ -41,6 +41,7 @@ import errno
 from .CTRutil import ParameterType, Parameter, next_skip_comment
 
 from .CTRuc import WaterModel, UnitCell
+from ._CTRdomains import _IncCrystal, DomainEvent  # noqa: F401
 from .CTRfilm import (
     EpitaxyInterface, Film, FiniteFilmBoundary, PoissonSurface, RoughSurface,
     SkellamSurface,
@@ -156,7 +157,7 @@ class KinematicAmplitudeResult:
         return matches[0]
 
 
-class SXRDCrystal:
+class SXRDCrystal(_IncCrystal):
     """Compose bulk and surface amplitudes on one reference lateral cell.
 
     Every component ``F_uc`` method returns an unnormalized structure factor
@@ -236,6 +237,7 @@ class SXRDCrystal:
         self._werrors_parvalues = None
         self.parameters = {"coupled": [], "weight": [], "domain": []}
         self._parIdNo = 0
+        self._init_inc_crystal()
         self.fit_metadata_cache = None
         reference_uc = keyargs.get("reference_uc", self.uc_bulk)
         reference_rotation = keyargs.get("reference_rotation", np.identity(3))
@@ -551,7 +553,7 @@ class SXRDCrystal:
         for uc in self.uc_surface_list:
             uc.setReferenceUnitCell(uc_reference, rotMatrix)
 
-    def F_surf(self, harray, karray, Larray):
+    def F_surf(self, harray, karray, Larray, *, domain_id=None):
         """Return the combined surface amplitude in electrons.
 
         Each component amplitude is converted from its own lateral unit cell to
@@ -568,6 +570,10 @@ class SXRDCrystal:
             Complex surface amplitude in electrons per reference lateral cell.
         :rtype: numpy.ndarray
         """
+        if domain_id is not None or self._has_inc_domains():
+            resolved = self.materialize_domain_state(domain_id)
+            result = resolved.evaluate_kinematic(harray, karray, Larray)
+            return result.total - result.bulk
         if self._has_height_boundary():
             result = self.evaluate_kinematic(harray, karray, Larray)
             return result.total - result.bulk
@@ -668,7 +674,7 @@ class SXRDCrystal:
                     return
             lower_components.extend(completed_components)
 
-    def F(self, harray, karray, Larray):
+    def F(self, harray, karray, Larray, *, domain_id=None):
         """Return the complete crystal structure factor in electrons.
 
         The returned amplitude corresponds to one lateral unit cell of
@@ -693,9 +699,9 @@ class SXRDCrystal:
             Complex crystal amplitude in electrons per reference lateral cell.
         :rtype: numpy.ndarray
         """
-        return self.evaluate_kinematic(harray, karray, Larray).total
+        return self.evaluate_kinematic(harray, karray, Larray, domain_id=domain_id).total
 
-    def F2(self, harray, karray, Larray):
+    def F2(self, harray, karray, Larray, *, domain_id=None, cache_domains=True, trace=None):
         """Return the squared crystal structure factor.
 
         This is ``abs(F) ** 2`` in the squared units of :meth:`F`, nominally
@@ -716,7 +722,12 @@ class SXRDCrystal:
             Real, nonnegative squared structure factor.
         :rtype: numpy.ndarray
         """
-        return np.abs(self.F(harray, karray, Larray)) ** 2
+        if domain_id is None and not self._has_inc_domains() and trace is None:
+            return np.abs(self.F(harray, karray, Larray)) ** 2
+        return self._reduce_domains(
+            harray, karray, Larray, domain_id=domain_id, cache_domains=cache_domains,
+            trace=trace, evaluate=lambda context: np.abs(context.coherent.total) ** 2,
+        )
 
     @staticmethod
     def _component_F_uc(uc, harray, karray, Larray):
@@ -742,9 +753,16 @@ class SXRDCrystal:
             electrons per the component's own lateral cell.
         """
         uc = self.uc_surface_list[index]
+        selected = self._selected_placements.get(uc.name)
+        phase = 1.
+        if selected is not None:
+            rotation, shift = selected
+            if np.any(shift):
+                phase = np.exp(2j * np.pi * (shift @ hkl))
+            hkl = rotation @ hkl
         for matrix, scale in self._component_domain_factors(index):
             hkl_n = np.dot(matrix, hkl)
-            yield scale * evaluator(uc, hkl_n[0], hkl_n[1], hkl_n[2])
+            yield (phase * scale) * evaluator(uc, hkl_n[0], hkl_n[1], hkl_n[2])
 
     def _component_domain_factors(self, index):
         """Yield the transform and combined scale of each outer domain.
@@ -791,7 +809,7 @@ class SXRDCrystal:
         """Inspect one complete native crystal at a structural height index."""
         return self._surface_state_plan(surface).state(index)
 
-    def evaluate_kinematic(self, harray, karray, Larray):
+    def evaluate_kinematic(self, harray, karray, Larray, *, domain_id=None):
         """Return the decomposed kinematical evaluation behind :meth:`F`.
 
         Coordinates and units are exactly those of :meth:`F`. The bulk
@@ -810,6 +828,8 @@ class SXRDCrystal:
             their total.
         :rtype: KinematicAmplitudeResult
         """
+        if domain_id is not None or self._has_inc_domains():
+            return self.materialize_domain_state(domain_id).evaluate_kinematic(harray, karray, Larray)
         if self._has_height_boundary():
             result = self._surface_state_plan()._evaluate_kinematic(
                 harray, karray, Larray)
@@ -822,9 +842,20 @@ class SXRDCrystal:
             harray, karray, Larray
         )
         bulk_scale = self.reference_area / self.uc_bulk.uc_area
-        bulk = bulk_scale * self.uc_bulk.F_bulk(
-            harray, karray, Larray, self.atten
-        )
+        cache = self._inc_eval_cache
+        if cache is not None:
+            bulk_key = ("bulk", self._inc_bulk_key, self.atten, bulk_scale,
+                        *(v.tobytes() for v in (harray, karray, Larray)))
+        reused = cache is not None and bulk_key in cache
+        if reused:
+            bulk = cache[bulk_key]
+        else:
+            bulk = bulk_scale * self.uc_bulk.F_bulk(harray, karray, Larray, self.atten)
+            if cache is not None:
+                cache[bulk_key] = bulk
+        if self._inc_trace:
+            self._inc_trace(DomainEvent(self._inc_selection, "bulk", "reuse" if reused else "compute",
+                                        "bulk state and evaluation coordinates"))
         hkl = np.vstack((harray, karray, Larray))
         if self.enable_uc_stacking or self._stack_policy is not None:
             self.apply_stacking()

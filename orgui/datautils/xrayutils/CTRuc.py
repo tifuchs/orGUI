@@ -37,6 +37,7 @@ import warnings
 import random
 import math
 import copy
+from ._CTRdomains import DomainParticipant
 import dataclasses
 from scipy.ndimage import gaussian_filter1d
 import os
@@ -352,7 +353,7 @@ def _coherent_domain_arrays(coherent_domain_matrix, coherent_domain_occupancy):
     return matrix, occupancy
 
 
-class WaterModel(Lattice, LinearFitFunctions):
+class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
     """Step or layered water with independent optical-reference selection.
 
     :param a: Lattice lengths in Angstrom.
@@ -394,6 +395,7 @@ class WaterModel(Lattice, LinearFitFunctions):
     ):
         super().__init__(a, alpha)
         LinearFitFunctions.__init__(self)
+        self._init_inc_domains()
         self.basis = np.array([0.0, 2.8, 0.5, 1.0, 0.0])
         self.pw = 0.0334
         self.fitparameters = []
@@ -608,6 +610,11 @@ class WaterModel(Lattice, LinearFitFunctions):
         q = self.B_mat @ self.refHKLTransform @ np.vstack(
             (h.ravel(), k.ravel(), l.ravel())
         )
+        multiplier = 1.
+        if self._inc_motif is not None:
+            matrix, scale = self._inc_motif
+            multiplier = scale * np.exp(1j * (self.R_mat @ matrix[:, 3]) @ q)
+            q = matrix[:, :3].T @ q
         mask = np.isclose(q[0], 0., atol=1e-10) & np.isclose(q[1], 0., atol=1e-10)
         result = np.zeros(h.size, complex)
         if np.any(mask):
@@ -618,7 +625,7 @@ class WaterModel(Lattice, LinearFitFunctions):
                 result[mask] *= sum(
                     p * np.exp(1j * qz * z) for z, p in zip(heights, probabilities)
                 )
-        return result.reshape(shape)
+        return (result * multiplier).reshape(shape)
 
     @property
     def bulk_density(self):
@@ -896,7 +903,7 @@ class WaterModel(Lattice, LinearFitFunctions):
         return uc
 
 
-class UnitCell(Lattice):
+class UnitCell(Lattice, DomainParticipant):
     _atom_column_names = (
         "Name",
         "x/frac",
@@ -937,6 +944,7 @@ class UnitCell(Lattice):
 
     def __init__(self, a, alpha, **keyargs):
         super().__init__(a, alpha)
+        self._init_inc_domains()
         self.basis = np.array([])
         self.names = []
 
@@ -1407,6 +1415,7 @@ class UnitCell(Lattice):
             idx_high = where[-1] + 1
             uc = UnitCell(self.a, np.rad2deg(self.alpha), name=self.name + f"_layer{l}")
             uc._crystallinity_source = self
+            uc._inc_motif = self._inc_motif
             uc._crystallinity_atom_layers = (
                 self._crystallinity_labels()[idx_low:idx_high]
             )
@@ -3673,6 +3682,30 @@ class UnitCell(Lattice):
 
     # returns the structure factor of the unit cell
     # h,k,l have to be 1d arrays
+    def _scattering_domains(self):
+        """Compose selected scattering motifs separately from stack placement."""
+        mats, weights = self.coherentDomainMatrix, self.coherentDomainOccupancy
+        inner = getattr(self, "_inc_inner_domains", None)
+        if inner is None and self._inc_motif is None:
+            return mats, weights
+        if inner is None:
+            outer, scale = self._inc_motif
+            layers = [(outer, scale)]
+            inner = (mats, weights)
+        else:
+            layers = zip(mats, weights)
+        results, occupancies = [], []
+        for placement, scale in layers:
+            linear = placement[:, :3]
+            fractional = self.R_mat_inv @ linear @ self.R_mat
+            for motif, weight in zip(*inner):
+                results.append(np.column_stack((
+                    linear @ motif[:, :3],
+                    fractional @ motif[:, 3] + placement[:, 3],
+                )))
+                occupancies.append(scale * weight)
+        return results, occupancies
+
     def F_uc_bulk(self, h, k, l, atten=0):  # noqa: E741
         """Return one attenuated bulk unit-cell amplitude in electrons.
 
@@ -3690,12 +3723,13 @@ class UnitCell(Lattice):
             Complex structure-factor amplitude in electrons.
         :rtype: numpy.ndarray
         """
+        matrices, occupancies = self._scattering_domains()
         basis, formf, names, crystallinity = self._coherent_basis()
         if ctr_accel_enabled():
             h, k, l = _ensure_contiguous(h, k, l, testOnly=False, astype=np.float64)  # noqa: E741
             accel = _ctr_accel_module()
             domain_matrix, domain_occupancy = _coherent_domain_arrays(
-                self.coherentDomainMatrix, self.coherentDomainOccupancy
+                matrices, occupancies
             )
             F = accel.unitcell_F_uc_bulk(
                 h,
@@ -3724,7 +3758,7 @@ class UnitCell(Lattice):
 
             domainmatrix = [
                 self.R_mat_inv @ mat[:, :-1] @ self.R_mat
-                for mat in self.coherentDomainMatrix
+                for mat in matrices
             ]
 
             for i in range(len(basis)):
@@ -3736,8 +3770,8 @@ class UnitCell(Lattice):
                 )
                 f *= basis[i][6]
                 for mat, weight, eff_mat in zip(
-                    self.coherentDomainMatrix,
-                    self.coherentDomainOccupancy,
+                    matrices,
+                    occupancies,
                     domainmatrix,
                 ):
                     xyz_rel = np.dot(eff_mat, basis[i][1:4]) + mat[:, -1]
@@ -3769,6 +3803,7 @@ class UnitCell(Lattice):
             Complex structure-factor amplitude in electrons.
         :rtype: numpy.ndarray
         """
+        matrices, occupancies = self._scattering_domains()
         basis, formf, names, crystallinity = self._coherent_basis()
         F = np.zeros(h.size, dtype=np.complex128)
         f = np.zeros(h.size, dtype=np.complex128)
@@ -3780,7 +3815,7 @@ class UnitCell(Lattice):
 
         domainmatrix = [
             self.R_mat_inv @ mat[:, :-1] @ self.R_mat
-            for mat in self.coherentDomainMatrix
+            for mat in matrices
         ]
         for i in range(len(basis)):
             f[:] = formf[i][10] + formf[i][11] + 1j * formf[i][12]
@@ -3791,7 +3826,7 @@ class UnitCell(Lattice):
             )
             f *= basis[i][6]
             for mat, weight, eff_mat in zip(
-                self.coherentDomainMatrix, self.coherentDomainOccupancy, domainmatrix
+                matrices, occupancies, domainmatrix
             ):
                 xyz_rel = np.dot(eff_mat, basis[i][1:4]) + mat[:, -1]
                 F += (
@@ -3822,12 +3857,13 @@ class UnitCell(Lattice):
             Complex structure-factor amplitude in electrons.
         :rtype: numpy.ndarray
         """
+        matrices, occupancies = self._scattering_domains()
         basis, formf, names, crystallinity = self._coherent_basis()
         if ctr_accel_enabled() and not self._special_formfactors_present:
             h, k, l = _ensure_contiguous(h, k, l, testOnly=False, astype=np.float64)  # noqa: E741
             accel = _ctr_accel_module()
             domain_matrix, domain_occupancy = _coherent_domain_arrays(
-                self.coherentDomainMatrix, self.coherentDomainOccupancy
+                matrices, occupancies
             )
             F = accel.unitcell_F_uc(
                 h,
@@ -3855,7 +3891,7 @@ class UnitCell(Lattice):
 
             domainmatrix = [
                 self.R_mat_inv @ mat[:, :-1] @ self.R_mat
-                for mat in self.coherentDomainMatrix
+                for mat in matrices
             ]
             for i, name in zip(range(len(basis)), names):
                 if name in UnitCell.special_formfactors:
@@ -3873,8 +3909,8 @@ class UnitCell(Lattice):
                 )
                 f *= basis[i][6]
                 for mat, weight, eff_mat in zip(
-                    self.coherentDomainMatrix,
-                    self.coherentDomainOccupancy,
+                    matrices,
+                    occupancies,
                     domainmatrix,
                 ):
                     xyz_rel = np.dot(eff_mat, basis[i][1:4]) + mat[:, -1]
@@ -3909,6 +3945,7 @@ class UnitCell(Lattice):
             Complex bulk amplitude in electrons per lateral bulk cell.
         :rtype: numpy.ndarray
         """
+        matrices, occupancies = self._scattering_domains()
         basis, formf, names, crystallinity = self._coherent_basis()
         if crystallinity == 0.0:
             return np.zeros(np.asarray(h).size, dtype=np.complex128)
@@ -3919,7 +3956,7 @@ class UnitCell(Lattice):
             repeat = self.repeat_cartesian
             if any(not np.allclose(matrix[:, :3] @ repeat, repeat,
                                    rtol=1e-10, atol=1e-10)
-                   for matrix in self.coherentDomainMatrix):
+                   for matrix in matrices):
                 raise ValueError(
                     "Bulk coherent domains must preserve stacking_translation; "
                     "use separate bulk cells for different repeat vectors."
@@ -3935,7 +3972,7 @@ class UnitCell(Lattice):
             h, k, l = _ensure_contiguous(h, k, l, testOnly=False, astype=np.float64)  # noqa: E741
             accel = _ctr_accel_module()
             domain_matrix, domain_occupancy = _coherent_domain_arrays(
-                self.coherentDomainMatrix, self.coherentDomainOccupancy
+                matrices, occupancies
             )
             F = accel.unitcell_F_bulk(
                 h,
