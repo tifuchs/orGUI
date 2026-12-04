@@ -1,11 +1,9 @@
 """Publish rocking-window integrals under public CTR measurement schema 4."""
 
-from collections.abc import Mapping
 from uuid import uuid4
 
 import h5py
 import numpy as np
-from silx.io.dictdump import dicttonx
 
 from ..datautils.xrayutils.corrections.measurement import relative_f2_flux_multiplier
 from ..datautils.xrayutils.HKLVlieg import crystalAngles_singleArray
@@ -17,6 +15,7 @@ from .ctr_layout import (
     SCHEMA_VERSION,
     counter_recipe,
     finalize_ctr_links,
+    write_measurement,
 )
 
 
@@ -385,13 +384,7 @@ def save_rocking_reduction(database, source, name, result, effective_divisor=Non
     job = uuid4().hex
     staged = root.create_group(job)
     try:
-        compression = getattr(database, "compression", None)
-        filters = (
-            dict(compression)
-            if isinstance(compression, Mapping)
-            else {"compression": compression}
-        )
-        dicttonx(result, file, h5path=staged.name, create_dataset_args=filters)
+        write_measurement(staged, result, getattr(database, "compression", None))
         if effective_divisor is not None:
             illumination = staged["illumination"]
             key = illumination.attrs["divisor_source"].rsplit("/", 1)[-1]

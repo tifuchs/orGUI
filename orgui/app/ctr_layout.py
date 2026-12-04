@@ -1,9 +1,11 @@
 """Public CTR extraction paths and correction names for measurement schema 4."""
 
 import json
+from collections.abc import Mapping
 
 import h5py
 import numpy as np
+from silx.io.dictdump import dicttonx
 
 from .config_data import (
     CORRECTION_STATUSES,
@@ -344,6 +346,45 @@ def _read_extraction(group):
         if name in counters:
             profile[name] = counters[name]
     return CurveCorrectionRecord(profile_provenance=profile, **fields)
+
+
+def write_measurement(group, mapping, compression):
+    """Write a staged NeXus measurement with compression on numeric arrays.
+
+    silx converts string arrays to variable-length HDF5 data. Some HDF5
+    versions skip filter setup for those types, leaving Blosc without a
+    valid element size when the dataset is flushed.
+    """
+    if compression is None:
+        dicttonx(mapping, group)
+        return
+    filters = (dict(compression) if isinstance(compression, Mapping)
+               else {"compression": compression})
+    numeric = {}
+
+    def _separate_arrays(node, prefix):
+        metadata = {}
+        for key, value in node.items():
+            if "@" in key or key.startswith(">"):
+                metadata[key] = value
+                continue
+            path = prefix + key
+            if isinstance(value, Mapping):
+                value = _separate_arrays(value, path + "/")
+            elif isinstance(value, (np.ndarray, list, tuple, h5py.Dataset)):
+                array = np.asarray(value) if isinstance(value, (list, tuple)) else value
+                if array.ndim and array.dtype.kind in "biufc":
+                    numeric[path] = array
+                    continue
+            metadata[key] = value
+        return metadata
+
+    metadata = _separate_arrays(mapping, "")
+    # Write the targets first. silx can then attach their attributes and
+    # resolve NeXus links using the original group hierarchy.
+    if numeric:
+        dicttonx(numeric, group, add_nx_class=False, create_dataset_args=filters)
+    dicttonx(metadata, group)
 
 
 def finalize_ctr_links(group):

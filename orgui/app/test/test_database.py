@@ -660,6 +660,57 @@ def _stationary(name):
     }}
 
 
+@pytest.mark.parametrize("kind", ["stationary", "rocking"])
+@pytest.mark.parametrize("codec", ["gzip", "blosc"])
+def test_measurement_filters_only_numeric_arrays(tmp_path, kind, codec, monkeypatch):
+    """Both publishers preserve string metadata and filter numeric counters."""
+    from orgui.app.database import _publish_stationary
+    from orgui.app.rocking_counters import save_rocking_reduction
+
+    compression = (
+        pytest.importorskip("hdf5plugin").Blosc() if codec == "blosc" else codec
+    )
+    filter_id = compression.filter_id if codec == "blosc" else h5py.h5z.FILTER_DEFLATE
+    filename = tmp_path / "measurement.h5"
+    mapping = _stationary("result")
+    result = mapping["scan"]["measurement"]["result"]
+    labels = ["exposure", "monitor_μ"]
+    result["normalization"] = {
+        "components": np.asarray(labels, dtype=h5py.string_dtype()),
+        "components@role": "sources",
+        "source_paths": ["../../auxillary/" + label for label in labels],
+    }
+    # Enforce the boundary before invoking any native filter during this test.
+    create = h5py.Group.create_dataset
+
+    def _check_filter(group, name, *args, **kwargs):
+        if kwargs.get("compression") is not None:
+            assert np.asarray(kwargs["data"]).dtype.kind in "biufc"
+        return create(group, name, *args, **kwargs)
+
+    monkeypatch.setattr(h5py.Group, "create_dataset", _check_filter)
+    with h5py.File(filename, "w") as file:
+        if kind == "stationary":
+            _publish_stationary(file, mapping, compression)
+        else:
+            save_rocking_reduction(
+                SimpleNamespace(compression=compression), file.create_group("scan"),
+                "result", result,
+            )
+    with h5py.File(filename) as file:
+        saved = file["scan/measurement/result"]
+        for name in ("components", "source_paths"):
+            ds = saved["normalization/" + name]
+            assert ds.id.get_create_plist().get_nfilters() == 0
+            assert h5py.check_string_dtype(ds.dtype).length is None
+            np.testing.assert_array_equal(ds.asstr()[:], result["normalization"][name])
+        assert saved["normalization/components"].attrs["role"] == "sources"
+        signal = saved["croibg"]
+        assert signal.id == saved["counters/croibg"].id
+        assert signal.id.get_create_plist().get_filter(0)[0] == filter_id
+        np.testing.assert_array_equal(signal[:], [5.0])
+
+
 def test_stationary_publication_is_atomic_and_updates_default(database, monkeypatch):
     file = database.nxfile
     scan = file.create_group("scan")

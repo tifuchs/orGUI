@@ -53,7 +53,7 @@ import numpy as np
 from .. import resources
 from ..datautils.xrayutils.corrections import detector, measurement
 from .ctr_extraction import _external_exit
-from .ctr_layout import declared_version, finalize_measurements
+from .ctr_layout import declared_version, finalize_measurements, write_measurement
 from .config_data import CURVE_CORRECTIONS_GROUP, ConfigData, ConfigHandler
 from .rocking_virtual_angles import _delete_angle_node, _rename_angle_node
 
@@ -240,8 +240,7 @@ def _publish_stationary(file, mapping, compression):
     job = uuid.uuid4().hex
     staged = work.create_group(job)
     try:
-        dicttonx(mapping, file, h5path=staged.name, update_mode="add",
-                 create_dataset_args={"compression": compression})
+        write_measurement(staged, mapping, compression)
         finalize_measurements(staged, mapping)
         file.flush()
         with ExitStack() as rollback:

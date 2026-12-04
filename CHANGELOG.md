@@ -7,6 +7,9 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Stationary integration and rocking-curve reduction now save variable-length
+  text metadata without compression. This avoids a Blosc crash during saving
+  and keeps the selected compression on numeric counter arrays.
 - CTR models can name incoherent unit-cell and water motifs, link orientations
   across placed components, and fit their crystal-wide populations. Kinematic
   surface-height calculations expose complete amplitudes at signed heights.
