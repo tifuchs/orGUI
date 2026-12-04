@@ -47,6 +47,7 @@ __license__ = "MIT License"
 __maintainer__ = "Timo Fuchs"
 __email__ = "tfuchs@cornell.edu"
 
+import copy
 import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -54,8 +55,8 @@ from types import MappingProxyType
 
 import numpy as np
 
-from .CTRcalc import SXRDCrystal
-from .CTRfilm import PoissonSurface, RoughSurface
+from .CTRcalc import DomainEvent, SXRDCrystal, _broadcast_kinematic_hkl
+from .CTRfilm import PoissonSurface, RoughSurface, _FrozenMaterial
 from .CTRutil import LinearFitFunctions
 from ._CTRincoherent_dwba import DWBAEnsembleResult, SurfaceHeightDWBA
 
@@ -66,6 +67,7 @@ __all__ = [
     "IncoherentModel",
     "IncoherentModelInfo",
     "IncoherentState",
+    "HeightPopulation",
     "KinematicIncoherentContext",
     "PoissonHeightDomains",
     "SurfaceHeightDomains",
@@ -75,6 +77,14 @@ __all__ = [
     "create_incoherent_model_from_config",
     "register_incoherent_model",
 ]
+
+
+@dataclass(frozen=True)
+class HeightPopulation:
+    """Retained signed structural layer number and its conditional probability."""
+
+    layer_number: int
+    probability: float
 
 
 @dataclass(frozen=True)
@@ -115,8 +125,13 @@ class KinematicIncoherentContext:
         Reference-frame reciprocal coordinate in r.l.u.
     """
 
-    def __init__(self, crystal, h, k, l):  # noqa: E741
+    def __init__(self, crystal, h, k, l, *, domain_id=None, cache_domains=True,  # noqa: E741
+                 trace=None):
         self._crystal = crystal
+        self.domain_id = (getattr(crystal, "_inc_selection", ())
+                          if domain_id is None else domain_id)
+        self.cache_domains = cache_domains
+        self.trace = trace
         self._h = h
         self._k = k
         self._l = l
@@ -170,10 +185,11 @@ class KinematicIncoherentContext:
     def _stacked_hkl(self):
         """Return the stacked ``(3, N)`` coordinates used by domain transforms."""
         if self._hkl is None:
-            self._hkl = np.vstack((self._h, self._k, self._l))
+            coordinates, _ = _broadcast_kinematic_hkl(*self.coordinates)
+            self._hkl = np.vstack(coordinates)
         return self._hkl
 
-    def iter_component_states(self, name, state_evaluator):
+    def iter_component_states(self, name, state_evaluator, *, physical_index=False):
         """Yield one complete state amplitude of a component at a time.
 
         ``state_evaluator`` is called once per outer coherent domain, at that
@@ -201,6 +217,12 @@ class KinematicIncoherentContext:
         common = self.common_amplitude(name)
         component = self._crystal.uc_surface_list[part.index]
         hkl = self._stacked_hkl()
+        phase = 1.0
+        placement = getattr(self._crystal, "_selected_placements", {}).get(name)
+        if placement is not None:
+            rotation, delta = placement
+            phase = np.exp(2j * np.pi * (delta @ hkl)).reshape(common.shape)
+            hkl = rotation @ hkl
 
         factors = list(self._crystal._component_domain_factors(part.index))
         sources = []
@@ -208,7 +230,7 @@ class KinematicIncoherentContext:
             transformed = np.dot(matrix, hkl)
             sources.append(
                 (
-                    scale,
+                    scale * phase,
                     state_evaluator(
                         component,
                         transformed[0],
@@ -220,7 +242,7 @@ class KinematicIncoherentContext:
 
         iterators = [source.iter_states() for _, source in sources]
         scales = [scale for scale, _ in sources]
-        for index, group in enumerate(zip(*iterators)):
+        for index, group in enumerate(zip(*iterators, strict=True)):
             reference = group[0]
             for other in group[1:]:
                 same_layer = getattr(other, "layer_number", None) == getattr(
@@ -236,10 +258,13 @@ class KinematicIncoherentContext:
                     )
             delta = None
             for scale, state in zip(scales, group):
-                scaled = scale * state.amplitude
+                amplitude = np.asarray(state.amplitude)
+                if amplitude.size == common.size:
+                    amplitude = amplitude.reshape(common.shape)
+                scaled = scale * amplitude
                 delta = scaled if delta is None else delta + scaled
             yield IncoherentState(
-                index=index,
+                index=int(reference.layer_number) if physical_index else index,
                 probability=float(reference.probability),
                 amplitude=common if delta is None else common + delta,
             )
@@ -288,6 +313,20 @@ class IncoherentModel(LinearFitFunctions, ABC):
     def coherent_model(self):
         """Return the wrapped coherent crystal."""
         return self._coherent_model
+
+    @property
+    def has_coherent_amplitude(self):
+        """An ensemble exposes intensity only, even at a coherent endpoint."""
+        return False
+
+    def toStr(self, showErrors=True):  # noqa: N802
+        """Serialize the coherent crystal and this wrapper's forward settings."""
+        return self.coherent_model._model_to_str(showErrors, self.to_config())
+
+    def toFile(self, filename, *, fit_settings=False):  # noqa: N802
+        """Write the complete text model and optionally its fit companion."""
+        self.coherent_model._model_to_file(
+            filename, fit_settings=fit_settings, wrapper=self)
 
     # -- parameter block sizes ------------------------------------------
 
@@ -512,9 +551,8 @@ class IncoherentModel(LinearFitFunctions, ABC):
         them. The wrapped crystal is not included: the factory receives it
         separately, so the coherent structure keeps its own canonical file.
 
-        This dictionary is deliberately not part of any session or ``.xtal``
-        format. A session layer may store it later and read an absent
-        dictionary as ordinary coherent behavior.
+        The text model stores this wrapper record alongside the coherent
+        crystal, and older files without a wrapper retain coherent behavior.
 
         What survives a round-trip is what the existing ``Parameter``
         serialization supports: names, limits, current values, errors, and
@@ -540,7 +578,8 @@ class IncoherentF2Model(IncoherentModel, ABC):
 
     output_quantity = "F2"
 
-    def F2(self, h, k, l):  # noqa: N802,E741
+    def F2(self, h, k, l, *, domain_id=None, cache_domains=True,  # noqa: N802,E741
+           trace=None):
         """Return the mixed squared structure factor.
 
         :param numpy.ndarray h:
@@ -556,8 +595,16 @@ class IncoherentF2Model(IncoherentModel, ABC):
         :raises ValueError:
             If the model produced a negative or non-finite result.
         """
-        context = KinematicIncoherentContext(self._coherent_model, h, k, l)
-        value = np.asarray(self._evaluate_F2(context), dtype=np.float64)
+        crystal = self.coherent_model
+        if domain_id is not None or crystal._has_inc_domains():
+            intensity = crystal._reduce_domains(
+                h, k, l, domain_id=domain_id, cache_domains=cache_domains,
+                trace=trace, evaluate=self._conditional_F2)
+        else:
+            context = KinematicIncoherentContext(
+                crystal, h, k, l, cache_domains=cache_domains, trace=trace)
+            intensity = self._evaluate_F2(context)
+        value = np.asarray(intensity, dtype=np.float64)
         if not np.all(np.isfinite(value)):
             raise ValueError(
                 f"{type(self).__name__} produced a non-finite F2"
@@ -567,6 +614,12 @@ class IncoherentF2Model(IncoherentModel, ABC):
                 f"{type(self).__name__} produced a negative F2"
             )
         return value
+
+    def _conditional_F2(self, context):
+        """Rebuild a registered wrapper's forward settings on a selected crystal."""
+        resolved = create_incoherent_model_from_config(
+            context.crystal, self.to_config())
+        return resolved._evaluate_F2(context)
 
     @abstractmethod
     def _evaluate_F2(self, context):  # noqa: N802
@@ -976,6 +1029,7 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
         ``evaluate*`` returns field intensities, never a mixed amplitude.
         Coordinates are r.l.u.; glancing and Vlieg angles are radians.
         """
+        self._validate_dwba_domains()
         if getattr(self, "_dwba_ensemble", None) is None:
             self._dwba_ensemble = SurfaceHeightDWBA(self)
         return self._dwba_ensemble
@@ -1050,6 +1104,8 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
 
     def _validate_model(self, forward_model):
         """Check that the target is bound to the Film it corrects."""
+        if forward_model == "dwba":
+            self._validate_dwba_domains()
         if self.target_surface()._has_finite_boundary():
             self._snapshot()
             return
@@ -1060,6 +1116,10 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
                 "so it has no sharp boundary to correct"
             )
 
+    def _validate_dwba_domains(self):
+        if self.coherent_model._has_inc_domains():
+            raise ValueError("Incoherent affine domains require kinematic evaluation")
+
     def _bound_target(self):
         """Return the target after applying any pending stacking."""
         crystal = self._coherent_model
@@ -1067,7 +1127,111 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
             crystal.apply_stacking()
         return self.target_surface()
 
+    def _conditional_F2(self, context):
+        """Evaluate the current height parameters on the selected crystal."""
+        return self._evaluate_F2(context)
+
+    def _selected_parent(self, domain_id):
+        crystal = self.coherent_model
+        if domain_id is None and not crystal._has_inc_domains():
+            return crystal
+        if domain_id is None:
+            selections = iter(crystal.iter_inc_domains())
+            domain_id, _ = next(selections)
+            if next(selections, None) is not None:
+                raise ValueError("Select an orientation for height inspection")
+        return crystal.materialize_domain_state(domain_id)
+
+    def _height_population(self, parent):
+        surface = parent[self.surface]
+        if surface._has_finite_boundary():
+            _, indices, masses, _ = parent._surface_state_plan(self.surface)._snapshot()
+        else:
+            if parent.enable_uc_stacking:
+                parent.apply_stacking()
+            candidates = surface._profile_candidates()
+            lo, hi, masses, *_ = surface._height_state_selection(
+                candidates, self.exact_layer_count)
+            indices = candidates.layer_numbers[lo:hi + 1]
+        return tuple(HeightPopulation(int(i), float(p))
+                     for i, p in zip(indices, masses))
+
+    def height_distribution(self, *, domain_id=None):
+        """Return signed structural-layer numbers and normalized conditional masses."""
+        return self._height_population(self._selected_parent(domain_id))
+
+    def _materialize_height(self, parent, layer_number):
+        if parent[self.surface]._has_finite_boundary():
+            return parent.surface_height_state(
+                surface=self.surface, index=layer_number).crystal
+        resolved = copy.deepcopy(parent)
+        if resolved.enable_uc_stacking:
+            resolved.apply_stacking()
+        surface = resolved[self.surface]
+        index = resolved.getUcIndex(self.surface)
+        cells = surface._flat_height_material(layer_number)
+        resolved.uc_surface_list[index] = _FrozenMaterial(
+            cells, surface.name, surface.uc_area)
+        resolved.uc_surface_list_ordered = np.asarray(resolved.uc_surface_list)[
+            np.argsort(resolved.uc_stacking)]
+        resolved.enable_uc_stacking = False
+        resolved._stack_policy = None
+        return resolved
+
+    def materialize_height_state(self, layer_number, *, domain_id=None):
+        """Build an independent coherent crystal for one retained structural layer."""
+        parent = self._selected_parent(domain_id)
+        retained = {row.layer_number for row in self._height_population(parent)}
+        if layer_number not in retained:
+            raise ValueError(f"Height {layer_number!r} is outside the retained support")
+        return self._materialize_height(parent, int(layer_number))
+
+    def iter_height_amplitudes(self, h, k, l, *, domain_id=None,  # noqa: E741
+                               cache_domains=True, trace=None):
+        """Yield complete complex amplitudes at reference HKL for each signed height."""
+        parent = self._selected_parent(domain_id)
+        if parent is not self.coherent_model:
+            parent._inc_eval_cache = {} if cache_domains else None
+            parent._inc_trace = trace
+        context = KinematicIncoherentContext(
+            parent, h, k, l, domain_id=parent._inc_selection,
+            cache_domains=cache_domains, trace=trace)
+        yield from self._height_states(context, physical_index=True)
+
     def _iter_states(self, context):
+        return self._height_states(context, physical_index=False)
+
+    def _height_states(self, context, *, physical_index):
+        if context.trace is None:
+            yield from self._height_stream(context, physical_index=physical_index)
+            return
+        target = context.crystal[self.surface]
+        from ._CTRsurface_states import _conditional_height_plan
+        path = (_conditional_height_plan(context.crystal, self.surface)
+                if target._has_finite_boundary() else None)
+        states = self._height_stream(context, physical_index=True)
+        for position, state in enumerate(states):
+            termination = coverage = None
+            if path is None:
+                geometry = target._layer_domain_geometry(state.index)
+                termination = geometry.surface_uc.name
+                coverage = target._termination_domain_occupancy[geometry.layer_id]
+            else:
+                term = next((r for r in path._extra_records(state.index)
+                             if r.role == "termination"), None)
+                if term is not None:
+                    termination, coverage = term.cell.name, term.weight
+            context.trace(DomainEvent(
+                context.domain_id, self.surface,
+                "compute" if context.cache_domains else "complete",
+                "conditional height amplitude", height=state.index,
+                termination=termination, coverage=coverage))
+            if physical_index or path is not None:
+                yield state
+            else:
+                yield IncoherentState(position, state.probability, state.amplitude)
+
+    def _height_stream(self, context, *, physical_index):
         """Stream complete crystal amplitudes, one flat height at a time.
 
         Every component other than the target is common to all states,
@@ -1085,29 +1249,55 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
                 h, k, l, exact_layer_count=self.exact_layer_count
             )
 
-        if self.target_surface()._has_finite_boundary():
-            path, indices, probabilities, _ = self._snapshot()
+        parent = context.crystal
+        if not context.cache_domains:
+            for row in self._height_population(parent):
+                if row.probability:
+                    crystal = self._materialize_height(parent, row.layer_number)
+                    yield IncoherentState(row.layer_number, row.probability,
+                                          crystal.F(*context.coordinates))
+        elif parent[self.surface]._has_finite_boundary():
+            from ._CTRsurface_states import _conditional_height_plan
+            path = _conditional_height_plan(parent, self.surface)
+            _, indices, probabilities, _ = path._snapshot()
             active = probabilities != 0
             amplitudes = path._iter_kinematic_amplitudes(
                 indices[active], *context.coordinates)
-            return (IncoherentState(index, float(probability), amplitude)
-                    for (index, amplitude), probability
-                    in zip(amplitudes, probabilities[active]))
-        return context.iter_component_states(self.surface, state_evaluator)
+            for (index, amplitude), probability in zip(amplitudes,
+                                                       probabilities[active]):
+                yield IncoherentState(index, float(probability), amplitude)
+        else:
+            yield from context.iter_component_states(
+                self.surface, state_evaluator, physical_index=physical_index)
 
     def _snapshot(self):
         return self.coherent_model._surface_state_plan(self.surface)._snapshot()
 
     def _evaluate_F2(self, context):  # noqa: N802
-        if not self.target_surface()._has_finite_boundary():
+        if not context.crystal[self.surface]._has_finite_boundary():
+            if not context.cache_domains:
+                parent = copy.deepcopy(context.crystal)
+                if parent.enable_uc_stacking:
+                    parent.apply_stacking()
+                coherent = np.abs(parent.F(*context.coordinates)) ** 2
+                incoherent, _, _ = self.accumulate_states(context)
+                fraction = self._validated_fraction()
+                return (1-fraction)*coherent + fraction*incoherent
             return super()._evaluate_F2(context)
         incoherent, amplitude, _ = self.accumulate_states(context)
         fraction = self._validated_fraction()
         return (1-fraction)*np.abs(amplitude)**2 + fraction*incoherent
 
-    def statistics(self):
+    def statistics(self, *, domain_id=None):
         """Return bounded heights in Angstrom and material inventories."""
-        return self.coherent_model.surface_height_statistics(surface=self.surface)
+        parent = self._selected_parent(domain_id)
+        return parent.surface_height_statistics(surface=self.surface)
+
+    def coherence_reconstruction_error(self, h, k, l, *, domain_id=None):  # noqa: E741
+        """Compare the selected coherent endpoint with its retained height mean."""
+        context = KinematicIncoherentContext(self._selected_parent(domain_id), h, k, l)
+        _, reconstructed, _ = self.accumulate_states(context)
+        return float(np.max(np.abs(context.coherent.total - reconstructed)))
 
     def _config_settings(self):
         """Return the non-basis settings. The fraction is not among them."""

@@ -30,12 +30,14 @@ amplitudes for :class:`~.CTRplotutil.CTRCollection`.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
 
 import numpy as np
 from numpy.polynomial.hermite import hermgauss
 from numpy.polynomial.legendre import leggauss
+from scipy.sparse import csr_matrix
 
 from .CTRplotutil import CTR, CTRCollection, MeasurementReduction
 
@@ -299,6 +301,143 @@ def _validate_quadrature_order(quadrature_order):
     return int(quadrature_order)
 
 
+def _resolution_geometry_key(ctr):
+    """Snapshot mutable observation geometry used by the integration plan."""
+    angles = getattr(ctr, "angles", None)
+    angle_key = None if angles is None else (angles.dtype, angles.tobytes())
+    return (
+        ctr.ctr_id,
+        ctr.l.tobytes(),
+        ctr.harr.tobytes(),
+        ctr.karr.tobytes(),
+        ctr.resolution_labels,
+        angle_key,
+    )
+
+
+def _resolution_groups(ctr, resolution):
+    """Yield measured row indices and their calibrated resolution model."""
+    if not isinstance(resolution, Mapping):
+        yield np.arange(ctr.l.size), resolution
+        return
+    if ctr.resolution_labels is None or len(ctr.resolution_labels) != ctr.l.size:
+        raise ValueError(f"{ctr!r}: one resolution label per observation is required")
+    labels = np.asarray(ctr.resolution_labels)
+    for label in dict.fromkeys(ctr.resolution_labels):
+        rows = np.flatnonzero(labels == label)
+        if label not in resolution:
+            raise ValueError(
+                f"{ctr!r}, observation {rows[0]}: unknown resolution label {label!r}"
+            )
+        yield rows, resolution[label]
+
+
+@dataclass(frozen=True)
+class _ConvolutionRows:
+    rod: str
+    centers: np.ndarray
+    nodes: np.ndarray
+    trapezoid: np.ndarray
+    groups: list
+
+    def rows(self):
+        """Yield exactly normalized kernel entries for each observation."""
+        for rows, model, widths in self.groups:
+            for row, width in zip(rows, widths):
+                if width == 0:
+                    yield row, [np.searchsorted(self.nodes, self.centers[row])], [1.0]
+                    continue
+                offsets = self.nodes - self.centers[row]
+                weights = model.weights(offsets, width) * self.trapezoid
+                total = weights.sum()
+                if not np.isfinite(total) or total <= 0 or np.any(weights < 0):
+                    raise ValueError(
+                        f"{self.rod}: invalid resolution kernel at observation {row}"
+                    )
+                indices = np.flatnonzero(weights)
+                yield row, indices, weights[indices] / total
+
+    def __matmul__(self, intensity):
+        result = np.empty(self.centers.size)
+        for row, indices, weights in self.rows():
+            result[row] = np.dot(weights, intensity[indices])
+        return result
+
+
+def _pointwise_resolution_plan(
+    ctr, resolution, calculation, source_grid, cache_entries
+):
+    """Build a sparse map from source intensities to measured rows in r.l.u."""
+    centers = np.asarray(ctr.l, dtype=np.float64)
+    angles = getattr(ctr, "angles", None)
+    groups = []
+    for rows, model in _resolution_groups(ctr, resolution):
+        try:
+            widths = model.width(
+                ctr.harr[rows],
+                ctr.karr[rows],
+                centers[rows],
+                None if angles is None else angles[rows],
+            )
+            widths = _validate_widths(widths, rows.shape)
+        except (ValueError, IndexError) as exc:
+            raise ValueError(
+                f"{ctr!r}, observations starting at {rows[0]}: {exc}"
+            ) from exc
+        groups.append((rows, model, widths))
+
+    if calculation == "sample":
+        # Source points for two coincident measurements can have different widths.
+        h, k, ell, destinations, weights = [], [], [], [], []
+        for rows, model, widths in groups:
+            offsets, coefficients = model.quadrature(widths, 25)
+            source_l = centers[rows, None] + offsets
+            h.append(np.broadcast_to(ctr.harr[rows, None], source_l.shape).ravel())
+            k.append(np.broadcast_to(ctr.karr[rows, None], source_l.shape).ravel())
+            ell.append(source_l.ravel())
+            destinations.append(np.broadcast_to(rows[:, None], source_l.shape).ravel())
+            weights.append(np.broadcast_to(coefficients, source_l.shape).ravel())
+        weights = np.concatenate(weights)
+        matrix = csr_matrix(
+            (weights, (np.concatenate(destinations), np.arange(weights.size))),
+            shape=(centers.size, weights.size),
+        )
+        return (np.concatenate(h), np.concatenate(k), np.concatenate(ell)), matrix
+
+    if not (np.all(ctr.harr == ctr.harr[0]) and np.all(ctr.karr == ctr.karr[0])):
+        raise ValueError(f"{ctr!r}: rod-grid convolution requires fixed H and K")
+    nodes = (
+        np.unique(centers) if source_grid is None else np.union1d(centers, source_grid)
+    )
+    trapezoid = np.ones_like(nodes)
+    if nodes.size > 1:
+        trapezoid[0] = (nodes[1] - nodes[0]) / 2
+        trapezoid[-1] = (nodes[-1] - nodes[-2]) / 2
+        trapezoid[1:-1] = (nodes[2:] - nodes[:-2]) / 2
+
+    rows = _ConvolutionRows(repr(ctr), centers, nodes, trapezoid, groups)
+    columns, values = [None] * centers.size, [None] * centers.size
+    count = 0
+    shape = centers.size, nodes.size
+    for row, indices, weights in rows.rows():
+        count += len(indices)
+        if count > cache_entries:
+            # Wide kernels integrate a row at a time with the same full support.
+            kernel = rows
+            break
+        columns[row], values[row] = indices, weights
+    else:
+        indptr = np.cumsum([0, *(len(c) for c in columns)])
+        kernel = csr_matrix(
+            (np.concatenate(values), np.concatenate(columns), indptr), shape=shape
+        )
+    return (
+        np.full_like(nodes, ctr.harr[0]),
+        np.full_like(nodes, ctr.karr[0]),
+        nodes,
+    ), kernel
+
+
 def fast_convolve_intensity(h, k, l, intensity, resolution, angles=None):  # noqa: E741
     """Convolve field intensity on an existing irregular L grid.
 
@@ -424,6 +563,7 @@ def _new_collection(ctrs, amplitudes, *, preserve_measurement_metadata=False):
             err=None,
             phi=None,
             name=source.name,
+            resolution_labels=source.resolution_labels,
             reduction=(
                 copy.deepcopy(source.reduction)
                 if preserve_measurement_metadata

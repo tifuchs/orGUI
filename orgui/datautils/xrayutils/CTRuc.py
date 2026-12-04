@@ -612,6 +612,7 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
         q = self.B_mat @ self.refHKLTransform @ np.vstack(
             (h.ravel(), k.ravel(), l.ravel())
         )
+        stack_qz = q[2]
         multiplier = 1.0
         if self._inc_motif is not None:
             matrix, scale = self._inc_motif
@@ -622,10 +623,15 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
         if np.any(mask):
             qz = q[2, mask]
             result[mask] = _fourier(self, qz)
+            if self._inc_motif is not None and self.pos_absolute:
+                # Water rotates at its terrace anchor. The intrinsic profile
+                # uses local qz, but stacking translates along the parent normal.
+                result[mask] *= np.exp(1j * (stack_qz[mask] - qz) * self.pos_absolute)
             if getattr(self, "_placements", None) is not None:
                 heights, probabilities = self._placements
                 result[mask] *= sum(
-                    p * np.exp(1j * qz * z) for z, p in zip(heights, probabilities)
+                    p * np.exp(1j * stack_qz[mask] * z)
+                    for z, p in zip(heights, probabilities)
                 )
         return (result * multiplier).reshape(shape)
 
@@ -957,7 +963,9 @@ class UnitCell(Lattice, DomainParticipant):
         self.fitparameter_prior = []
         """
 
-        self.parameters = {"absolute": [], "relative": [], "crystallinity": []}
+        self.parameters = {
+            "absolute": [], "relative": [], "crystallinity": [], "lattice": []
+        }
         self.crystallinity = keyargs.get("crystallinity", 1.0)
         self.layer_behaviour = keyargs.get(
             "layer_behavior",
@@ -1148,6 +1156,8 @@ class UnitCell(Lattice, DomainParticipant):
     def parametersToDict(self):
         d = dict()
         d["crystallinity_value"] = self.crystallinity
+        for par in self.parameters.get("lattice", ()):
+            par.value = float(self.a[par.indices[0]])
         d["layer_crystallinity_values"] = {
             str(k): v for k, v in self.layer_crystallinity.items()
         }
@@ -1191,6 +1201,9 @@ class UnitCell(Lattice, DomainParticipant):
 
     def updateFromParameters(self):
         """Update basis from the values stored in the Parameters"""
+        lattice = self.parameters.get("lattice", ())
+        if lattice:
+            self._apply_lattice_parameters([p.value for p in lattice])
         for par in self.parameters["crystallinity"]:
             if par.value is None:
                 raise ValueError("Crystallinity parameter value is not set.")
@@ -2609,27 +2622,22 @@ class UnitCell(Lattice, DomainParticipant):
         return tuple(self.names), special
 
     def addFitParameter(self, indexarray, limits=(-np.inf, np.inf), **keyargs):
+        """Fit atom parameters or one absolute lattice length in Angstrom.
+
+        :param indexarray: An (atoms, parameters) pair or a mapping with
+            a lattice axis ("a", "b" or "c") under the key "lattice".
+        :param limits: Lower and upper fit bounds.
+        :returns: The registered fit parameter.
         """
-
-
-        Parameters
-        ----------
-        indexarray : TYPE
-            DESCRIPTION.
-        limits : list, optional
-            list with [lower, upper] bounds for the fit. The default is [-np.inf,np.inf].
-
-        Raises
-        ------
-        ValueError
-            DESCRIPTION.
-
-        Returns
-        -------
-        int
-            internal id of the parameter.
-
-        """  # noqa: E501
+        if isinstance(indexarray, dict) and "lattice" in indexarray:
+            if set(indexarray) != {"lattice"}:
+                raise ValueError("A lattice target accepts only the lattice axis")
+            par = self._lattice_parameter(indexarray["lattice"], limits, **keyargs)
+            self.parameters.setdefault("lattice", []).append(par)
+            self._apply_lattice_parameters(
+                [p.value for p in self.parameters["lattice"]]
+            )
+            return par
 
         atoms, par = indexarray
         try:
@@ -2683,6 +2691,59 @@ class UnitCell(Lattice, DomainParticipant):
         )
         self.parameters["absolute"].append(par)
         return par
+
+    def _lattice_parameter(self, axis, limits, *, name=None, initial=None, prior=None):
+        if axis not in ("a", "b", "c"):
+            raise ValueError("Lattice axis must be a, b or c")
+        index = ("a", "b", "c").index(axis)
+        name = name or f"{self.name} lattice {axis}"
+        if name in self.fitparnames or any(
+            p.indices[0] == index for p in self.parameters.get("lattice", ())
+        ):
+            raise ValueError(
+                f"Duplicate lattice fit control for {self.name} {axis} or {name!r}"
+            )
+        value = float(self.a[index] if initial is None else initial)
+        if (
+            not np.isfinite(value)
+            or value <= 0
+            or len(limits) != 2
+            or not limits[0] <= value <= limits[1]
+        ):
+            raise ValueError(
+                "Initial lattice length must be finite, positive and within bounds"
+            )
+        return Parameter(
+            name,
+            [index],
+            ParameterType.ABSOLUTE,
+            limits,
+            prior,
+            {"lattice": axis},
+            value=value,
+        )
+
+    def _apply_lattice_parameters(self, values):
+        pars = self.parameters.get("lattice", ())
+        values = np.asarray(values, dtype=float)
+        if (
+            values.shape != (len(pars),)
+            or not np.isfinite(values).all()
+            or np.any(values <= 0)
+        ):
+            raise ValueError("Lattice lengths must be finite and positive in Angstrom")
+        lengths = np.array(self.a, dtype=float)
+        for par, value in zip(pars, values):
+            lengths[par.indices[0]] = par.value = float(value)
+        if np.array_equal(lengths, self.a):
+            return
+        if self._reference_unit_cell_set:
+            real = self.R_mat @ self.refRealTransform
+            reciprocal = self.B_mat @ self.refHKLTransform
+        self.setLattice(lengths, np.degrees(self.alpha))
+        if self._reference_unit_cell_set:
+            self.refRealTransform[:] = self.R_mat_inv @ real
+            self.refHKLTransform[:] = self.B_mat_inv @ reciprocal
 
     def addCrystallinityParameter(
         self, limits=(0.0, 1.0), *, name=None, prior=None, layer=None,
@@ -3406,7 +3467,7 @@ class UnitCell(Lattice, DomainParticipant):
 
     def parameter_list(self):
         return (self.parameters["absolute"] + self.parameters["relative"]
-                + self.parameters["crystallinity"])
+                + self.parameters["crystallinity"] + self.parameters.get("lattice", []))
 
     @property
     def fitparnames(self):
@@ -3460,9 +3521,14 @@ class UnitCell(Lattice, DomainParticipant):
 
         for par in self.parameters["crystallinity"]:
             outstr += "\n" + self.fitparToStr(par)
+        for par in self.parameters.get("lattice", ()):
+            outstr += "\n" + self.fitparToStr(par)
         return outstr
 
     def fitparToStr(self, par):
+        if "lattice" in par.settings:
+            length = self.a[par.indices[0]]
+            return f"{par.name}: {par.settings['lattice']}={length:g} Angstrom"
         if par.settings.get("cell_parameter") == "crystallinity":
             value = self._crystallinity_parameter_value(par)
             return (f"{par.name}: crystallinity={value:g}, "
@@ -3554,11 +3620,18 @@ class UnitCell(Lattice, DomainParticipant):
             x0.append(self._crystallinity_parameter_value(par))
             lower.append(par.limits[0])
             upper.append(par.limits[1])
+        for par in self.parameters.get("lattice", ()):
+            x0.append(float(self.a[par.indices[0]]))
+            lower.append(par.limits[0])
+            upper.append(par.limits[1])
         return np.array(x0), np.array(lower), np.array(upper)
 
     def setFitParameters(self, x):
         scalar_offset = (len(self.parameters["absolute"])
                          + len(self.parameters["relative"]))
+        if self.parameters.get("lattice"):
+            lattice_offset = scalar_offset + len(self.parameters["crystallinity"])
+            self._apply_lattice_parameters(x[lattice_offset:])
         for val, par in zip(x[scalar_offset:], self.parameters["crystallinity"]):
             self._set_crystallinity_parameter(par, val)
             par.value = val
@@ -3577,6 +3650,12 @@ class UnitCell(Lattice, DomainParticipant):
     def setLimits(self, lim):
         scalar_offset = (len(self.parameters["absolute"])
                          + len(self.parameters["relative"]))
+        lattice_offset = scalar_offset + len(self.parameters["crystallinity"])
+        lattice = self.parameters.get("lattice", ())
+        for bounds, par in zip(lim[lattice_offset:], lattice):
+            if len(bounds) != 2 or not bounds[0] <= self.a[par.indices[0]] <= bounds[1]:
+                raise ValueError("Lattice limits must contain the current length")
+            par.limits = tuple(bounds)
         for val, par in zip(lim[scalar_offset:], self.parameters["crystallinity"]):
             self._validate_crystallinity_limits(val)
             par.limits = tuple(val)
@@ -3602,6 +3681,10 @@ class UnitCell(Lattice, DomainParticipant):
         scalar_offset = (len(self.parameters["absolute"])
                          + len(self.parameters["relative"]))
         for val, par in zip(errors[scalar_offset:], self.parameters["crystallinity"]):
+            par.error = val
+        lattice_offset = scalar_offset + len(self.parameters["crystallinity"])
+        lattice = self.parameters.get("lattice", ())
+        for val, par in zip(errors[lattice_offset:], lattice):
             par.error = val
         err_0 = errors[: len(self.parameters["absolute"])]
         err_r = errors[len(self.parameters["absolute"]) :]
@@ -3639,6 +3722,7 @@ class UnitCell(Lattice, DomainParticipant):
                 err0.append(par.error)
 
         err0.extend(par.error for par in self.parameters["crystallinity"])
+        err0.extend(par.error for par in self.parameters.get("lattice", ()))
         err0 = np.array(err0, dtype=np.float64)
         if np.any(~np.isfinite(err0)):
             raise ValueError("Some errors are non-finite or not set.")

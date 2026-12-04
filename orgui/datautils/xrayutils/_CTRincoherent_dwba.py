@@ -283,6 +283,7 @@ class SurfaceHeightDWBA:
         the outer snapshot. All terrace data is released at exit, including
         after exceptions; the next batch reads current fitted parameters.
         """
+        self._model._validate_dwba_domains()
         if self._scope is not None:
             yield self
             return

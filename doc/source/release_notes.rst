@@ -9,6 +9,7 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- CTR models can name incoherent unit-cell and water motifs, link orientations across placed components, and fit their crystal-wide populations. Kinematic surface-height calculations expose complete amplitudes at signed heights. Fits can link material lattice lengths and use measurement-specific resolution widths while retaining one fitted scale per rod.
 - Automatic UB assignments require a significant rocking peak in raw photon counts and a localized increase at the refined detector position. The count test uses the fine centroid curve's pixels and frames before detector background subtraction. The dialog uses the projected corners of the δ/γ acceptance interval to size both detector ROIs by default, with a manual pixel-size override under Peak refinement. The false-positive limit accounts for the rocking widths and apertures tested. Matching the calculated structure-factor intensity ratio is now opt-in.
 - Automatic UB search and calculated Bragg reflection addition can exclude peaks above or below the sample horizon using surface-frame gamma.
 - Automatic Bragg options now express detector and rocking tolerances in degrees and use one multiplier for broader UB retries. Manual retry limits, Q-scale estimation and refinement windows are available under Advanced settings. The status dialog can abort a running search and retain reflections already accepted.

@@ -250,6 +250,23 @@ units. Crystal-level ``addFitParameter`` can couple parameters across named
 components, and :doc:`wyckoff_fitting` covers symmetry-aware parameter binding.
 Unselected model parameters remain fixed.
 
+Fit an absolute material lattice length in Angstrom with
+``cell.addFitParameter({"lattice": "c"}, limits=(3.7, 4.0), name="film_c")``.
+For a linked film, interface and surface, register one crystal parameter:
+
+.. code-block:: python
+
+    crystal.addFitParameter(
+        {"film": {"cell": "unitcell", "lattice": "c"},
+         "interface": {"cell": "top", "lattice": "c"},
+         "cap": {"cell": "terminations", "lattice": "c"}},
+        limits=(3.7, 4.0), initial=3.84, name="film_c",
+    )
+
+The fit updates the material geometry at fixed fractional atomic coordinates.
+The measurement reference retains its original lattice. Supply an initial
+length when the selected cells start at different values.
+
 The optimizer deep-copies both the model and measurements. Changes made later
 to the originals do not change the fit; use ``optimizer.model`` for the fitted
 model and ``optimizer.xtal`` for its coherent crystal. These are the
@@ -1382,6 +1399,105 @@ complex amplitude, so requesting one is a category error rather than a
 missing feature.  ``F2`` never changes meaning with the optimizer mode; a
 reflectivity is returned from a separately named boundary, never from a
 method called ``F2``.
+
+Named incoherent orientations
+-----------------------------
+
+A unit cell or water model can declare alternative motifs. Within each
+alternative the coherent rows still add as complex amplitudes. The crystal
+adds the intensities of the complete alternatives, preserving interference with
+the substrate and other material in each realization.
+
+The orientation mixture supports kinematic scattering. A placement in a
+dependent stack must preserve the surface normal. The finite-height material
+model currently supports explicit termination cells and separate overlayers
+anchored to the mean surface. Water attached to individual finite terraces
+requires a height-dependent water model.
+
+A cell's text block can include the following lines. Each holds a probability,
+nine elements of an active Cartesian rotation or reflection in row-major order,
+and three fractional translation coordinates in the material cell. An omitted
+ID receives a unique string when the crystal loads.
+
+.. code-block:: text
+
+    Incoherent 0.7  1 0 0  0 1 0  0 0 1  0 0 0  id="native"
+    Incoherent 0.3  0 -1 0  1 0 0  0 0 1  0 0 0  id="rotated"
+
+Sharing an ID on two components makes them switch together. Distinct IDs on
+independent components produce product probabilities. A component with no
+alternatives contributes to every realization. An optional per-row
+``scale`` multiplies the local complex amplitude. For an occupied/empty
+patch, use unit matrices with scales 1 and 0 and the corresponding area
+fractions as the two probabilities.
+
+Use a placement when the whole component, including its coherent motifs and
+their positions, rotates about a common pivot. Placement translations and the
+pivot are fractional coordinates of the crystal reference cell. This example
+rotates a film and its cap together about the surface normal.
+
+.. code-block:: python
+
+    import numpy as np
+
+    identity = np.eye(3)
+    quarter_turn = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    matrices = [np.column_stack((r, np.zeros(3))) for r in (identity, quarter_turn)]
+    crystal.set_component_inc_domains(
+        ["film", "cap"], matrices, [0.7, 0.3], names=["native", "rotated"]
+    )
+    intensity = crystal.F2(h, k, l)
+    rotated = crystal.F2(h, k, l, domain_id="rotated")
+    reference = crystal.F2(h, k, l, cache_domains=False)
+
+``iter_inc_domains()`` yields the names and unconditional probability of each
+complete realization. An explicit crystal population table can override the
+local fractions. For a surface-height wrapper, ``height_distribution`` and
+``iter_height_amplitudes`` expose signed structural-layer numbers for one
+orientation. Compare the complex amplitude at a given layer with the
+corresponding ``materialize_height_state`` crystal when diagnosing a model.
+
+To fit two populations, give the crystal its starting fractions and register
+the first row as a fit parameter. The second receives the remaining fraction.
+For three or more rows, each fitted value is the fraction of the population
+remaining after the preceding rows in insertion order.
+
+.. code-block:: python
+
+    crystal.set_inc_domain_occupancies({"native": 0.7, "rotated": 0.3})
+    crystal.addFitParameter(incoherent_domain="native", name="native_fraction")
+
+To reload a complete wrapped model, save it with ``model.toFile(path)`` and
+read it with ``SXRDCrystal.fromFile(path, forward_model=True)``.
+Use ``fit_settings=True`` on both calls to save and restore the fitted
+coordinates, limits and errors alongside the model. The optimizer owns
+its constraints. ``constraintsToDict()`` exports their names, dependencies
+and bounds. Pass that record to ``constraintsFromDict()`` when restoring the
+optimizer and supply any callable constraints by name via ``functions=``.
+
+For a rod containing more than one acquisition mode, assign one resolution
+label per observation before constructing the optimizer. Set the resolution
+model for each label and the source L grid for each rod:
+
+.. code-block:: python
+
+    from orgui.datautils.xrayutils.CTRresolution import GaussianResolution
+    from orgui.datautils.xrayutils.CTRopt import CTROptimizer
+    from orgui.datautils.xrayutils.CTRplotutil import CTRCollection
+
+    rod.resolution_labels = acquisition_modes
+    opt = CTROptimizer(model, CTRCollection([rod]))
+    opt.set_resolution(
+        {"rocking": GaussianResolution(0.04), "stationary": GaussianResolution(0.06)},
+        calculation="convolve", grid={rod.ctr_id: source_l},
+    )
+    opt.prepareFit()
+
+The example widths are FWHM in reference L units. A width that depends on
+gamma or delta uses the measured central angles in radians. The calculation
+integrates intensity on each rod's source grid augmented by its measured
+centers, then takes the square root. Repeated L centers remain distinct
+observations, and the optimizer estimates one scale per scaled rod.
 
 Incoherent height domains
 ---------------------------------------------

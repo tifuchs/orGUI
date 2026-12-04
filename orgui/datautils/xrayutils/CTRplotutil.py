@@ -732,6 +732,7 @@ class CTR:
         *,
         reduction=_DEFAULT_REDUCTION,
         scan_geometry=None,
+        resolution_labels=None,
         **keyargs,
     ):
         """Create one measured CTR dataset.
@@ -747,6 +748,7 @@ class CTR:
             Explicit ``None`` is invalid.
         :param CTRScanGeometry scan_geometry:
             Optional z-mode scan rule; fixed angles are in rad.
+        :param resolution_labels: Optional resolution model name per observation.
         """
         self.hk = tuple(hk)
         h, k = hk
@@ -772,6 +774,28 @@ class CTR:
             reduction = MeasurementReduction()
         self.reduction = reduction
         self.scan_geometry = scan_geometry
+        self.resolution_labels = resolution_labels
+
+    @property
+    def resolution_labels(self):
+        """Resolution model names in observation order, or None."""
+        return getattr(self, "_resolution_labels", None)
+
+    @resolution_labels.setter
+    def resolution_labels(self, labels):
+        if labels is not None:
+            if isinstance(labels, (str, bytes)):
+                raise TypeError(
+                    "resolution_labels must supply one string per observation"
+                )
+            labels = tuple(labels)
+            if len(labels) != self.l.size or any(
+                not isinstance(label, str) or not label for label in labels
+            ):
+                raise ValueError(
+                    "resolution_labels must supply one nonempty string per observation"
+                )
+        self._resolution_labels = labels
 
     @property
     def reduction(self):
@@ -859,6 +883,10 @@ class CTR:
             "@difference": self.difference,
             "measurement_reduction": reduction_group,
         }
+        if self.resolution_labels is not None:
+            nxdict["resolution_labels"] = np.asarray(
+                [label.encode("utf-8") for label in self.resolution_labels], dtype="S"
+            )
         if self.scan_geometry is not None:
             geometry_group = {
                 "@NX_class": "NXcollection",
@@ -975,6 +1003,10 @@ class CTR:
         )
         ctr.harr = h
         ctr.karr = k
+        if "resolution_labels" in nxdict:
+            ctr.resolution_labels = [
+                _nx_text(label) for label in nxdict["resolution_labels"]
+            ]
 
         if "@difference" in nxdict:
             ctr.difference = nxdict["@difference"]
@@ -1009,6 +1041,7 @@ class CTR:
     def _select_points(self, selection):
         """Apply one point selection to every aligned CTR field."""
         old_size = self.l.size
+        labels = self.resolution_labels
         selected_reduction = _select_reduction(self.reduction, selection)
         for attribute in (
             "l",
@@ -1022,12 +1055,15 @@ class CTR:
             "ctrI",
             "croi_pix",
             "bgroi_pix",
+            "weight",
         ):
             value = getattr(self, attribute, None)
             if isinstance(value, np.ndarray) and value.ndim > 0:
                 if value.shape[0] == old_size:
                     setattr(self, attribute, value[selection])
         self.reduction = selected_reduction
+        if labels is not None:
+            self.resolution_labels = np.asarray(labels)[selection]
 
     def convertToF(self, excludeInvalid=True):
         """Convert corrected signed intensity to signed amplitude in place.
@@ -1197,7 +1233,7 @@ class CTR:
             err = None
         else:
             err = self.err
-        F_cryst = np.abs(xtal.F(self.harr, self.karr, self.l))
+        F_cryst, _ = _model_amplitude(xtal, self.harr, self.karr, self.l)
         if lognorm:
             return util.get_scale_logchi2(F_cryst, self.sfI)
         else:
@@ -1472,6 +1508,15 @@ class CTR:
         )
 
 
+def _model_amplitude(model, h, k, l, *, phase=False):  # noqa: E741
+    """Evaluate a kinematic model for plotting or amplitude scaling."""
+    coherent = getattr(model, "F", None)
+    if callable(coherent) and getattr(model, "has_coherent_amplitude", True):
+        amplitude = coherent(h, k, l)
+        return np.abs(amplitude), np.angle(amplitude) if phase else None
+    return np.sqrt(model.F2(h, k, l)), None
+
+
 class CTRCollection(list):
     def __init__(self, iterableCTRs=[], **kwargs):
         super().__init__(iterableCTRs)
@@ -1603,7 +1648,7 @@ class CTRCollection(list):
                 h, k = ctr.hk
                 harr = np.full_like(l, h)
                 karr = np.full_like(l, k)
-                F_theo = np.abs(other.F(harr, karr, l))
+                F_theo, _ = _model_amplitude(other, harr, karr, l)
                 scale = np.prod(ctr.sfI / F_theo) ** (1 / ctr.l.size)
                 F_theo *= scale
                 diffCTR = CTR((h, k), l, ctr.sfI - F_theo, name=ctr.name)
@@ -1622,30 +1667,21 @@ class CTRCollection(list):
 
     def generateCollectionFromXtal(self, xtal, samples=None, lrange=None):
         CTRs = CTRCollection()
-        if samples is not None or lrange is not None:
-            if lrange is not None:
-                for ctr in self:
-                    h, k = ctr.hk
-                    l = np.linspace(lrange[0], lrange[1], samples)  # noqa: E741
-                    h = np.full_like(l, h)
-                    k = np.full_like(l, k)
-                    F = xtal.F(h, k, l)
-                    CTRs.append(CTR(ctr.hk, l, np.abs(F), phi=np.angle(F)))
-                return CTRs
+        for ctr in self:
+            if samples is None and lrange is None:
+                h, k, ell = ctr.harr, ctr.karr, ctr.l
+                labels = ctr.resolution_labels
             else:
-                for ctr in self:
-                    h, k = ctr.hk
-                    l = np.linspace(np.amin(ctr.l), np.amax(ctr.l), samples)  # noqa: E741
-                    h = np.full_like(l, h)
-                    k = np.full_like(l, k)
-                    F = xtal.F(h, k, l)
-                    CTRs.append(CTR(ctr.hk, l, np.abs(F), phi=np.angle(F)))
-                return CTRs
-        else:
-            for ctr in self:
-                F = xtal.F(ctr.harr, ctr.karr, ctr.l)
-                CTRs.append(CTR(ctr.hk, ctr.l, np.abs(F), phi=np.angle(F)))
-            return CTRs
+                low, high = lrange if lrange is not None else (min(ctr.l), max(ctr.l))
+                ell = np.linspace(low, high, len(ctr.l) if samples is None else samples)
+                h, k = (np.full_like(ell, value) for value in ctr.hk)
+                labels = None
+            magnitude, phase = _model_amplitude(xtal, h, k, ell, phase=True)
+            predicted = CTR(ctr.hk, ell, magnitude, phi=phase, resolution_labels=labels)
+            predicted.harr = np.copy(h)
+            predicted.karr = np.copy(k)
+            CTRs.append(predicted)
+        return CTRs
 
     def toANAROD(self, filename, mode=-3):
         self._require_structure_factors("ANAROD structure-factor export")
@@ -1794,7 +1830,7 @@ class CTRCollection(list):
     def get_scale(self, xtal, omitErrors=False, lognorm=False):
         self._require_structure_factors("kinematical crystal scaling")
         hkl, F = self.get_flat()
-        F_cryst = np.abs(xtal.F(*hkl))
+        F_cryst, _ = _model_amplitude(xtal, *hkl)
         if omitErrors:
             err = None
         else:
@@ -1808,7 +1844,7 @@ class CTRCollection(list):
         self._require_structure_factors("kinematical crystal scaling")
         if individual:
             for ctr in self:
-                ctr.scaleToXtal(xtal, lognorm, omitErrors)
+                ctr.scaleToXtal(xtal, omitErrors=omitErrors, lognorm=lognorm)
         else:
             self.__imul__(self.get_scale(xtal, omitErrors, lognorm))
 

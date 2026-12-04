@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .CTRcalc import (
-    SXRDCrystal, KinematicAmplitudeResult, KinematicComponentAmplitude,
+    DomainEvent, SXRDCrystal, KinematicAmplitudeResult, KinematicComponentAmplitude,
     _broadcast_kinematic_hkl,
 )
 from .CTRdistributions import (
@@ -20,7 +20,7 @@ from .CTRdistributions import (
     SkellamProfile,
 )
 from .CTRfilm import (
-    EpitaxyInterface, Film, RoughSurface, _FrozenMaterial,
+    EpitaxyInterface, Film, RoughSurface, _FrozenMaterial, _motif_population,
 )
 from .CTRuc import UnitCell
 
@@ -91,6 +91,48 @@ def _native_linear_cells(cells):
                for cell in cells)
 
 
+def _conditional_height_plan(crystal, surface):
+    """Bind a request-local finite inventory to the current placement and trace."""
+    cache = crystal._inc_eval_cache
+    if (cache is None or not getattr(crystal, "_inc_request_placements_only", False)
+            or "_surface_state_plan" in crystal.__dict__):
+        return crystal._surface_state_plan(surface)
+    # Retaining signed interface replacements depends on whether neighbours
+    # have the same placement. A common transform leaves that decision fixed.
+    identity = (np.eye(3), np.zeros(3))
+    placements = crystal._selected_placements
+    target = placements.get(surface, identity)
+    if any(not np.array_equal(a, b)
+           for cell in crystal.uc_surface_list
+           for a, b in zip(placements.get(cell.name, identity), target)):
+        return crystal._surface_state_plan(surface)
+    key = ("finite_height_material", id(crystal), surface)
+    plan = cache.get(key)
+    if plan is None:
+        plan = crystal._surface_state_plan(surface)
+        if type(plan) is not _SurfaceStatePlan:
+            return plan
+        cells = {id(r.cell): r.cell for r in plan.records}
+        if (not plan._separate_scattering
+                and not any("F_uc" in c.__dict__ for c in crystal.uc_surface_list)
+                and _native_linear_cells([plan.source.uc_bulk, *cells.values()])):
+            cache[key] = plan
+        return plan
+    # Material, height support and overlayer anchors are fixed across this
+    # request. Never mutate the stored plan or reuse its previous HKL frame.
+    bound = copy.copy(plan)
+    bound.source = copy.copy(plan.source)
+    bound.source._selected_placements = placements.copy()
+    bound.source._inc_selection = crystal._inc_selection
+    bound.source._inc_bulk_key = crystal._inc_bulk_key
+    bound.source._inc_trace = crystal._inc_trace
+    bound.source._inc_occurrences = crystal._inc_occurrences
+    if crystal._inc_trace is not None:
+        crystal._inc_trace(DomainEvent(crystal._inc_selection, surface, "reuse",
+                                       "finite material inventory and height support"))
+    return bound
+
+
 class _SurfaceStatePlan:
     """Snapshot a connected finite-material path above protected bulk.
 
@@ -100,7 +142,14 @@ class _SurfaceStatePlan:
     """
 
     def __init__(self, crystal, *, surface):
-        self.source = copy.deepcopy(crystal, {id(crystal.dwba): None})
+        memo = {id(crystal.dwba): None}
+        cache = getattr(crystal, "_inc_eval_cache", None)
+        if cache is not None:
+            memo[id(cache)] = cache
+        trace = getattr(crystal, "_inc_trace", None)
+        if trace is not None:
+            memo[id(trace)] = trace
+        self.source = copy.deepcopy(crystal, memo)
         _copy_geometry(crystal, self.source)
         components = self.source.uc_surface_list
         names = [c.name for c in components]
@@ -271,8 +320,9 @@ class _SurfaceStatePlan:
             # A record keeps its own index's step unless its plane lies
             # outside that step's height range. The tolerance keeps distinct
             # indices at one height (merged interface sides) in index order.
-            own = block_rank[record.interval]
-            if cuts[own] - 1e-9 <= record.lower_A < cuts[own+1] + 1e-9:
+            own = block_rank.get(record.interval)
+            if (own is not None
+                    and cuts[own] - 1e-9 <= record.lower_A < cuts[own+1] + 1e-9):
                 return own
             return int(np.searchsorted(cuts[1:-1], record.lower_A, side="right"))
 
@@ -297,6 +347,25 @@ class _SurfaceStatePlan:
         self.records = tuple(protected + removable)
         self._protected = tuple(protected)
         self._removable = tuple(removable)
+        # An interface has signed replacements for material already counted by
+        # its neighbouring film. They cancel as matter at the same front, but
+        # cancel as amplitudes only if they carry the same scattering transform.
+        placements = getattr(self.source, "_selected_placements", {})
+        identity = (np.eye(3), np.zeros(3))
+        outer = placements.get(self.surface.name, identity)
+        self._separate_scattering = any(
+            any(not np.array_equal(a, b) for a, b in zip(
+                placements.get(component.name, identity), outer))
+            for component in ordered
+        ) or any(getattr(r.cell, "_inc_inner_domains", None) is not None
+                 for r in records)
+        self._scattering_records = self._removable
+        self._scattering_ranks = self._ranks
+        if self._separate_scattering:
+            self._scattering_records = tuple(
+                r for r in records if r.owner in self.films)
+            self._scattering_ranks = tuple(
+                step(combined[_geometry_key(r)]) for r in self._scattering_records)
         self.initial_inventory = self._selected_material(0)[3]
         self._overlayers = []
         if len(overlayer_indices):
@@ -366,7 +435,8 @@ class _SurfaceStatePlan:
             expected = geometry.film_uc
             matrix = self.surface._with_below_translation(
                 geometry.film_matrix, expected)
-            if (record.owner != self.top_film.name or record.weight != 1.
+            if (record.owner != self.top_film.name
+                    or record.weight != _motif_population(self.top_film.unitcell)
                     or not np.array_equal(record.cell.basis, expected.basis)
                     or not np.array_equal(record.cell.names, expected.names)
                     or not np.array_equal(record.cell.a, expected.a)
@@ -380,13 +450,14 @@ class _SurfaceStatePlan:
 
     def _extra_records(self, height):
         surface = self.surface
+        film_population = _motif_population(self.top_film.unitcell)
         records = []
         for index in range(max(0, height)):
             geometry = surface._layer_domain_geometry(index)
             matrix = surface._with_below_translation(
                 geometry.film_matrix, geometry.film_uc)
             records.append(_MaterialRecord(
-                self.top_film.name, "growth", geometry.film_uc, matrix, 1.,
+                self.top_film.name, "growth", geometry.film_uc, matrix, film_population,
                 0., 0., ("growth", index)))
         depth = max(len(c.crystallinity_layers)
                     for c in surface.termination_cells.values())
@@ -397,7 +468,7 @@ class _SurfaceStatePlan:
                 ("termination", geometry.surface_uc, geometry.surface_matrix,
                  surface._termination_domain_occupancy[geometry.layer_id]),
                 ("termination_reference", geometry.reference_uc,
-                 geometry.reference_matrix, -1.),
+                 geometry.reference_matrix, -film_population),
             ):
                 records.append(_MaterialRecord(
                     self.top_film.name, role, cell,
@@ -448,6 +519,14 @@ class _SurfaceStatePlan:
         crystal.domains = ([copy.deepcopy(self.domains) for _ in range(count)]
                            + [copy.deepcopy(domains)
                               for _, _, domains in self._overlayers])
+        placements = getattr(source, "_selected_placements", {})
+        crystal._selected_placements = {
+            cell.name: placements[cell.name] for cell in cells
+            if cell.name in placements}
+        crystal._inc_eval_cache = getattr(source, "_inc_eval_cache", None)
+        crystal._inc_bulk_key = getattr(source, "_inc_bulk_key", None)
+        crystal._inc_trace = getattr(source, "_inc_trace", None)
+        crystal._inc_selection = getattr(source, "_inc_selection", ())
         _copy_geometry(source, crystal)
         return crystal
 
@@ -465,6 +544,10 @@ class _SurfaceStatePlan:
             inventory.setdefault(owner, {})
         if any(v < -1e-10 for values in inventory.values() for v in values.values()):
             raise ValueError("Exposed motif creates negative material inventory")
+        if self._separate_scattering:
+            retained = [r for r, k in zip(self._scattering_records,
+                                          self._scattering_ranks)
+                        if k < keep]
         return keep, retained, extra, inventory
 
     def _iter_kinematic_amplitudes(self, indices, h, k, l):  # noqa: E741
@@ -488,7 +571,7 @@ class _SurfaceStatePlan:
         # oracle rather than assuming that an unknown evaluator is additive.
         bulk = self.source.uc_bulk
         native_cells = [bulk, *cells.values()]
-        if not _native_linear_cells(native_cells):
+        if self._separate_scattering or not _native_linear_cells(native_cells):
             for index in indices:
                 yield int(index), self.state(index).crystal.F(h, k, l)
             return
@@ -497,12 +580,14 @@ class _SurfaceStatePlan:
 
         coordinates, shape = _broadcast_kinematic_hkl(h, k, l)
         hkl = np.vstack(coordinates)
-        common = self._crystal(self._protected)
+        reuse_motifs = getattr(self.source, "_inc_eval_cache", None) is not None
+        common = self._crystal(() if reuse_motifs else self._protected)
         protected = common.F(*coordinates)
         # Removable components share outer domains. Their native carrier must
         # not borrow the independent domains of a common overlayer.
-        carrier = common if self._protected else self._crystal(
-            self._removable[:1])
+        carrier = None
+        if not reuse_motifs:
+            carrier = common if self._protected else self._crystal(self._removable[:1])
         templates = {}
         for key, original in cells.items():
             cell = copy.copy(original)
@@ -512,7 +597,7 @@ class _SurfaceStatePlan:
                                       self.source.reference_rotation)
             templates[key] = cell
 
-        def _amplitude(records):
+        def native_amplitude(records):
             grouped = {}
             for record in records:
                 key = id(record.cell)
@@ -530,20 +615,76 @@ class _SurfaceStatePlan:
             return sum(carrier._iter_scaled_contributions(
                 0, hkl, lambda _unused, h, k, ell: component.F_uc(h, k, ell)))
 
+        if reuse_motifs:
+            amplitude_for_records = self._translated_motif_evaluator(hkl, templates)
+            protected = protected + amplitude_for_records(self._protected)
+        else:
+            amplitude_for_records = native_amplitude
         retained_amplitude = np.zeros_like(protected)
         growth_amplitude = np.zeros_like(protected)
         previous_keep = previous_growth = 0
         for index, keep, extra in selections:
             for rank in range(previous_keep, keep):
-                retained_amplitude += _amplitude(self._slot_records[rank])
-            growth_amplitude += _amplitude(
+                retained_amplitude += amplitude_for_records(self._slot_records[rank])
+            growth_amplitude += amplitude_for_records(
                 r for r in extra if r.role == "growth"
                 and r.interval[1] >= previous_growth)
-            termination = _amplitude(r for r in extra if r.role != "growth")
+            termination = amplitude_for_records(r for r in extra if r.role != "growth")
             amplitude = (protected + retained_amplitude
                          + growth_amplitude + termination)
             yield index, amplitude.reshape(shape)
             previous_keep, previous_growth = keep, max(0, index)
+
+    def _translated_motif_evaluator(self, hkl, templates):
+        """Reuse each motif at fixed outer HKL and Cartesian linear transform."""
+        placement = self.source._selected_placements.get(self.surface.name)
+        phase = 1.
+        if placement is not None:
+            rotation, delta = placement
+            if np.any(delta):
+                phase = np.exp(2j * np.pi * (delta @ hkl))
+            hkl = rotation @ hkl
+        frames = [(matrix @ hkl, occupancy * phase)
+                  for matrix, occupancy in self.domains]
+        coordinates = {}
+        motifs = {}
+        trace = self.source._inc_trace
+
+        def evaluate(records):
+            total = 0.
+            for record in records:
+                if record.weight == 0.:
+                    continue
+                key = id(record.cell)
+                template = templates[key]
+                linear = record.matrix[:, :3]
+                shift = record.matrix[:, 3]
+                for i, (frame, scale) in enumerate(frames):
+                    cache_key = key, i, linear.tobytes()
+                    if trace is not None:
+                        owner = (self.surface.name if record.role in {
+                            "growth", "termination", "termination_reference"}
+                            else record.interval[0])
+                        trace(DomainEvent(self.source._inc_selection, owner,
+                                          "reuse" if cache_key in motifs else "compute",
+                                          "native motif at fixed transformed HKL"))
+                    if cache_key not in motifs:
+                        motif = copy.copy(template)
+                        motif.coherentDomainMatrix = [
+                            np.column_stack((linear, np.zeros(3)))]
+                        motif.coherentDomainOccupancy = [1.]
+                        area_ratio = self.source.reference_area / motif.uc_area
+                        motifs[cache_key] = scale * area_ratio * motif.F_uc(*frame)
+                    amplitude = record.weight * motifs[cache_key]
+                    if np.any(shift):
+                        if (key, i) not in coordinates:
+                            coordinates[key, i] = template.refHKLTransform @ frame
+                        amplitude = amplitude * np.exp(
+                            2j * np.pi * (shift @ coordinates[key, i]))
+                    total = total + amplitude
+            return total
+
+        return evaluate
 
     def _front_height(self, index):
         """Return the physical structural-front coordinate in Angstrom."""
@@ -586,7 +727,8 @@ class _SurfaceStatePlan:
             if probability == 0:
                 continue
             keep = len(self._intervals) + min(int(index), 0)
-            selected = [*(r for r, k in zip(self._removable, self._ranks) if k < keep),
+            selected = [*(r for r, k in zip(self._scattering_records,
+                                             self._scattering_ranks) if k < keep),
                         *self._extra_records(int(index))]
             records.extend(_MaterialRecord(
                 r.owner, r.role, r.cell, r.matrix, r.weight*probability,

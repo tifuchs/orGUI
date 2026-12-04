@@ -24,21 +24,13 @@ def _canonical(names):
     return tuple(sorted(set(names)))
 
 
-def _check_rows(matrices, occupancies, names, scales=None):
+def _check_local_populations(names, occupancies):
     if isinstance(names, str):
-        raise ValueError("Pass one domain name per matrix")
-    mats = [np.array(m, dtype=float, copy=True) for m in matrices]
+        raise ValueError("Pass one domain name per occupancy")
     ids = list(names)
     weights = np.asarray(occupancies, dtype=float)
-    amplitudes = (
-        np.ones(len(ids)) if scales is None else np.asarray(scales, dtype=float)
-    )
-    if (
-        len(mats) != len(ids)
-        or weights.shape != (len(ids),)
-        or amplitudes.shape != (len(ids),)
-    ):
-        raise ValueError("Domain matrices, names, probabilities and scales must align")
+    if weights.shape != (len(ids),):
+        raise ValueError("Domain names and probabilities must align")
     if any(not isinstance(name, str) or not name for name in ids) or len(
         set(ids)
     ) != len(ids):
@@ -56,6 +48,17 @@ def _check_rows(matrices, occupancies, names, scales=None):
         raise ValueError(
             "Domain probabilities must be finite, nonnegative and sum to one"
         )
+    return ids, weights.tolist()
+
+
+def _check_rows(matrices, occupancies, names, scales=None):
+    ids, weights = _check_local_populations(names, occupancies)
+    mats = [np.array(m, dtype=float, copy=True) for m in matrices]
+    amplitudes = (
+        np.ones(len(ids)) if scales is None else np.asarray(scales, dtype=float)
+    )
+    if len(mats) != len(ids) or amplitudes.shape != (len(ids),):
+        raise ValueError("Domain matrices, names, probabilities and scales must align")
     if not np.isfinite(amplitudes).all() or np.any((amplitudes < 0) | (amplitudes > 1)):
         raise ValueError("Domain amplitude scales must be within [0, 1]")
     for matrix in mats:
@@ -69,7 +72,7 @@ def _check_rows(matrices, occupancies, names, scales=None):
             raise ValueError(
                 "Expected a finite orthogonal 3x3 operation and fractional translation"
             )
-    return mats, weights.tolist(), ids, amplitudes.tolist()
+    return mats, weights, ids, amplitudes.tolist()
 
 
 class DomainParticipant:
@@ -81,6 +84,11 @@ class DomainParticipant:
         self.incoherentDomainId = []
         self.incoherentDomainAmplitudeScale = []
         self._inc_motif = None
+
+    def __setstate__(self, state):
+        if "incoherentDomainId" not in state:
+            self._init_inc_domains()
+        self.__dict__.update(state)
 
     def set_inc_domains(self, matrices, occupancies, *, names, amplitude_scales=None):
         """Set motif alternatives in Cartesian axes with fractional translations."""
@@ -342,26 +350,53 @@ def _default_block(rows):
 class _DomainPlan:
     def __init__(self, crystal, table):
         self.rows = []
+        self.owner_types = set()
         seen = set()
-        for _, obj in _walk_sources(crystal):
+        owner_paths = set()
+        ambiguous = None
+        for path, obj in _walk_sources(crystal):
+            self.owner_types.add(type(obj))
+            if path in owner_paths:
+                ambiguous = path
+            owner_paths.add(path)
             ids = getattr(obj, "incoherentDomainId", ())
+            weights = getattr(obj, "incoherentDomainOccupancy", ())
+            matrices = getattr(obj, "incoherentDomainMatrix", ())
+            scales = getattr(obj, "incoherentDomainAmplitudeScale", ())
             if id(obj) in seen or not (
-                ids or getattr(obj, "incoherentDomainMatrix", ())
+                len(ids) or len(matrices) or len(weights) or len(scales)
             ):
                 continue
             seen.add(id(obj))
-            _check_rows(
-                obj.incoherentDomainMatrix,
-                obj.incoherentDomainOccupancy,
-                ids,
-                obj.incoherentDomainAmplitudeScale,
-            )
-            self.rows.append(dict(zip(ids, obj.incoherentDomainOccupancy)))
+            try:
+                if hasattr(obj, "incoherentDomainMatrix"):
+                    _check_rows(
+                        matrices,
+                        weights,
+                        ids,
+                        getattr(obj, "incoherentDomainAmplitudeScale", None),
+                    )
+                else:
+                    # A non-affine participant (such as a termination selector)
+                    # needs only named, normalized local probabilities.
+                    _check_local_populations(ids, weights)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid domain declarations at {path!r}: {exc}"
+                ) from exc
+            self.rows.append(dict(zip(ids, weights)))
+        self.has_local_states = bool(self.rows)
+        checked = set()
         for row in crystal._inc_placements.values():
-            crystal._check_inc_placement_normal(row.incoherentDomainMatrix)
+            token = id(row.incoherentDomainMatrix)
+            if token not in checked:
+                crystal._check_inc_placement_normal(row.incoherentDomainMatrix)
+                checked.add(token)
             self.rows.append(
                 dict(zip(row.incoherentDomainId, row.incoherentDomainOccupancy))
             )
+        if self.rows and ambiguous is not None:
+            raise ValueError(f"Ambiguous domain owner path {ambiguous!r}")
         self.names = set().union(*self.rows)
         self.blocks = []
         remaining = list(self.rows)
@@ -439,6 +474,11 @@ class _IncCrystal:
         self._inc_trace = None
         self._inc_selection = ()
 
+    def __setstate__(self, state):
+        if "_inc_placements" not in state:
+            self._init_inc_crystal()
+        self.__dict__.update(state)
+
     def newIncoherentDomainId(self):  # noqa: N802
         """Reserve a unique crystal-scoped name for an incoherent alternative."""
         used = {
@@ -507,9 +547,8 @@ class _IncCrystal:
         ):
             basis = self.reference_rotation @ self.reference_uc.B_mat
             normal = basis[:, 2] / np.linalg.norm(basis[:, 2])
-            if any(
-                not np.allclose(m[:, :3] @ normal, normal, rtol=0, atol=1e-9)
-                for m in matrices
+            if matrices and np.any(
+                np.abs(np.asarray(matrices)[:, :, :3] @ normal - normal) > 1e-9
             ):
                 raise ValueError(
                     "Dependent stack placements must preserve the surface normal"
@@ -612,12 +651,16 @@ class _IncCrystal:
         return par
 
     def _has_inc_domains(self):
+        if getattr(self, "_inc_request_placements_only", False):
+            return False
         return bool(
             self._inc_table
             or self._inc_placements
             or any(
-                getattr(o, "incoherentDomainId", ())
-                or getattr(o, "incoherentDomainMatrix", ())
+                len(getattr(o, "incoherentDomainId", ()))
+                or len(getattr(o, "incoherentDomainMatrix", ()))
+                or len(getattr(o, "incoherentDomainOccupancy", ()))
+                or len(getattr(o, "incoherentDomainAmplitudeScale", ()))
                 for _, o in _walk_sources(self)
             )
         )
@@ -670,18 +713,7 @@ class _IncCrystal:
             )
             if resolved.enable_uc_stacking or resolved._stack_policy is not None:
                 resolved.apply_stacking()
-        basis = self.reference_rotation @ self.reference_uc.B_mat
-        real = self.reference_rotation @ self.reference_uc.R_mat
-        for target, rows in self._inc_placements.items():
-            (name,) = selected.intersection(rows.incoherentDomainId)
-            matrix = rows.incoherentDomainMatrix[rows.incoherentDomainId.index(name)]
-            linear = matrix[:, :3]
-            transform = np.linalg.solve(basis, linear.T @ basis)
-            displacement = (
-                np.linalg.solve(real, (np.eye(3) - linear) @ real @ rows.pivot)
-                + matrix[:, 3]
-            )
-            resolved._selected_placements[target] = (transform, displacement)
+        resolved._selected_placements.update(self._selection_placements(selected))
         resolved._inc_placements.clear()
         resolved._inc_table.clear()
         resolved.parameters["domain"].clear()
@@ -692,29 +724,127 @@ class _IncCrystal:
         )
         return resolved
 
+    def _selection_placements(self, selected, transforms=None):
+        result = {}
+        basis = self.reference_rotation @ self.reference_uc.B_mat
+        real = self.reference_rotation @ self.reference_uc.R_mat
+        if transforms is None:
+            transforms = {}
+        for target, rows in self._inc_placements.items():
+            (name,) = selected.intersection(rows.incoherentDomainId)
+            matrix = rows.incoherentDomainMatrix[rows.incoherentDomainId.index(name)]
+            key = matrix.tobytes(), rows.pivot.tobytes()
+            if key not in transforms:
+                linear = matrix[:, :3]
+                rotation = np.linalg.solve(basis, linear.T @ basis)
+                shift = matrix[:, 3].copy()
+                if np.any(rows.pivot):
+                    shift += np.linalg.solve(
+                        real, (np.eye(3) - linear) @ real @ rows.pivot
+                    )
+                transforms[key] = rotation, shift
+            result[target] = transforms[key]
+        return result
+
+    @staticmethod
+    def _coherent_inc_intensity(context):
+        return np.abs(context.coherent.total) ** 2
+
+    def _can_reuse_placement_geometry(self, plan, evaluate):
+        from .CTRcalc import SXRDCrystal
+        from .CTRfilm import EpitaxyInterface, Film, PoissonSurface, SkellamSurface
+        from .CTRincoherent import PoissonHeightDomains, SurfaceHeightDomains
+        from .CTRuc import UnitCell, WaterModel
+
+        if (
+            not self._inc_placements
+            or plan.has_local_states
+            or type(self) is not SXRDCrystal
+        ):
+            return False
+        native_owners = {
+            UnitCell,
+            WaterModel,
+            Film,
+            EpitaxyInterface,
+            PoissonSurface,
+            SkellamSurface,
+        }
+        if not plan.owner_types.issubset(native_owners):
+            return False
+        return evaluate is self._coherent_inc_intensity or (
+            type(getattr(evaluate, "__self__", None))
+            in (SurfaceHeightDomains, PoissonHeightDomains)
+            and evaluate.__func__ is SurfaceHeightDomains._conditional_F2
+        )
+
     def _reduce_domains(self, h, k, l, *, domain_id, cache_domains, trace, evaluate):  # noqa: E741
         from .CTRincoherent import KinematicIncoherentContext
+        from ._CTRdomain_cache import _OccurrenceAmplitudes
 
         result = None
         cache = {} if cache_domains else None
-        for selection, probability in self._domain_plan().select(domain_id):
-            resolved = self._materialize_inc(selection)
-            resolved._inc_eval_cache = cache
-            resolved._inc_trace = trace
-            context = KinematicIncoherentContext(resolved, h, k, l)
-            context.domain_id = selection
-            context.cache_domains = cache_domains
-            context.trace = trace
-            context.source_crystal = self
-            if trace:
-                trace(
-                    DomainEvent(
-                        selection,
-                        "crystal",
-                        "complete" if cache is None else "compute",
-                        "selected domain realization",
+        plan = self._domain_plan()
+        reuse_geometry = cache_domains and self._can_reuse_placement_geometry(
+            plan, evaluate
+        )
+        resolved = None
+        transforms = {}
+        try:
+            for selection, probability in plan.select(domain_id):
+                if reuse_geometry:
+                    if resolved is None:
+                        # Pose changes only the enclosing reciprocal-space query. Keep
+                        # lazy native layer/stack caches on one detached request copy.
+                        resolved = copy.deepcopy(self)
+                        resolved._inc_placements.clear()
+                        resolved._inc_table.clear()
+                        resolved.parameters["domain"].clear()
+                        resolved.fit_metadata_cache = None
+                        resolved._inc_request_placements_only = True
+                        if (
+                            resolved.enable_uc_stacking
+                            or resolved._stack_policy is not None
+                        ):
+                            resolved.apply_stacking()
+                            resolved._inc_ready_stack_id = id(resolved)
+                    resolved._selected_placements = self._selection_placements(
+                        set(selection), transforms
                     )
+                    resolved._inc_selection = selection
+                else:
+                    resolved = self._materialize_inc(selection)
+                resolved._inc_eval_cache = cache
+                resolved._inc_trace = trace
+                if cache is not None:
+                    resolved._inc_occurrences = _OccurrenceAmplitudes(
+                        self, selection, cache, trace
+                    )
+                    resolved._inc_bulk_key = (
+                        resolved._inc_occurrences.selected_bulk_key()
+                    )
+                context = KinematicIncoherentContext(
+                    resolved,
+                    h,
+                    k,
+                    l,
+                    domain_id=selection,
+                    cache_domains=cache_domains,
+                    trace=trace,
                 )
-            weighted = probability * evaluate(context)
-            result = weighted if result is None else result + weighted
-        return result
+                context.source_crystal = self
+                if trace:
+                    trace(
+                        DomainEvent(
+                            selection,
+                            "crystal",
+                            "complete" if cache is None else "compute",
+                            "selected domain realization",
+                        )
+                    )
+                weighted = probability * evaluate(context)
+                result = weighted if result is None else result + weighted
+            return result
+        finally:
+            if cache is not None:
+                cache.clear()

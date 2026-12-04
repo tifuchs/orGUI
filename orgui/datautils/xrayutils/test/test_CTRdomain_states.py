@@ -1,10 +1,47 @@
 """Incoherent crystal domain assignment, selection and portable fit state."""
 
+import copy
+import pickle
+
 import numpy as np
 import pytest
 
 from .. import CTRcalc
 from .test_CTRcrystallinity import _cell, _hkl
+
+
+@pytest.mark.parametrize(
+    "restore", [copy.deepcopy, lambda m: pickle.loads(pickle.dumps(m))]
+)
+def test_legacy_objects_acquire_empty_domain_state(restore):
+    """Old saved cells, water and crystals can scatter and acquire new alternatives."""
+    water = CTRcalc.WaterModel([3, 3, 4], [90] * 3, name="water")
+    crystal = CTRcalc.SXRDCrystal(_cell("bulk"), _cell("patch"), water)
+    crystal.setEnergy(10000.0)
+    expected = crystal.F2(*_hkl())
+    for obj in [crystal, crystal.uc_bulk, *crystal.uc_surface_list]:
+        for field in list(vars(obj)):
+            if field.startswith(("_inc_", "incoherentDomain", "_selected_placements")):
+                delattr(obj, field)
+    restored = restore(crystal)
+    np.testing.assert_allclose(restored.F2(*_hkl()), expected)
+    name = restored.newIncoherentDomainId()
+    for cell in (restored["patch"], restored["water"]):
+        cell.set_inc_domains([_matrix()], [1.0], names=[name])
+    assert list(restore(restored).iter_inc_domains()) == [((name,), 1.0)]
+
+
+@pytest.mark.parametrize(
+    "field", ["incoherentDomainOccupancy", "incoherentDomainAmplitudeScale"]
+)
+def test_misaligned_passive_domain_lists_fail_on_evaluation_and_save(field):
+    """Editing a single parallel list is visible even on an otherwise passive owner."""
+    crystal = CTRcalc.SXRDCrystal(_cell("bulk"), _cell("patch"))
+    getattr(crystal["patch"], field).append(0.5)
+    with pytest.raises(ValueError, match="patch"):
+        crystal.F2(*_hkl())
+    with pytest.raises(ValueError, match="patch"):
+        crystal.toStr()
 
 
 def _matrix(rotation=None, shift=(0.0, 0.0, 0.0)):

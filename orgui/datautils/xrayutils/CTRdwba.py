@@ -910,6 +910,9 @@ class DWBAState:
                 self._batch_reuse = True
 
     def _require_available(self):
+        crystal = self._crystal
+        if crystal._has_inc_domains() or crystal._inc_selection:
+            raise ValueError("Incoherent affine domains require kinematic evaluation")
         if not HAS_CPP_ACCEL or not hasattr(
             _CTRcalc_cpp, "unitcell_F_DWBA_records"
         ):

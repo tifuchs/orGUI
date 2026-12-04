@@ -30,7 +30,7 @@ __email__ = "tfuchs@cornell.edu"
 
 import copy
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -83,6 +83,63 @@ _SCALE_QUANTITIES = {
 }
 _SCALE_QUANTITY_KEYS = {value: key for key, value in _SCALE_QUANTITIES.items()}
 _DWBA_ANGLE_NAMES = ("alpha", "delta", "gamma", "omega", "chi", "phi")
+# Eight million cached CSR entries occupy about 96 MB across all rods.
+_RESOLUTION_CACHE_ENTRIES = 8_000_000
+
+
+@dataclass(frozen=True)
+class _NamedConstraint:
+    names: tuple
+    coefficients: tuple | None
+    function: Callable | None
+    lower: float | None
+    upper: float | None
+
+    def __post_init__(self):
+        if (
+            not self.names
+            or any(not isinstance(p, str) or not p for p in self.names)
+            or len(set(self.names)) != len(self.names)
+        ):
+            raise ValueError("Constraint parameter names must be nonempty and unique")
+        if self.lower is None and self.upper is None:
+            raise ValueError("A constraint requires a lower or upper bound")
+        for bound in (self.lower, self.upper):
+            if bound is not None and (
+                np.ndim(bound) != 0 or np.asarray(bound).dtype.kind not in "uif"
+                or not np.isfinite(bound)
+            ):
+                raise ValueError("Constraint bounds must be finite")
+        if (
+            self.lower is not None
+            and self.upper is not None
+            and self.lower > self.upper
+        ):
+            raise ValueError("Constraint lower bound exceeds its upper bound")
+        if self.coefficients is None:
+            if not callable(self.function):
+                raise ValueError("Callable constraints require a bound function")
+        elif (
+            len(self.coefficients) != len(self.names)
+            or not np.isfinite(self.coefficients).all()
+        ):
+            raise ValueError(
+                "Constraint coefficients must be finite and aligned with the names"
+            )
+
+    def residuals(self, parameters):
+        """Yield lower then upper residuals for this scalar constraint."""
+        values = {name: parameters[name] for name in self.names}
+        if self.function is None:
+            value = np.dot(self.coefficients, list(values.values()))
+        else:
+            value = self.function(values)
+        if np.ndim(value) != 0 or not np.isrealobj(value) or not np.isfinite(value):
+            raise ValueError("Constraint function must return one finite real value")
+        if self.lower is not None:
+            yield self.lower - value
+        if self.upper is not None:
+            yield value - self.upper
 
 
 class CTROptimizer:
@@ -118,6 +175,9 @@ class CTROptimizer:
         self._scale_policy_overrides = {}
         self.scaling = util.get_scale_chi2
         self.resolution = None
+        self._resolution_grid = None
+        self._pointwise_plans = ()
+        self._pointwise_key = None
         self.resolution_calculation = "sample"
         self._fit_resolution = False
         self._resolution_bounds = None
@@ -129,6 +189,7 @@ class CTROptimizer:
         self._dwba_bulk_attenuation = 0.0
         self._prepared = False
         self._dw_zconstraints = False
+        self._named_constraints = {}
         self.nic = 0
         self.callbacks = []
         self.errors = None
@@ -316,6 +377,8 @@ class CTROptimizer:
                 "bulk_attenuation must be a finite nonnegative scalar"
             )
         enabled = bool(enabled)
+        if enabled and self._uses_pointwise_resolution():
+            raise ValueError("Per-point resolution requires kinematical fitting")
         if (
             enabled != self._dwba_enabled
             or attenuation != self._dwba_bulk_attenuation
@@ -440,6 +503,8 @@ class CTROptimizer:
             self.model.validate(forward_model="dwba")
         if not isinstance(self.xtal, SXRDCrystal):
             raise TypeError("DWBA fitting requires an SXRDCrystal model")
+        if self.xtal._has_inc_domains():
+            raise ValueError("DWBA with incoherent affine domains is unsupported")
         if self._fit_resolution and self.resolution_calculation == "sample":
             raise ValueError(
                 "DWBA fitting does not support fitted-width resolution sampling; "
@@ -468,28 +533,75 @@ class CTROptimizer:
                     "angle records"
                 )
 
-    def set_resolution(self, resolution, calculation=None):
+    def set_resolution(self, resolution, calculation=None, *, grid=None):
         """Set the L-direction resolution model used for calculated CTRs.
 
-        :param CTRresolution.ResolutionFunction resolution:
-            Resolution model evaluated in r.l.u. along each CTR. Pass ``None``
-            to use unbroadened structure factors.
+        :param resolution:
+            Resolution model evaluated in r.l.u. along each CTR, or a mapping
+            from observation labels to fixed resolution models. Pass ``None``
+            to use unbroadened structure factors. A mapping, an explicit grid
+            or ``None`` disables fitted resolution parameters. Call
+            :meth:`prepareFit` again before evaluating the new configuration.
         :param str calculation:
             Optional resolution calculation mode: ``"sample"`` evaluates
             structure factors at quadrature points, while ``"convolve"``
             convolves calculated values on the existing L grid.
+        :param grid: Optional mapping of full rod IDs to source L nodes in
+            reference r.l.u. for kinematic convolution. The integration nodes
+            include the measured L centers as well as the supplied nodes.
         :raises TypeError:
             If ``resolution`` is neither ``None`` nor a resolution model.
         """
-        if resolution is not None and not isinstance(
+        if isinstance(resolution, Mapping):
+            resolution = dict(resolution)
+            if not resolution or any(
+                not isinstance(key, str)
+                or not isinstance(model, CTRresolution.ResolutionFunction)
+                for key, model in resolution.items()
+            ):
+                raise TypeError(
+                    "resolution mapping must associate names with resolution functions"
+                )
+        elif resolution is not None and not isinstance(
             resolution, CTRresolution.ResolutionFunction
         ):
             raise TypeError("resolution must be a ResolutionFunction or None")
-        if calculation is not None and calculation not in {"sample", "convolve"}:
+        calculation = (
+            self.resolution_calculation if calculation is None else calculation
+        )
+        if calculation not in {"sample", "convolve"}:
             raise ValueError("calculation must be 'sample' or 'convolve'")
+        if self._dwba_enabled and (grid is not None or isinstance(resolution, Mapping)):
+            raise ValueError(
+                "Per-point resolution and source grids require kinematical fitting"
+            )
+        if grid is not None:
+            if calculation != "convolve" or resolution is None:
+                raise ValueError(
+                    "A resolution source grid requires calculation='convolve'"
+                )
+            if not isinstance(grid, Mapping) or set(grid) != {
+                c.ctr_id for c in self.CTRs
+            }:
+                raise ValueError("Supply one resolution grid per full measured rod ID")
+            grid = {
+                key: np.array(nodes, dtype=float, copy=True)
+                for key, nodes in grid.items()
+            }
+            for key, nodes in grid.items():
+                if nodes.ndim != 1 or not nodes.size or not np.all(np.isfinite(nodes)):
+                    raise ValueError(f"Rod {key!r}: expected a finite 1D L grid")
         self.resolution = resolution
-        if calculation is not None:
-            self.resolution_calculation = calculation
+        self.resolution_calculation = calculation
+        self._resolution_grid = grid
+        self._pointwise_key = None
+        self._pointwise_plans = ()
+        if self._fit_resolution and (
+            resolution is None or self._uses_pointwise_resolution()
+        ):
+            self._fit_resolution = False
+            self._resolution_bounds = self.resolution_errors = None
+            self._require_reprepare()
         self._invalidate_resolution_cache()
 
     def set_resolution_calculation(self, calculation):
@@ -503,6 +615,8 @@ class CTROptimizer:
         """
         if calculation not in {"sample", "convolve"}:
             raise ValueError("calculation must be 'sample' or 'convolve'")
+        if calculation != "convolve" and self._resolution_grid is not None:
+            raise ValueError("A resolution source grid requires calculation='convolve'")
         self.resolution_calculation = calculation
         self._invalidate_resolution_cache()
 
@@ -556,7 +670,8 @@ class CTROptimizer:
         :raises ValueError:
             If either bound sequence does not contain three valid bounds.
         """
-        self.set_resolution(resolution, calculation=calculation)
+        if not isinstance(resolution, CTRresolution.ResolutionFunction):
+            raise TypeError("Only a single resolution function can have fitted widths")
         lower_bounds = np.asarray(lower_bounds, dtype=np.float64)
         higher_bounds = np.asarray(higher_bounds, dtype=np.float64)
         if lower_bounds.shape != (3,) or higher_bounds.shape != (3,):
@@ -568,6 +683,7 @@ class CTROptimizer:
             or np.any(lower_bounds > higher_bounds)
         ):
             raise ValueError("Resolution bounds must be finite and nonnegative")
+        self.set_resolution(resolution, calculation=calculation)
         self._fit_resolution = True
         self._resolution_bounds = (lower_bounds, higher_bounds)
         self._require_reprepare()
@@ -612,6 +728,53 @@ class CTROptimizer:
             self._resolution_input_ctrs = copy.deepcopy(self.CTRs)
         return self._resolution_input_ctrs
 
+    def _uses_pointwise_resolution(self):
+        return self._resolution_grid is not None or isinstance(self.resolution, Mapping)
+
+    def _pointwise_geometry_key(self):
+        models = (
+            self.resolution.items()
+            if isinstance(self.resolution, Mapping)
+            else ((None, self.resolution),)
+        )
+        return (
+            self.resolution_calculation,
+            tuple((name, id(model)) for name, model in models),
+            tuple(CTRresolution._resolution_geometry_key(ctr) for ctr in self.CTRs),
+        )
+
+    def _pointwise_predictions(self):
+        key = self._pointwise_geometry_key()
+        if self._pointwise_key != key:
+            plans = []
+            cache_entries = _RESOLUTION_CACHE_ENTRIES // len(self.CTRs)
+            for ctr in self.CTRs:
+                grid = (
+                    None
+                    if self._resolution_grid is None
+                    else self._resolution_grid[ctr.ctr_id]
+                )
+                plans.append(
+                    CTRresolution._pointwise_resolution_plan(
+                        ctr,
+                        self.resolution,
+                        self.resolution_calculation,
+                        grid,
+                        cache_entries,
+                    )
+                )
+            self._pointwise_plans = plans
+            self._pointwise_key = key
+        amplitudes = []
+        for (h, k, ell), kernel in self._pointwise_plans:
+            intensity = CTRresolution._validate_intensity(
+                self._kinematic_F2(h, k, ell), ell.shape, "model F2"
+            )
+            amplitudes.append(np.sqrt(kernel @ intensity))
+        return CTRresolution._new_collection(
+            self.CTRs, amplitudes, preserve_measurement_metadata=True
+        )
+
     def _update_resolution_cache(self):
         """Calculate and cache resolution-broadened amplitudes for all CTRs.
 
@@ -621,6 +784,9 @@ class CTROptimizer:
         """
         if self.resolution is None:
             self._resolution_calculated_ctrs = None
+            return
+        if self._uses_pointwise_resolution():
+            self._resolution_calculated_ctrs = self._pointwise_predictions()
             return
         if self.resolution_calculation == "sample":
             self._resolution_calculated_ctrs = CTRresolution.sample_structure_factor(
@@ -1012,10 +1178,17 @@ class CTROptimizer:
     def _publish_calculated_ctrs(self, calculations):
         """Publish final scaled predictions without observation errors."""
         predicted = copy.deepcopy(self.CTRs)
+        coherent = getattr(
+            self.model,
+            "has_coherent_amplitude",
+            callable(getattr(self.model, "F", None)),
+        )
         for ctr, calculation in zip(predicted, calculations):
             ctr.sfI = np.ascontiguousarray(calculation.scaled_prediction)
             ctr.err = None
             ctr.withErr = False
+            if not coherent:
+                ctr.phi = None
         name = getattr(self.CTRs, "name", "calculated CTRs")
         self.calculated_CTRs = CTRplotutil.CTRCollection(predicted, name=name)
 
@@ -1026,8 +1199,16 @@ class CTROptimizer:
         try:
             if x is not None:
                 self.set_parameters(x)
-            elif not self._dwba_enabled and self.resolution is not None and (
-                self._resolution_calculated_ctrs is None
+            elif (
+                not self._dwba_enabled
+                and self.resolution is not None
+                and (
+                    self._resolution_calculated_ctrs is None
+                    or (
+                        self._uses_pointwise_resolution()
+                        and self._pointwise_key != self._pointwise_geometry_key()
+                    )
+                )
             ):
                 self._update_resolution_cache()
             calculations = self._scaled_calculations()
@@ -1123,11 +1304,14 @@ class CTROptimizer:
                     np.concatenate((callback.bounds[1], self.bounds[1])),
                 )
             self.bounds = self._append_resolution_bounds(self.bounds)
-            if self.dw_zconstraints:
-                self.nic = self.get_inequalconstraints().size
-            else:
-                self.nic = 0
             self.fitparnames = self._fit_parameter_names()
+            for name, constraint in self._named_constraints.items():
+                missing = set(constraint.names).difference(self.fitparnames)
+                if missing:
+                    raise ValueError(
+                        f"Constraint {name!r}: unknown fit parameters {sorted(missing)}"
+                    )
+            self.nic = self.get_inequalconstraints().size
             # Model-scoped, matching current behavior: resolution, callback
             # and angle-correction prefixes expose no prior API.
             self.priors = self.model.priors
@@ -1343,8 +1527,92 @@ class CTROptimizer:
             return -np.inf
         return -0.5 * np.sum(resid**2 + np.log(2 * np.pi * err**2))
 
-    def get_inequalconstraints(self):
-        """Return crystal displacement constraints for the current model."""
+    def _register_constraint(self, name, constraint):
+        if not isinstance(name, str) or not name or name in self._named_constraints:
+            raise ValueError("Constraint name must be a unique nonempty string")
+        self._named_constraints[name] = constraint
+        self._require_reprepare()
+
+    def add_linear_constraint(self, name, coefficients, *, lower=None, upper=None):
+        """Register bounds on a weighted sum of named fit coordinates."""
+        if not isinstance(coefficients, Mapping):
+            raise TypeError("coefficients must map parameter names to finite numbers")
+        self._register_constraint(
+            name,
+            _NamedConstraint(
+                tuple(coefficients),
+                tuple(map(float, coefficients.values())),
+                None,
+                lower,
+                upper,
+            ),
+        )
+
+    def add_constraint(
+        self, name, parameter_names, function, *, lower=None, upper=None
+    ):
+        """Register bounds on a scalar function of the named fit coordinates."""
+        if isinstance(parameter_names, str):
+            raise TypeError("parameter_names must be a sequence of names")
+        self._register_constraint(
+            name, _NamedConstraint(tuple(parameter_names), None, function, lower, upper)
+        )
+
+    def remove_constraint(self, name):
+        """Remove a registered user constraint and invalidate fit preparation."""
+        del self._named_constraints[name]
+        self._require_reprepare()
+
+    def constraintsToDict(self):
+        """Export ordered constraint definitions for a fit companion."""
+        result = {}
+        for index, (name, constraint) in enumerate(self._named_constraints.items()):
+            record = {
+                "name": name,
+                "parameters": np.asarray(
+                    [p.encode("utf-8") for p in constraint.names], dtype="S"
+                ),
+            }
+            if constraint.coefficients is not None:
+                record["coefficients"] = np.asarray(constraint.coefficients)
+            for side in ("lower", "upper"):
+                value = getattr(constraint, side)
+                if value is not None:
+                    record[side] = float(value)
+            result[str(index)] = record
+        return result
+
+    def constraintsFromDict(self, data, *, functions=None):
+        """Restore definitions atomically and rebind functions by constraint name."""
+        restored = {}
+        records = {
+            key: record for key, record in data.items() if not key.startswith("@")
+        }
+        for index in range(len(records)):
+            record = records[str(index)]
+            name = CTRplotutil._nx_text(record["name"])
+            if not name or name in restored:
+                raise ValueError(f"Invalid or duplicate constraint name {name!r}")
+            parameters = tuple(CTRplotutil._nx_text(p) for p in record["parameters"])
+            coefficients = record.get("coefficients")
+            function = None
+            if coefficients is None:
+                if functions is None or name not in functions:
+                    raise ValueError(f"Missing function for constraint {name!r}")
+                function = functions[name]
+            else:
+                coefficients = tuple(map(float, coefficients))
+            restored[name] = _NamedConstraint(
+                parameters,
+                coefficients,
+                function,
+                record.get("lower"),
+                record.get("upper"),
+            )
+        self._named_constraints = restored
+        self._require_reprepare()
+
+    def _dw_constraints(self):
         if not self.dw_zconstraints:
             return np.array([], dtype=np.float64)
         dwc_enable = self.xtal.getSurfaceDWConstraintEnable()
@@ -1358,6 +1626,23 @@ class CTROptimizer:
         )
         return np.concatenate((iDWconstr, oDWconstr))
 
+    def _constraint_residuals(self, x):
+        dw = self._dw_constraints()
+        if not self._named_constraints:
+            return dw
+        parameters = dict(zip(self.fitparnames, x, strict=True))
+        named = [
+            residual
+            for constraint in self._named_constraints.values()
+            for residual in constraint.residuals(parameters)
+        ]
+        return np.concatenate((dw, named))
+
+    def get_inequalconstraints(self):
+        """Return DW and registered named residuals (each feasible at ≤ 0)."""
+        x = self.get_parameters() if self._named_constraints else ()
+        return self._constraint_residuals(x)
+
     def get_nic(self):
         """Return the number of active inequality constraints."""
         return self.nic
@@ -1367,9 +1652,9 @@ class CTROptimizer:
             objective = np.sum(self.weighted_residues2(x))
         except _ScaleEstimationError:
             objective = np.inf
-        if self.dw_zconstraints:
+        if self.dw_zconstraints or self._named_constraints:
             return np.concatenate(
-                ([objective], self.get_inequalconstraints())
+                ([objective], self._constraint_residuals(x))
             )
         return [objective]
 
@@ -1740,7 +2025,7 @@ class CTROptAngleCorrection(CTROptimizer):
 
     def _angle_correction(self, ctr):
         """Return the legacy empirical correction for one measured CTR."""
-        if hasattr(ctr, "angles"):
+        if self.useAnglecorr and hasattr(ctr, "angles"):
             return self.get_anglecorrection(ctr.angles["omega"])
         return 1.0
 

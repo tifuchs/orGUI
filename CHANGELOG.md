@@ -7,6 +7,11 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- CTR models can name incoherent unit-cell and water motifs, link orientations
+  across placed components, and fit their crystal-wide populations. Kinematic
+  surface-height calculations expose complete amplitudes at signed heights.
+  Fits can link material lattice lengths and use measurement-specific resolution
+  widths while retaining one fitted scale per rod.
 - Automatic UB assignments require a significant rocking peak in raw photon
   counts and a localized increase at the refined detector position. The count
   test uses the fine centroid curve's pixels and frames before detector

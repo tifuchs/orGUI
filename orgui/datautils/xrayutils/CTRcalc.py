@@ -28,6 +28,8 @@ __version__ = "1.3.0"
 __maintainer__ = "Timo Fuchs"
 __email__ = "tfuchs@cornell.edu"
 
+import copy
+
 import numpy as np
 from .. import util
 import warnings
@@ -43,23 +45,15 @@ from dataclasses import dataclass
 # random.seed(45)
 
 from .CTRutil import (
-    ParameterType,
-    Parameter,
-    _model_number,
-    _parameter_sort_key,
-    next_skip_comment,
+    ParameterType, Parameter, _model_number, _parameter_sort_key, next_skip_comment,
 )
 
 from .CTRuc import WaterModel, UnitCell
+from ._CTRdomain_cache import DomainAmplitudeProvider, DomainContext, _bulk_amplitude  # noqa: F401
 from ._CTRdomains import (
-    _IncCrystal,
-    DomainEvent,
-    _domain_keyword,
-    _domain_line,
+    _IncCrystal, DomainEvent as DomainEvent, _domain_keyword, _domain_line,
     _json_default,
-    _json_object,
-    _name_domain_lines,
-    _parse_domain_line,
+    _json_object, _name_domain_lines, _parse_domain_line,
 )
 from .CTRfilm import (
     EpitaxyInterface, Film, FiniteFilmBoundary, PoissonSurface, RoughSurface,
@@ -781,7 +775,7 @@ class SXRDCrystal(_IncCrystal):
             domain_id=domain_id,
             cache_domains=cache_domains,
             trace=trace,
-            evaluate=lambda context: np.abs(context.coherent.total) ** 2,
+            evaluate=self._coherent_inc_intensity,
         )
 
     @staticmethod
@@ -899,33 +893,13 @@ class SXRDCrystal(_IncCrystal):
             harray, karray, Larray
         )
         bulk_scale = self.reference_area / self.uc_bulk.uc_area
-        cache = self._inc_eval_cache
-        if cache is not None:
-            bulk_key = (
-                "bulk",
-                self._inc_bulk_key,
-                self.atten,
-                bulk_scale,
-                *(v.tobytes() for v in (harray, karray, Larray)),
-            )
-        reused = cache is not None and bulk_key in cache
-        if reused:
-            bulk = cache[bulk_key]
-        else:
-            bulk = bulk_scale * self.uc_bulk.F_bulk(harray, karray, Larray, self.atten)
-            if cache is not None:
-                cache[bulk_key] = bulk
-        if self._inc_trace:
-            self._inc_trace(
-                DomainEvent(
-                    self._inc_selection,
-                    "bulk",
-                    "reuse" if reused else "compute",
-                    "bulk state and evaluation coordinates",
-                )
-            )
+        occurrences = getattr(self, "_inc_occurrences", None)
+        bulk = _bulk_amplitude(self, (harray, karray, Larray), bulk_scale, occurrences)
         hkl = np.vstack((harray, karray, Larray))
-        if self.enable_uc_stacking or self._stack_policy is not None:
+        if (
+            (self.enable_uc_stacking or self._stack_policy is not None)
+            and getattr(self, "_inc_ready_stack_id", None) != id(self)
+        ):
             self.apply_stacking()
 
         # `total` is accumulated contribution by contribution in the original
@@ -935,9 +909,11 @@ class SXRDCrystal(_IncCrystal):
         components = []
         for index, uc in enumerate(self.uc_surface_list):
             amplitude = None
-            for contribution in self._iter_scaled_contributions(
-                index, hkl, self._component_F_uc
-            ):
+            contributions = (
+                occurrences.contributions(self, index, hkl) if occurrences is not None
+                else self._iter_scaled_contributions(index, hkl, self._component_F_uc)
+            )
+            for contribution in contributions:
                 total = total + contribution
                 amplitude = (
                     contribution
@@ -1117,6 +1093,10 @@ class SXRDCrystal(_IncCrystal):
         keyargs["name"] = name
         keyargs["prior"] = prior
 
+        if any(isinstance(spec, dict) and "lattice" in spec
+               for spec in parameter.values()):
+            return self._add_lattice_fit_parameter(parameter, limits, **keyargs)
+
         ucnames = np.array(list(parameter.keys()))
         ucindices = np.array([self.getUcIndex(ucn) for ucn in ucnames])
         sidx = np.argsort(ucindices)
@@ -1158,6 +1138,83 @@ class SXRDCrystal(_IncCrystal):
         self.fit_metadata_cache = None
 
         return par
+
+    def _add_lattice_fit_parameter(
+        self, targets, limits, *, name, prior=None, initial=None
+    ):
+        """Register one absolute length across material templates, in Angstrom."""
+        if name in self.fitparnames:
+            raise ValueError(f"Duplicate coupled parameter name {name!r}")
+        records = {}
+        owners = []
+        for owner, spec in targets.items():
+            component = self[owner]
+            if (
+                not isinstance(spec, dict)
+                or set(spec) - {"cell", "lattice"}
+                or "lattice" not in spec
+            ):
+                raise ValueError(
+                    "All linked lattice targets require a cell role and lattice axis"
+                )
+            role = spec.get("cell", "unitcell")
+            children = (
+                {"unitcell": component}
+                if isinstance(component, UnitCell)
+                else component.domain_children()
+            )
+            if isinstance(component, RoughSurface) and role == "terminations":
+                cells = [
+                    v
+                    for k, v in children.items()
+                    if k == "unitcell" or k.startswith("termination_")
+                ]
+            elif role in children and isinstance(children[role], UnitCell):
+                cells = [children[role]]
+            else:
+                raise ValueError(f"Unknown lattice cell role {role!r} on {owner!r}")
+            for cell in cells:
+                axis = spec["lattice"]
+                par = cell._lattice_parameter(
+                    axis, limits, name=name, prior=prior, initial=initial
+                )
+                records[id(cell), axis] = (cell, par)
+            owners.append(component)
+        starts = [p.value for cell, p in records.values()]
+        if not starts or not np.allclose(starts, starts[0], rtol=1e-12, atol=0):
+            raise ValueError(
+                    "Different linked lattice lengths require an explicit initial value"
+            )
+        if any(cell is self.reference_uc for cell, par in records.values()):
+            self.reference_uc = copy.deepcopy(self.reference_uc)
+        for cell, par in records.values():
+            cell.parameters.setdefault("lattice", []).append(par)
+            cell._apply_lattice_parameters(
+                [p.value for p in cell.parameters["lattice"]]
+            )
+        indices = [self.getUcIndex(owner) for owner in targets]
+        coupled = Parameter(
+            name,
+            indices,
+            ParameterType.ABSOLUTE,
+            limits,
+            prior,
+            {"lattice_targets": copy.deepcopy(targets)},
+            value=starts[0],
+        )
+        self.parameters["coupled"].append(coupled)
+        self._parIdNo += 1
+        self.fit_metadata_cache = None
+        self._refresh_lattice_geometry(owners)
+        return coupled
+
+    def _refresh_lattice_geometry(self, owners):
+        for owner in owners:
+            if hasattr(owner, "_refresh_domain_sources"):
+                owner._refresh_domain_sources()
+        self.setGlobalReferenceUnitCell(self.reference_uc, self.reference_rotation)
+        if self.enable_uc_stacking or self._stack_policy is not None:
+            self.apply_stacking()
 
     def addWyckoffParameter(self, parameter, limits=(-np.inf, np.inf), **keyargs):
         """Add a coupled symmetry-preserving Wyckoff parameter.
@@ -1539,6 +1596,28 @@ class SXRDCrystal(_IncCrystal):
             "uc_numberpars": uc_numberpars,
         }
 
+        # Store the fit-vector indices of source lengths so ordinary atomic
+        # refinements do not rebuild generated film and termination geometry.
+        lattice = []
+        offset = number_xtalpar
+        for owner, npars in zip([self.uc_bulk, *self.uc_surface_list], uc_numberpars):
+            if not npars:
+                continue
+            for i, par in enumerate(owner.parameter_list()):
+                if "lattice" in par.settings:
+                    sources = (
+                        [owner] if isinstance(owner, UnitCell)
+                        else owner.domain_children().values()
+                    )
+                    cell = next(
+                        cell for cell in sources if isinstance(cell, UnitCell)
+                        and any(p is par for p in cell.parameters.get("lattice", ()))
+                    )
+                    fit_index = par_idx_sortarray[offset + i]
+                    lattice.append((owner, cell, par.indices[0], fit_index))
+            offset += npars
+        self.fit_metadata_cache["lattice"] = lattice
+
         x0 = np.array(x0)[uc_par_mask]
         lower = np.array(lower)[uc_par_mask]
         higher = np.array(higher)[uc_par_mask]
@@ -1576,6 +1655,15 @@ class SXRDCrystal(_IncCrystal):
         if self.fit_metadata_cache is None:
             self.getStartParamAndLimits()  # will generate metadata, if not yet done so.
         x = np.asarray(x)
+        changed = []
+        for owner, cell, axis, index in self.fit_metadata_cache.get("lattice", ()):
+            value = x[index]
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError("Lattice lengths must be finite and positive")
+            if value != cell.a[axis] and owner not in changed:
+                changed.append(owner)
+        if any(owner is self.reference_uc for owner in changed):
+            self.reference_uc = copy.deepcopy(self.reference_uc)
         x_r = x[
             self.fit_metadata_cache["par_idx_sortarray"]
         ]  # reorder fitpars, including coupled absolute Wyckoff parameters
@@ -1611,6 +1699,8 @@ class SXRDCrystal(_IncCrystal):
             self._set_inc_fractions(fractions)
             for par in domains:
                 par.value = float(fractions[par.indices[0]])
+        if changed:
+            self._refresh_lattice_geometry(changed)
 
     def setLimits(self, lim):
         """fit bounds.

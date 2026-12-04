@@ -280,7 +280,81 @@ def _move_domains(layers, delta_height):
             matrix[2, 3] += offset
 
 
+def _motif_population(source):
+    """Physical source population used by generated structural layers."""
+    return sum(source.coherentDomainOccupancy)
+
+
+def _carry_motif(source, layers, *, film_geometry):
+    """Preserve selected motif scattering inside subsequent layer placements."""
+    if (len(source.coherentDomainMatrix) <= 1
+            and getattr(source, "_inc_motif", None) is None):
+        return
+    matrices, weights = source._scattering_domains()
+    if film_geometry:
+        # Film/termination placement already includes the source z strain.
+        # Factor it out of the motif so P(inner(x)) applies it only once.
+        inverse = np.diag([1., 1., 1. / source.coherentDomainMatrix[0][2, 2]])
+        frac = source.R_mat_inv @ inverse @ source.R_mat
+        matrices = [np.column_stack((inverse @ m[:, :3], frac @ m[:, 3]))
+                    for m in matrices]
+        population = _motif_population(source)
+        if population:
+            weights = np.asarray(weights) / population
+    for layer in layers:
+        layer._inc_motif = None
+        layer._inc_inner_domains = (matrices, weights)
+
+
+class _RebasedTermination(UnitCell):
+    """Apply source-motif operations before cycling or repeating the slab."""
+
+    def _coherent_basis(self):
+        basis, factors, names, order = super()._coherent_basis()
+        offsets = self._termination_offsets
+        rows = []
+        for linear, translation, weight in self._termination_transforms:
+            atoms = basis.copy()
+            atoms[:, 1:4] = (basis[:, 1:4] - offsets) @ linear.T + translation + offsets
+            atoms[:, 6] *= weight
+            rows.append(atoms)
+        return (np.concatenate(rows), np.tile(factors, (len(rows), 1)),
+                np.tile(names, len(rows)), order)
+
+
+def _rebase_termination(cell, offsets):
+    """Retain each atom's construction offset outside the local motif operation."""
+    inner = getattr(cell, "_inc_inner_domains", None)
+    if inner is None:
+        return cell
+    transforms = [(cell.R_mat_inv @ m[:, :3] @ cell.R_mat, m[:, 3], w)
+                  for m, w in zip(*inner)]
+    if all(np.allclose(offsets @ linear.T, offsets, rtol=0., atol=1e-13)
+           for linear, _, _ in transforms):
+        return cell
+    view = _RebasedTermination.__new__(_RebasedTermination)
+    view.__dict__.update(cell.__dict__)
+    view._inc_inner_domains = None
+    view._termination_transforms = transforms
+    view._termination_offsets = offsets
+    return view
+
+
 class _LayerStackingMixin:
+    def domain_effect(self, domain_id):
+        """Reject an unbound alternative on a passive assembly."""
+        raise KeyError(domain_id)
+
+    def apply_domain_state(self, domain_id):
+        """Reject an unbound local alternative on a passive assembly."""
+        raise KeyError(domain_id)
+
+    def _basis_to_str(self, show_errors):
+        if self.errors is not None and show_errors:
+            return "   ".join(f"({p:.17g} +- {err:.17g})"
+                              for p, err in zip(self.basis, self.errors))
+        return "   ".join(f"{p:.17g}" for p in self.basis)
+
     @property
     def crystallinity_profiles(self):
         """Return independent order profiles keyed by surface, top, or bottom."""
@@ -375,6 +449,8 @@ class _LayerStackingMixin:
         return getattr(self, "_repeat_created", None) != self._repeat_signature()
 
     def _initialize_layer_stacking(self, kwargs):
+        self.incoherentDomainId = []
+        self.incoherentDomainOccupancy = []
         self._below_registry = (0.0, 0.0, 0.0)
         self.layer_behavior = kwargs.get(
             "layer_behavior",
@@ -833,6 +909,15 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
     def _owned_components(self):
         return [self.uc_top, self.uc_bottom, *self.crystallinity_profiles.values()]
 
+    def domain_children(self):
+        """Return the material templates for the two sides of this interface."""
+        return {"top": self.uc_top, "bottom": self.uc_bottom}
+
+    def _refresh_domain_sources(self):
+        self.set_ucs(self.uc_top, self.uc_bottom)
+        self._set_layer_order(self.layer_order, self._layer_order_indices)
+        self._basis_created[:] = np.nan
+
     def _repeat_signature(self):
         # Saved generated domains used a mean-centered upper lattice before
         # this convention. Rebuild those caches without changing parameters.
@@ -932,6 +1017,8 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
 
         self.uc_layers_top = self.uc_top.split_in_layers()
         self.uc_layers_bottom = self.uc_bottom.split_in_layers()
+        _carry_motif(uc_top, self.uc_layers_top.values(), film_geometry=False)
+        _carry_motif(uc_bottom, self.uc_layers_bottom.values(), film_geometry=False)
 
         self._layer_ids = np.array(list(self.uc_layers_top))
         self._top_layers_base = [self.uc_layers_top[uc] for uc in self._layer_ids]
@@ -2020,17 +2107,15 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
                 if errors is not None:
                     errors = np.concatenate((errors, [np.nan, np.nan]))
 
-        # very explicit searching for the lines containing TopUnitCell and BottomUnitCell:  # noqa: E501
         sp_str = string.splitlines()
         top_pos = -1
         bottom_pos = -1
-        for i, l in enumerate(sp_str):  # noqa: E741
-            if top_pos == -1:
-                if "TopUnitCell" in l:
-                    top_pos = i  # found it, and save line number
-            if bottom_pos == -1:
-                if "BottomUnitCell" in l:
-                    bottom_pos = i  # found it, and save line number
+        for i, line in enumerate(sp_str):
+            header = line.split(maxsplit=1)
+            if header[:1] == ["TopUnitCell"] and top_pos < 0:
+                top_pos = i
+            if header[:1] == ["BottomUnitCell"] and bottom_pos < 0:
+                bottom_pos = i
             if top_pos != -1 and bottom_pos != -1:
                 break
         else:
@@ -2099,7 +2184,7 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
             self.profile is not None
             and self.profile.tail_probability != DEFAULT_TAIL_PROBABILITY
         ):
-            s += f"\ntail_probability: {self.profile.tail_probability:.12g}"
+            s += f"\ntail_probability: {self.profile.tail_probability:.17g}"
         s += self._order_to_str()
         if self.fixed_ucs:
             s += f"\nfixed_ucs: {self.fixed_ucs}"
@@ -2117,18 +2202,8 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
         return self.toStr()
 
     def epitToStr(self, showErrors=True):
-        param = self.basis
-        if (self.errors is not None) and showErrors:
-            errors = self.errors
-            l = []  # noqa: E741
-            for p, err in zip(param, errors):
-                l.append(f"({p:.5f} +- {err:.5f})")
-            return "   ".join(l)
-        else:
-            l = []  # noqa: E741
-            for p in param:
-                l.append(f"{p:.5f} ")
-            return "   ".join(l)
+        """Serialize the interface basis and optional propagated uncertainties."""
+        return self._basis_to_str(showErrors)
 
 
 class Film(_LayerStackingMixin, LinearFitFunctions):
@@ -2167,9 +2242,19 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         self.below_layer = -1.0
         self._initialize_layer_stacking(kwargs)
 
+    def domain_children(self):
+        """Return the film's source motif before stacking and layer generation."""
+        return {"unitcell": self.unitcell}
+
+    def _refresh_domain_sources(self):
+        self.set_ucs(self.unitcell)
+        self._set_layer_order(self.layer_order, self._layer_order_indices)
+        self._basis_created[:] = np.nan
+
     def set_ucs(self, unitcell, **kwargs):
         self.unitcell = unitcell
         self.uc_layers = self.unitcell.split_in_layers()
+        _carry_motif(unitcell, self.uc_layers.values(), film_geometry=True)
         self._layer_ids = np.array(list(self.uc_layers))
         self._layer_ucs_base = [self.uc_layers[uc] for uc in self._layer_ids]
         self._layerpos_base = np.array(
@@ -2335,7 +2420,7 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
 
         mat_0 = np.vstack((np.identity(3).T, np.array([0, 0, 0]))).T
         strain = self.unitcell.coherentDomainMatrix[0][2, 2]
-        occup = self.unitcell.coherentDomainOccupancy[0]
+        occup = _motif_population(self.unitcell)
 
         for layer_index in range(layers_to_create):
             order_index = layer_index % n_layers_in_uc
@@ -2554,7 +2639,7 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         sp_str = string.splitlines()
         uc_pos = -1
         for i, line in enumerate(sp_str):
-            if "UnitCell" in line:
+            if line.split(maxsplit=1)[:1] == ["UnitCell"]:
                 uc_pos = i
                 break
         if uc_pos < 0:
@@ -2595,18 +2680,8 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         return self.toStr()
 
     def filmToStr(self, showErrors=True):
-        param = self.basis
-        if (self.errors is not None) and showErrors:
-            errors = self.errors
-            l = []  # noqa: E741
-            for p, err in zip(param, errors):
-                l.append(f"({p:.5f} +- {err:.5f})")
-            return "   ".join(l)
-        else:
-            l = []  # noqa: E741
-            for p in param:
-                l.append(f"{p:.5f} ")
-            return "   ".join(l)
+        """Serialize the Film width and optional propagated uncertainties."""
+        return self._basis_to_str(showErrors)
 
 
 @dataclass(frozen=True)
@@ -2686,7 +2761,7 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
 
     _profile_type = None
     _numerical_defaults = {"tail_probability": DEFAULT_TAIL_PROBABILITY}
-    _settings_format = ".12g"
+    _settings_format = ".17g"
     # Older native pickles retain their original surface-correction semantics.
     height_support = None
 
@@ -2979,9 +3054,28 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             self.water._placements = heights, probabilities
         return self.water
 
-    def _flat_water_amplitude(self, layer_number, h, k, l):  # noqa: E741
+    def domain_children(self):
+        """Return source terminations and terrace water by stable material role."""
+        if self._source_unitcell is not None:
+            children = {"unitcell": self._source_unitcell}
+        else:
+            children = {f"termination_{k:.17g}": v
+                        for k, v in self.termination_cells.items()}
+        if self.water is not None:
+            children["water"] = self.water
+        return children
+
+    def _refresh_domain_sources(self):
+        film = self.underlying_film
+        cells = (self._source_unitcell if self._source_unitcell is not None
+                 else self.termination_cells)
+        self.set_ucs(cells)
+        if film is not None:
+            self._bind_underlying_component(film)
+
+    def _flat_water(self, layer_number):
         if self.water is None:
-            return 0.
+            return None
         geometry = self._layer_domain_geometry(layer_number + 1)
         cell = geometry.surface_uc
         matrix = self._with_below_translation(geometry.surface_matrix, cell)
@@ -2991,7 +3085,62 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
         water = copy.copy(self.water)
         water._placements = None
         water.pos_absolute = height
+        return water
+
+    def _flat_water_amplitude(self, layer_number, h, k, l):  # noqa: E741
+        water = self._flat_water(layer_number)
+        if water is None:
+            return 0.
         return water.F_uc(h, k, l) * self.uc_area / water.uc_area
+
+    def _flat_height_material(self, layer_number):
+        """Build native signed material corrections at one legacy terrace height."""
+        geometry = self._layer_domain_geometry(layer_number)
+        film = self.underlying_film
+        occupancy = _motif_population(film.unitcell)
+        cells = []
+
+        def append(source, matrix, weight):
+            cell = copy.copy(source)
+            cell.coherentDomainMatrix = [self._with_below_translation(matrix, cell)]
+            cell.coherentDomainOccupancy = [weight]
+            cells.append(cell)
+
+        if self.crystallinity_profile is None:
+            sign = 1 if layer_number >= 0 else -1
+            for n in range(min(0, layer_number+1), max(0, layer_number+1)):
+                slab = self._layer_domain_geometry(n)
+                append(slab.film_uc, slab.film_matrix, sign*occupancy)
+            append(geometry.surface_uc, geometry.surface_matrix,
+                   self._termination_domain_occupancy[geometry.layer_id])
+            append(geometry.reference_uc, geometry.reference_matrix, -occupancy)
+        else:
+            surface = _bound_cell(
+                geometry.surface_uc, self._with_below_translation(
+                    geometry.surface_matrix, geometry.surface_uc),
+                self._termination_domain_occupancy[geometry.layer_id],
+                self, "surface", 0)
+            cells.append(surface)
+            lowest = min((self._domain_layer_number(layer, mat)
+                          for layer in film.layer_ucs
+                          for mat in layer.coherentDomainMatrix),
+                         default=0)
+            for n in range(lowest, layer_number - len(surface.crystallinity_layers)+1):
+                slab = self._layer_domain_geometry(n)
+                cells.append(_bound_cell(
+                    slab.film_uc,
+                    self._with_below_translation(slab.film_matrix, slab.film_uc),
+                    occupancy, self, "flat_film", layer_number-n))
+            for layer in film.layer_ucs:
+                for source in film._scattering_cells(layer):
+                    cell = copy.copy(source)
+                    cell.coherentDomainOccupancy = [
+                        -w for w in source.coherentDomainOccupancy]
+                    cells.append(cell)
+        water = self._flat_water(layer_number)
+        if water is not None:
+            cells.append(water)
+        return cells
 
     def _refresh_legacy_terminations(self):
         if self._source_unitcell is None or self.underlying_film is None:
@@ -3025,14 +3174,21 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             return
         film_uc = component.unitcell
         film_layers = film_uc.split_in_layers()
+        _carry_motif(film_uc, film_layers.values(), film_geometry=True)
         film_layer_ids = np.asarray(list(film_layers))
 
+        tagged_terminations = None
         if self._source_unitcell is not None:
             source = self._source_unitcell
             self.termination_cells = generate_surface_termination_cells(
                 source,
                 film_layer_ids,
             )
+            if source._inc_motif is not None or len(source.coherentDomainMatrix) > 1:
+                tagged = copy.deepcopy(source)
+                tagged.basis[:, 4] = np.arange(len(source.basis))
+                tagged_terminations = generate_surface_termination_cells(
+                    tagged, film_layer_ids)
             for cell in self.termination_cells.values():
                 cell._crystallinity_source = source
                 cell._layer_crystallinity = {}
@@ -3052,6 +3208,11 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
         self._termination_views = {}
         for layer, cell in self.termination_cells.items():
             view = cell.split_in_layers()[float(layer)]
+            _carry_motif(cell, (view,), film_geometry=True)
+            if tagged_terminations is not None:
+                rows = tagged_terminations[layer].basis[:, 4].astype(np.intp)
+                offsets = view.basis[:, 1:4] - source.basis[rows, 1:4]
+                view = _rebase_termination(view, offsets)
             view.name = cell.name
             view.layerpos = dict(cell.layerpos)
             view.layer_behavior = "select"
@@ -3069,7 +3230,7 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             for layer, cell in self.termination_cells.items()
         }
         self._termination_domain_occupancy = {
-            float(layer): cell.coherentDomainOccupancy[0]
+            float(layer): _motif_population(cell)
             for layer, cell in self.termination_cells.items()
         }
         self._film_termination_ucs = {}
@@ -3100,11 +3261,19 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
                     "multiple of the underlying Film c axis"
                 )
             film_slab = film_uc.supercell((1, 1, int(np.rint(repeats_z))))
+            if film_uc._inc_motif is not None:
+                # The selected translation is in fractional primitive-cell
+                # coordinates. Reference terminations may span several repeats.
+                transform, scale = film_uc._inc_motif
+                transform = transform.copy()
+                transform[:, 3] = film_slab.R_mat_inv @ film_uc.R_mat @ transform[:, 3]
+                film_slab._inc_motif = (transform, scale)
             film_terminations = generate_surface_termination_cells(
                 film_slab,
                 film_layer_ids,
             )
             reference_uc = film_terminations[layer]
+            _carry_motif(reference_uc, (reference_uc,), film_geometry=True)
             reference_uc._crystallinity_source = film_uc
             reference_uc._layer_crystallinity = {}
             reference_uc.name = f"{film_uc.name}_reference_termination_{layer:g}"
@@ -3133,6 +3302,7 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             # termination layer shift).
             offsets = ref.basis[:, 1:4] - (
                 film_uc.basis[source_rows, 1:4] / [1, 1, repeats_z])
+            self._film_termination_ucs[layer] = _rebase_termination(ref, offsets)
             self._film_termination_sources[layer] = (
                 source_rows,
                 repeats_z,
@@ -3458,19 +3628,12 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
     def _amplitude_for_domain(uc, matrix, occupancy, h, k, l):  # noqa: E741
         """Evaluate one cell at one domain without disturbing stored domains.
 
-        The persistent ``coherentDomainMatrix``/``coherentDomainOccupancy``
-        lists are restored even when evaluation raises, so a flat-state
-        calculation never perturbs the coherent assembly.
+        A detached placement view shares the read-only atomic data.
         """
-        saved_matrix = uc.coherentDomainMatrix
-        saved_occupancy = uc.coherentDomainOccupancy
-        try:
-            uc.coherentDomainMatrix = [matrix]
-            uc.coherentDomainOccupancy = [occupancy]
-            return uc.F_uc(h, k, l)
-        finally:
-            uc.coherentDomainMatrix = saved_matrix
-            uc.coherentDomainOccupancy = saved_occupancy
+        cell = copy.copy(uc)
+        cell.coherentDomainMatrix = [matrix]
+        cell.coherentDomainOccupancy = [occupancy]
+        return cell.F_uc(h, k, l)
 
     def _iter_flat_state_amplitudes(self, layer_numbers, h, k, l):  # noqa: E741
         """Yield ``(layer_number, correction)`` outward from the boundary.
@@ -3484,7 +3647,7 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
         if self.crystallinity_profile is not None:
             yield from self._iter_ordered_flat_states(layer_numbers, h, k, l)
             return
-        film_occupancy = self.underlying_film.unitcell.coherentDomainOccupancy[0]
+        film_occupancy = _motif_population(self.underlying_film.unitcell)
         mat_0 = np.vstack((np.identity(3).T, np.array([0, 0, 0]))).T
         lowest = int(layer_numbers[0])
         highest = int(layer_numbers[-1])
@@ -3524,7 +3687,7 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
                     for cell in film.layer_ucs
                     for matrix in cell.coherentDomainMatrix]
         lowest = min(occupied, default=0)
-        occupancy = film.unitcell.coherentDomainOccupancy[0]
+        occupancy = _motif_population(film.unitcell)
         for height in layer_numbers:
             geometry = self._layer_domain_geometry(int(height))
             surface = _bound_cell(
@@ -3729,9 +3892,7 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             uc.coherentDomainOccupancy = []
 
         mat_0 = np.vstack((np.identity(3).T, np.array([0, 0, 0]))).T
-        film_domain_occupancy = (
-            self.underlying_film.unitcell.coherentDomainOccupancy[0]
-        )
+        film_domain_occupancy = _motif_population(self.underlying_film.unitcell)
 
         for layer_index, layer_number in enumerate(layer_numbers):
             geometry = self._layer_domain_geometry(layer_number, mat_0)
@@ -4205,7 +4366,7 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             s += self._source_unitcell.toStr(showErrors=showErrors) + "\n"
         else:
             for layer, cell in self.termination_cells.items():
-                s += f"TerminationUnitCell {layer:g} {cell.name}\n"
+                s += f"TerminationUnitCell {layer:.17g} {cell.name}\n"
                 s += cell.toStr(showErrors=showErrors) + "\n\n"
         if self.water is not None:
             s += f"\nAttachedWater {self.water.name}\n" + self.water.toStr(showErrors)
@@ -4215,18 +4376,8 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
         return self.toStr()
 
     def filmToStr(self, showErrors=True):
-        param = self.basis
-        if (self.errors is not None) and showErrors:
-            errors = self.errors
-            l = []  # noqa: E741
-            for p, err in zip(param, errors):
-                l.append(f"({p:.5f} +- {err:.5f})")
-            return "   ".join(l)
-        else:
-            l = []  # noqa: E741
-            for p in param:
-                l.append(f"{p:.5f} ")
-            return "   ".join(l)
+        """Serialize the height-profile parameters and optional uncertainties."""
+        return self._basis_to_str(showErrors)
 
 
 class PoissonSurface(RoughSurface):
