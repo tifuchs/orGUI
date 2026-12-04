@@ -30,23 +30,45 @@ def _check_rows(matrices, occupancies, names, scales=None):
     mats = [np.array(m, dtype=float, copy=True) for m in matrices]
     ids = list(names)
     weights = np.asarray(occupancies, dtype=float)
-    amplitudes = np.ones(len(ids)) if scales is None else np.asarray(scales, dtype=float)
-    if (len(mats) != len(ids) or weights.shape != (len(ids),)
-            or amplitudes.shape != (len(ids),)):
-        raise ValueError("Domain matrices, names, probabilities and scales must align")
-    if any(not isinstance(name, str) or not name for name in ids) or len(set(ids)) != len(ids):
-        raise ValueError("Domain names must be nonempty strings unique on each owner")
-    if not np.isfinite(weights).all() or np.any(weights < 0) or (
-        ids and not math.isclose(float(weights.sum()), 1.0, rel_tol=1e-10, abs_tol=1e-12)
+    amplitudes = (
+        np.ones(len(ids)) if scales is None else np.asarray(scales, dtype=float)
+    )
+    if (
+        len(mats) != len(ids)
+        or weights.shape != (len(ids),)
+        or amplitudes.shape != (len(ids),)
     ):
-        raise ValueError("Domain probabilities must be finite, nonnegative and sum to one")
+        raise ValueError("Domain matrices, names, probabilities and scales must align")
+    if any(not isinstance(name, str) or not name for name in ids) or len(
+        set(ids)
+    ) != len(ids):
+        raise ValueError("Domain names must be nonempty strings unique on each owner")
+    if (
+        not np.isfinite(weights).all()
+        or np.any(weights < 0)
+        or (
+            ids
+            and not math.isclose(
+                float(weights.sum()), 1.0, rel_tol=1e-10, abs_tol=1e-12
+            )
+        )
+    ):
+        raise ValueError(
+            "Domain probabilities must be finite, nonnegative and sum to one"
+        )
     if not np.isfinite(amplitudes).all() or np.any((amplitudes < 0) | (amplitudes > 1)):
         raise ValueError("Domain amplitude scales must be within [0, 1]")
     for matrix in mats:
-        if (matrix.shape != (3, 4) or not np.isfinite(matrix).all()
-                or not np.allclose(matrix[:, :3].T @ matrix[:, :3], np.eye(3),
-                                   rtol=0, atol=1e-9)):
-            raise ValueError("Expected a finite orthogonal 3x3 operation and fractional translation")
+        if (
+            matrix.shape != (3, 4)
+            or not np.isfinite(matrix).all()
+            or not np.allclose(
+                matrix[:, :3].T @ matrix[:, :3], np.eye(3), rtol=0, atol=1e-9
+            )
+        ):
+            raise ValueError(
+                "Expected a finite orthogonal 3x3 operation and fractional translation"
+            )
     return mats, weights.tolist(), ids, amplitudes.tolist()
 
 
@@ -61,10 +83,14 @@ class DomainParticipant:
         self._inc_motif = None
 
     def set_inc_domains(self, matrices, occupancies, *, names, amplitude_scales=None):
-        """Set motif alternatives with Cartesian operations and fractional translations."""
+        """Set motif alternatives in Cartesian axes with fractional translations."""
         rows = _check_rows(matrices, occupancies, names, amplitude_scales)
-        (self.incoherentDomainMatrix, self.incoherentDomainOccupancy,
-         self.incoherentDomainId, self.incoherentDomainAmplitudeScale) = rows
+        (
+            self.incoherentDomainMatrix,
+            self.incoherentDomainOccupancy,
+            self.incoherentDomainId,
+            self.incoherentDomainAmplitudeScale,
+        ) = rows
 
     def domain_children(self):
         """Return the logical sources nested in this leaf."""
@@ -82,7 +108,10 @@ class DomainParticipant:
             i = self.incoherentDomainId.index(domain_id)
         except ValueError as exc:
             raise KeyError(domain_id) from exc
-        matrix, scale = self.incoherentDomainMatrix[i], self.incoherentDomainAmplitudeScale[i]
+        matrix, scale = (
+            self.incoherentDomainMatrix[i],
+            self.incoherentDomainAmplitudeScale[i],
+        )
         self._init_inc_domains()
         self._inc_motif = (matrix.copy(), scale)
 
@@ -90,18 +119,26 @@ class DomainParticipant:
         if not self.incoherentDomainId and not self.incoherentDomainMatrix:
             return ""
         mats, pops, names, scales = _check_rows(
-            self.incoherentDomainMatrix, self.incoherentDomainOccupancy,
-            self.incoherentDomainId, self.incoherentDomainAmplitudeScale)
-        return "".join(_domain_line("Incoherent", matrix, prob, name, scale=scale)
-                       for matrix, prob, name, scale in zip(mats, pops, names, scales))
+            self.incoherentDomainMatrix,
+            self.incoherentDomainOccupancy,
+            self.incoherentDomainId,
+            self.incoherentDomainAmplitudeScale,
+        )
+        return "".join(
+            _domain_line("Incoherent", matrix, prob, name, scale=scale)
+            for matrix, prob, name, scale in zip(mats, pops, names, scales)
+        )
 
 
-def _domain_line(keyword, matrix, weight, name, *, scale=1., pivot=None):
+def _domain_line(keyword, matrix, weight, name, *, scale=1.0, pivot=None):
     values = [weight, *matrix[:, :3].flat, *matrix[:, 3]]
     row = keyword + " " + " ".join(format(x, ".17g") for x in values)
-    row += " id=" + (name if re.fullmatch(r"[A-Za-z0-9_.-]+", name)
-                     else json.dumps(name, ensure_ascii=True))
-    if scale != 1.:
+    row += " id=" + (
+        name
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+        else json.dumps(name, ensure_ascii=True)
+    )
+    if scale != 1.0:
         row += f" scale={scale:.17g}"
     if pivot is not None:
         row += " pivot=" + ",".join(format(x, ".17g") for x in pivot)
@@ -121,63 +158,94 @@ def _parse_domain_line(line):
             key = option[1]
             if key in options:
                 raise ValueError(f"Duplicate {key} in domain row")
-            rest = rest[option.end():]
+            rest = rest[option.end() :]
             if key == "id" and rest.startswith('"'):
                 value, end = decoder.raw_decode(rest)
-                if rest[end:] and not rest[end:].startswith("//") and not rest[end].isspace():
+                if (
+                    rest[end:]
+                    and not rest[end:].startswith("//")
+                    and not rest[end].isspace()
+                ):
                     raise ValueError("Expected whitespace after quoted domain name")
                 rest = rest[end:]
             else:
                 match = re.match(r"\S+", rest)
                 if not match:
                     raise ValueError(f"Empty domain {key}")
-                value, rest = match[0], rest[match.end():]
+                value, rest = match[0], rest[match.end() :]
             options[key] = value
         else:
             match = re.match(r"\S+", rest)
             numbers.append(float(match[0]))
-            rest = rest[match.end():]
+            rest = rest[match.end() :]
     if len(numbers) not in (10, 13):
-        raise ValueError("Incoherent rows require a probability, nine matrix entries and optional translation")
-    m = np.column_stack((np.reshape(numbers[1:10], (3, 3)), numbers[10:] or [0.]*3))
+        raise ValueError(
+            "Incoherent rows need a probability, nine matrix entries "
+            "and an optional translation"
+        )
+    m = np.column_stack((np.reshape(numbers[1:10], (3, 3)), numbers[10:] or [0.0] * 3))
     name = options.get("id")
     if name is not None and not name:
         raise ValueError("Empty domain name")
-    if keyword == "Incoherent" and "pivot" in options or keyword == "IncoherentComponent" and "scale" in options:
+    if (
+        keyword == "Incoherent"
+        and "pivot" in options
+        or keyword == "IncoherentComponent"
+        and "scale" in options
+    ):
         raise ValueError(f"Invalid {keyword} row options")
     pivot = np.array([float(v) for v in options.get("pivot", "0,0,0").split(",")])
     if pivot.shape != (3,) or not np.isfinite(pivot).all():
-        raise ValueError("A component pivot needs three finite reference-fractional coordinates")
-    return m, numbers[0], name, float(options.get("scale", 1.)), pivot
+        raise ValueError(
+            "A component pivot needs three finite reference-fractional coordinates"
+        )
+    return m, numbers[0], name, float(options.get("scale", 1.0)), pivot
 
 
 def _domain_keyword(line):
     first = line.lstrip().split(None, 1)
-    return first[0] if first and first[0] in ("Incoherent", "IncoherentComponent") else None
+    return (
+        first[0]
+        if first and first[0] in ("Incoherent", "IncoherentComponent")
+        else None
+    )
 
 
 def _name_domain_lines(text, allocate):
     lines = text.splitlines()
-    records = [(i, _domain_keyword(line), _parse_domain_line(line))
-               for i, line in enumerate(lines) if _domain_keyword(line) is not None]
+    records = [
+        (i, _domain_keyword(line), _parse_domain_line(line))
+        for i, line in enumerate(lines)
+        if _domain_keyword(line) is not None
+    ]
     reserved = {record[2] for _, _, record in records if record[2] is not None}
     for i, keyword, (matrix, prob, name, scale, pivot) in records:
         if name is None:
             if allocate is None:
-                raise ValueError("An unlabelled domain requires the destination crystal")
+                raise ValueError(
+                    "An unlabelled domain requires the destination crystal"
+                )
             name = allocate()
             while name in reserved:
                 name = allocate()
             reserved.add(name)
-        lines[i] = _domain_line(keyword, matrix, prob, name, scale=scale,
-                                pivot=pivot if keyword == "IncoherentComponent" else None).rstrip()
+        lines[i] = _domain_line(
+            keyword,
+            matrix,
+            prob,
+            name,
+            scale=scale,
+            pivot=pivot if keyword == "IncoherentComponent" else None,
+        ).rstrip()
     return "\n".join(lines) + "\n"
 
 
 def _local_domain_rows(text, crystal):
     if "Incoherent" not in text:
         return text, []
-    text = _name_domain_lines(text, crystal.newIncoherentDomainId if crystal is not None else None)
+    text = _name_domain_lines(
+        text, crystal.newIncoherentDomainId if crystal is not None else None
+    )
     rows, body = [], []
     for line in text.splitlines():
         if _domain_keyword(line) == "Incoherent":
@@ -196,8 +264,11 @@ def _attach_local_rows(owner, rows):
 
 def _json_default(value):
     if isinstance(value, np.ndarray) and not value.dtype.hasobject:
-        return {"__ctr_array__": base64.b64encode(value.tobytes()).decode("ascii"),
-                "shape": value.shape, "dtype": value.dtype.str}
+        return {
+            "__ctr_array__": base64.b64encode(value.tobytes()).decode("ascii"),
+            "shape": value.shape,
+            "dtype": value.dtype.str,
+        }
     if isinstance(value, np.generic):
         return value.item()
     raise TypeError(f"Unsupported persisted model value {type(value).__name__}")
@@ -240,19 +311,30 @@ def _default_block(rows):
     weights = {}
     for row in rows:
         for name, weight in row.items():
-            if name in weights and not math.isclose(weights[name], weight, rel_tol=1e-10, abs_tol=1e-12):
+            if name in weights and not math.isclose(
+                weights[name], weight, rel_tol=1e-10, abs_tol=1e-12
+            ):
                 raise ValueError(f"Conflicting local probabilities for {name!r}")
             weights[name] = weight
     common = set.intersection(*(set(row) for row in rows))
     result = [((name,), weights[name]) for name in rows[0] if name in common]
     remainder = [row.keys() - common for row in rows]
-    if any(set(a) & set(b) for i, a in enumerate(remainder) for b in remainder[i+1:]):
-        raise ValueError(f"Overlapping alternatives {sorted(weights)} require explicit crystal occupancies")
+    if any(
+        set(a) & set(b) for i, a in enumerate(remainder) for b in remainder[i + 1 :]
+    ):
+        raise ValueError(
+            f"Overlapping alternatives {sorted(weights)} "
+            "require explicit crystal occupancies"
+        )
     residual = math.fsum(weights[n] for n in remainder[0])
     # Use declaration order for repeatability, including zero-population rows.
     choices = [[n for n in row if n not in common] for row in rows]
     for combination in product(*choices):
-        prob = residual * math.prod(weights[n] / residual for n in combination) if residual else 0.0
+        prob = (
+            residual * math.prod(weights[n] / residual for n in combination)
+            if residual
+            else 0.0
+        )
         result.append((_canonical(combination), prob))
     return result
 
@@ -263,15 +345,23 @@ class _DomainPlan:
         seen = set()
         for _, obj in _walk_sources(crystal):
             ids = getattr(obj, "incoherentDomainId", ())
-            if id(obj) in seen or not (ids or getattr(obj, "incoherentDomainMatrix", ())):
+            if id(obj) in seen or not (
+                ids or getattr(obj, "incoherentDomainMatrix", ())
+            ):
                 continue
             seen.add(id(obj))
-            _check_rows(obj.incoherentDomainMatrix, obj.incoherentDomainOccupancy,
-                        ids, obj.incoherentDomainAmplitudeScale)
+            _check_rows(
+                obj.incoherentDomainMatrix,
+                obj.incoherentDomainOccupancy,
+                ids,
+                obj.incoherentDomainAmplitudeScale,
+            )
             self.rows.append(dict(zip(ids, obj.incoherentDomainOccupancy)))
         for row in crystal._inc_placements.values():
             crystal._check_inc_placement_normal(row.incoherentDomainMatrix)
-            self.rows.append(dict(zip(row.incoherentDomainId, row.incoherentDomainOccupancy)))
+            self.rows.append(
+                dict(zip(row.incoherentDomainId, row.incoherentDomainOccupancy))
+            )
         self.names = set().union(*self.rows)
         self.blocks = []
         remaining = list(self.rows)
@@ -282,7 +372,9 @@ class _DomainPlan:
             governed = [row for row in remaining if row.keys() & assigned]
             for selection in table:
                 if any(len(row.keys() & set(selection)) != 1 for row in governed):
-                    raise ValueError(f"Crystal selection {selection} does not cover the same owners")
+                    raise ValueError(
+                        f"Crystal selection {selection} does not cover the same owners"
+                    )
             governed_ids = set().union(*(row.keys() for row in governed))
             remaining = [row for row in remaining if not row.keys() & assigned]
             if any(row.keys() & governed_ids for row in remaining):
@@ -316,7 +408,9 @@ class _DomainPlan:
             return [(matches[0][0], 1.0)]
         mass = math.fsum(p for _, p in matches)
         if not mass:
-            raise ValueError(f"Incompatible or zero-mass partial selection {selection!r}")
+            raise ValueError(
+                f"Incompatible or zero-mass partial selection {selection!r}"
+            )
         return [(s, p / mass) for s, p in matches if p]
 
 
@@ -347,8 +441,14 @@ class _IncCrystal:
 
     def newIncoherentDomainId(self):  # noqa: N802
         """Reserve a unique crystal-scoped name for an incoherent alternative."""
-        used = {n for _, o in _walk_sources(self) for n in getattr(o, "incoherentDomainId", ())}
-        used.update(n for row in self._inc_placements.values() for n in row.incoherentDomainId)
+        used = {
+            n
+            for _, o in _walk_sources(self)
+            for n in getattr(o, "incoherentDomainId", ())
+        }
+        used.update(
+            n for row in self._inc_placements.values() for n in row.incoherentDomainId
+        )
         while True:
             name = f"{self.name}_domain_{self._inc_next_id}"
             self._inc_next_id += 1
@@ -360,8 +460,15 @@ class _IncCrystal:
         """Read the explicit crystal population table in its fitting order."""
         return MappingProxyType(self._inc_table)
 
-    def set_component_inc_domains(self, component, matrices, occupancies, *,
-                                  names=None, pivot_ref_frac=(0., 0., 0.)):
+    def set_component_inc_domains(
+        self,
+        component,
+        matrices,
+        occupancies,
+        *,
+        names=None,
+        pivot_ref_frac=(0.0, 0.0, 0.0),
+    ):
         """Set joint placement alternatives on named top-level occurrences.
 
         The linear operations are active Cartesian transforms. The last
@@ -377,7 +484,9 @@ class _IncCrystal:
         matrices = list(matrices)
         pivot = np.array(pivot_ref_frac, dtype=float, copy=True)
         if pivot.shape != (3,) or not np.isfinite(pivot).all():
-            raise ValueError("Expected three finite reference-fractional pivot coordinates")
+            raise ValueError(
+                "Expected three finite reference-fractional pivot coordinates"
+            )
         if names is None:
             # Validate inputs before reserving names shared by the occurrences.
             _check_rows(matrices, occupancies, [str(i) for i in range(len(matrices))])
@@ -391,15 +500,23 @@ class _IncCrystal:
                 self._inc_placements.pop(target, None)
 
     def _check_inc_placement_normal(self, matrices):
-        if self.enable_uc_stacking or self._stack_policy is not None or self._has_height_boundary():
+        if (
+            self.enable_uc_stacking
+            or self._stack_policy is not None
+            or self._has_height_boundary()
+        ):
             basis = self.reference_rotation @ self.reference_uc.B_mat
             normal = basis[:, 2] / np.linalg.norm(basis[:, 2])
-            if any(not np.allclose(m[:, :3] @ normal, normal, rtol=0, atol=1e-9)
-                   for m in matrices):
-                raise ValueError("Dependent stack placements must preserve the surface normal")
+            if any(
+                not np.allclose(m[:, :3] @ normal, normal, rtol=0, atol=1e-9)
+                for m in matrices
+            ):
+                raise ValueError(
+                    "Dependent stack placements must preserve the surface normal"
+                )
 
     def set_inc_domain_occupancies(self, occupancies):
-        """Replace physical joint probabilities, or clear the crystal override with None."""
+        """Set physical joint probabilities, or clear the override with None."""
         table = {}
         if occupancies is not None:
             for key, value in occupancies.items():
@@ -407,18 +524,24 @@ class _IncCrystal:
                 if not ids or ids in table:
                     raise ValueError(f"Empty or repeated selection {ids}")
                 if not math.isfinite(value) or value < 0:
-                    raise ValueError("Crystal domain populations must be finite and nonnegative")
+                    raise ValueError(
+                        "Crystal domain populations must be finite and nonnegative"
+                    )
                 table[ids] = float(value)
-            if not math.isclose(math.fsum(table.values()), 1., rel_tol=1e-10, abs_tol=1e-12):
+            if not math.isclose(
+                math.fsum(table.values()), 1.0, rel_tol=1e-10, abs_tol=1e-12
+            ):
                 raise ValueError("Crystal domain populations must sum to one")
         if self.parameters["domain"] and tuple(table) != tuple(self._inc_table):
-            raise ValueError("Clear domain fits before replacing or reordering their targets")
+            raise ValueError(
+                "Clear domain fits before replacing or reordering their targets"
+            )
         _DomainPlan(self, table)
         probabilities = list(table.values())
         fractions = []
         for i, value in enumerate(probabilities[:-1]):
             remaining = math.fsum(probabilities[i:])
-            fractions.append(value / remaining if remaining else 0.)
+            fractions.append(value / remaining if remaining else 0.0)
         for par in self.parameters["domain"]:
             i = int(par.indices[0])
             if not math.fsum(probabilities[i:]):
@@ -432,16 +555,21 @@ class _IncCrystal:
     @staticmethod
     def _check_inc_coordinate(value, limits):
         lo, hi = limits
-        if not (0. <= lo <= hi <= 1. and lo <= value <= hi):
-            raise ValueError("Incoherent domain fractions and limits must satisfy 0 <= lower <= value <= upper <= 1")
+        if not (0.0 <= lo <= hi <= 1.0 and lo <= value <= hi):
+            raise ValueError(
+                "Incoherent fractions require 0 <= lower <= value <= upper <= 1"
+            )
 
     def _set_inc_fractions(self, fractions):
         fractions = np.asarray(fractions, dtype=float)
-        if (fractions.shape != (max(0, len(self._inc_table)-1),)
-                or not np.isfinite(fractions).all() or np.any((fractions < 0) | (fractions > 1))):
+        if (
+            fractions.shape != (max(0, len(self._inc_table) - 1),)
+            or not np.isfinite(fractions).all()
+            or np.any((fractions < 0) | (fractions > 1))
+        ):
             raise ValueError("Invalid incoherent conditional fractions")
         self._inc_fractions = fractions.copy()
-        remaining = 1.
+        remaining = 1.0
         for i, key in enumerate(self._inc_table):
             value = remaining * fractions[i] if i < len(fractions) else remaining
             self._inc_table[key] = float(value)
@@ -453,19 +581,28 @@ class _IncCrystal:
         if key not in self._inc_table:
             raise KeyError(key)
         index = list(self._inc_table).index(key)
-        if index == len(self._inc_table)-1:
-            raise ValueError("The last crystal domain receives the remaining population")
+        if index == len(self._inc_table) - 1:
+            raise ValueError(
+                "The last crystal domain receives the remaining population"
+            )
         if any(int(p.indices[0]) == index for p in self.parameters["domain"]):
             raise ValueError(f"Domain {key!r} already has a fit target")
         name = options.get("name", f"{self.name}_par_{self._parIdNo}")
         if name in self.fitparnames:
             raise ValueError(f"Duplicate fit parameter name {name!r}")
-        limits = (0., 1.) if limits is None else tuple(limits)
+        limits = (0.0, 1.0) if limits is None else tuple(limits)
         value = float(options.get("initial", self._inc_fractions[index]))
         self._check_inc_coordinate(value, limits)
         options = dict(options, incoherent_domain=key, name=name)
-        par = Parameter(name, [index], ParameterType.ABSOLUTE, limits, options.get("prior"),
-                        options, value=value)
+        par = Parameter(
+            name,
+            [index],
+            ParameterType.ABSOLUTE,
+            limits,
+            options.get("prior"),
+            options,
+            value=value,
+        )
         fractions = self._inc_fractions.copy()
         fractions[index] = value
         self._set_inc_fractions(fractions)
@@ -475,10 +612,15 @@ class _IncCrystal:
         return par
 
     def _has_inc_domains(self):
-        return bool(self._inc_table or self._inc_placements or any(
-            getattr(o, "incoherentDomainId", ()) or getattr(o, "incoherentDomainMatrix", ())
-            for _, o in _walk_sources(self)
-        ))
+        return bool(
+            self._inc_table
+            or self._inc_placements
+            or any(
+                getattr(o, "incoherentDomainId", ())
+                or getattr(o, "incoherentDomainMatrix", ())
+                for _, o in _walk_sources(self)
+            )
+        )
 
     def _domain_plan(self):
         return _DomainPlan(self, self._inc_table)
@@ -499,7 +641,9 @@ class _IncCrystal:
     def _single_inc_state(self, domain_id):
         matches = self._domain_plan().select(domain_id)
         if len(matches) != 1:
-            raise ValueError("An unambiguous incoherent domain selection is required for a complex amplitude")
+            raise ValueError(
+                "A complex amplitude requires an unambiguous incoherent selection"
+            )
         return matches[0][0]
 
     def materialize_domain_state(self, domain_id):
@@ -521,28 +665,36 @@ class _IncCrystal:
             for comp in resolved.uc_surface_list_ordered:
                 if hasattr(comp, "_refresh_domain_sources"):
                     comp._refresh_domain_sources()
-            resolved.setGlobalReferenceUnitCell(resolved.reference_uc, resolved.reference_rotation)
+            resolved.setGlobalReferenceUnitCell(
+                resolved.reference_uc, resolved.reference_rotation
+            )
             if resolved.enable_uc_stacking or resolved._stack_policy is not None:
                 resolved.apply_stacking()
         basis = self.reference_rotation @ self.reference_uc.B_mat
         real = self.reference_rotation @ self.reference_uc.R_mat
         for target, rows in self._inc_placements.items():
-            name, = selected.intersection(rows.incoherentDomainId)
+            (name,) = selected.intersection(rows.incoherentDomainId)
             matrix = rows.incoherentDomainMatrix[rows.incoherentDomainId.index(name)]
             linear = matrix[:, :3]
             transform = np.linalg.solve(basis, linear.T @ basis)
-            displacement = np.linalg.solve(real, (np.eye(3) - linear) @ real @ rows.pivot) + matrix[:, 3]
+            displacement = (
+                np.linalg.solve(real, (np.eye(3) - linear) @ real @ rows.pivot)
+                + matrix[:, 3]
+            )
             resolved._selected_placements[target] = (transform, displacement)
         resolved._inc_placements.clear()
         resolved._inc_table.clear()
         resolved.parameters["domain"].clear()
         resolved.fit_metadata_cache = None
         resolved._inc_selection = selection
-        resolved._inc_bulk_key = tuple(selected.intersection(getattr(self.uc_bulk, "incoherentDomainId", ())))
+        resolved._inc_bulk_key = tuple(
+            selected.intersection(getattr(self.uc_bulk, "incoherentDomainId", ()))
+        )
         return resolved
 
     def _reduce_domains(self, h, k, l, *, domain_id, cache_domains, trace, evaluate):  # noqa: E741
         from .CTRincoherent import KinematicIncoherentContext
+
         result = None
         cache = {} if cache_domains else None
         for selection, probability in self._domain_plan().select(domain_id):
@@ -555,8 +707,14 @@ class _IncCrystal:
             context.trace = trace
             context.source_crystal = self
             if trace:
-                trace(DomainEvent(selection, "crystal", "complete" if cache is None else "compute",
-                                  "selected domain realization"))
+                trace(
+                    DomainEvent(
+                        selection,
+                        "crystal",
+                        "complete" if cache is None else "compute",
+                        "selected domain realization",
+                    )
+                )
             weighted = probability * evaluate(context)
             result = weighted if result is None else result + weighted
         return result

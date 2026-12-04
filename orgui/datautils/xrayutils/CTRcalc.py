@@ -42,12 +42,24 @@ from dataclasses import dataclass
 
 # random.seed(45)
 
-from .CTRutil import ParameterType, Parameter, _model_number, _parameter_sort_key, next_skip_comment
+from .CTRutil import (
+    ParameterType,
+    Parameter,
+    _model_number,
+    _parameter_sort_key,
+    next_skip_comment,
+)
 
 from .CTRuc import WaterModel, UnitCell
 from ._CTRdomains import (
-    _IncCrystal, DomainEvent, _domain_keyword, _domain_line, _json_default,
-    _json_object, _name_domain_lines, _parse_domain_line,
+    _IncCrystal,
+    DomainEvent,
+    _domain_keyword,
+    _domain_line,
+    _json_default,
+    _json_object,
+    _name_domain_lines,
+    _parse_domain_line,
 )
 from .CTRfilm import (
     EpitaxyInterface, Film, FiniteFilmBoundary, PoissonSurface, RoughSurface,
@@ -486,7 +498,9 @@ class SXRDCrystal(_IncCrystal):
         if "inc_domain_keys" in d:
             keys = [tuple(key) for key in json.loads(d["inc_domain_keys"])]
             if keys != list(self._inc_table):
-                raise ValueError("Crystal domain fit settings refer to different targets or ordering")
+                raise ValueError(
+                    "Crystal domain fit settings refer to different targets or ordering"
+                )
             if override_values:
                 self._set_inc_fractions(d["inc_domain_fractions"])
         if "stack_policy" in d:
@@ -510,8 +524,13 @@ class SXRDCrystal(_IncCrystal):
         self.fit_metadata_cache = None
         for par in self.parameters["domain"]:
             i = int(par.indices[0])
-            if i >= len(self._inc_fractions) or tuple(par.settings["incoherent_domain"]) != tuple(self._inc_table)[i]:
-                raise ValueError("Crystal domain fit target does not match its stored index")
+            if (
+                i >= len(self._inc_fractions)
+                or tuple(par.settings["incoherent_domain"]) != tuple(self._inc_table)[i]
+            ):
+                raise ValueError(
+                    "Crystal domain fit target does not match its stored index"
+                )
 
         if override_values:
             try:
@@ -726,9 +745,13 @@ class SXRDCrystal(_IncCrystal):
             Complex crystal amplitude in electrons per reference lateral cell.
         :rtype: numpy.ndarray
         """
-        return self.evaluate_kinematic(harray, karray, Larray, domain_id=domain_id).total
+        return self.evaluate_kinematic(
+            harray, karray, Larray, domain_id=domain_id
+        ).total
 
-    def F2(self, harray, karray, Larray, *, domain_id=None, cache_domains=True, trace=None):
+    def F2(
+        self, harray, karray, Larray, *, domain_id=None, cache_domains=True, trace=None
+    ):
         """Return the squared crystal structure factor.
 
         This is ``abs(F) ** 2`` in the squared units of :meth:`F`, nominally
@@ -752,8 +775,13 @@ class SXRDCrystal(_IncCrystal):
         if domain_id is None and not self._has_inc_domains() and trace is None:
             return np.abs(self.F(harray, karray, Larray)) ** 2
         return self._reduce_domains(
-            harray, karray, Larray, domain_id=domain_id, cache_domains=cache_domains,
-            trace=trace, evaluate=lambda context: np.abs(context.coherent.total) ** 2,
+            harray,
+            karray,
+            Larray,
+            domain_id=domain_id,
+            cache_domains=cache_domains,
+            trace=trace,
+            evaluate=lambda context: np.abs(context.coherent.total) ** 2,
         )
 
     @staticmethod
@@ -781,7 +809,7 @@ class SXRDCrystal(_IncCrystal):
         """
         uc = self.uc_surface_list[index]
         selected = self._selected_placements.get(uc.name)
-        phase = 1.
+        phase = 1.0
         if selected is not None:
             rotation, shift = selected
             if np.any(shift):
@@ -856,7 +884,9 @@ class SXRDCrystal(_IncCrystal):
         :rtype: KinematicAmplitudeResult
         """
         if domain_id is not None or self._has_inc_domains():
-            return self.materialize_domain_state(domain_id).evaluate_kinematic(harray, karray, Larray)
+            return self.materialize_domain_state(domain_id).evaluate_kinematic(
+                harray, karray, Larray
+            )
         if self._has_height_boundary():
             result = self._surface_state_plan()._evaluate_kinematic(
                 harray, karray, Larray)
@@ -871,8 +901,13 @@ class SXRDCrystal(_IncCrystal):
         bulk_scale = self.reference_area / self.uc_bulk.uc_area
         cache = self._inc_eval_cache
         if cache is not None:
-            bulk_key = ("bulk", self._inc_bulk_key, self.atten, bulk_scale,
-                        *(v.tobytes() for v in (harray, karray, Larray)))
+            bulk_key = (
+                "bulk",
+                self._inc_bulk_key,
+                self.atten,
+                bulk_scale,
+                *(v.tobytes() for v in (harray, karray, Larray)),
+            )
         reused = cache is not None and bulk_key in cache
         if reused:
             bulk = cache[bulk_key]
@@ -881,8 +916,14 @@ class SXRDCrystal(_IncCrystal):
             if cache is not None:
                 cache[bulk_key] = bulk
         if self._inc_trace:
-            self._inc_trace(DomainEvent(self._inc_selection, "bulk", "reuse" if reused else "compute",
-                                        "bulk state and evaluation coordinates"))
+            self._inc_trace(
+                DomainEvent(
+                    self._inc_selection,
+                    "bulk",
+                    "reuse" if reused else "compute",
+                    "bulk state and evaluation coordinates",
+                )
+            )
         hkl = np.vstack((harray, karray, Larray))
         if self.enable_uc_stacking or self._stack_policy is not None:
             self.apply_stacking()
@@ -1028,7 +1069,9 @@ class SXRDCrystal(_IncCrystal):
 
         return par
 
-    def addFitParameter(self, parameter=None, limits=None, *, incoherent_domain=None, **keyargs):
+    def addFitParameter(
+        self, parameter=None, limits=None, *, incoherent_domain=None, **keyargs
+    ):
         """Add a coupled fit parameter to crystal components.
 
         ``parameter`` maps component names to dictionaries containing
@@ -1059,7 +1102,9 @@ class SXRDCrystal(_IncCrystal):
         """
         if incoherent_domain is not None:
             if parameter is not None:
-                raise ValueError("Choose a crystal domain or component parameter target")
+                raise ValueError(
+                    "Choose a crystal domain or component parameter target"
+                )
             return self._add_inc_parameter(incoherent_domain, limits, keyargs)
         if parameter is None:
             raise ValueError("A fit parameter target is required")
@@ -1537,7 +1582,9 @@ class SXRDCrystal(_IncCrystal):
         x_ucs = x_r[self.fit_metadata_cache["number_xtalpar"] :]
         domains = self.parameters["domain"]
         if domains:
-            offset = self.fit_metadata_cache["number_coupled"] + len(self.parameters["weight"])
+            offset = self.fit_metadata_cache["number_coupled"] + len(
+                self.parameters["weight"]
+            )
             fractions = self._inc_fractions.copy()
             for par, value in zip(domains, x_r[offset:]):
                 self._check_inc_coordinate(value, par.limits)
@@ -1994,12 +2041,21 @@ class SXRDCrystal(_IncCrystal):
 
     def _model_to_str(self, showErrors=True, wrapper_config=None):
         self._domain_plan()
-        s = f"E = {_model_number(self.uc_bulk._E / 1000., 5)} keV\n"
-        reference = None if self.reference_uc is self.uc_bulk else [
-            self.reference_uc.a.tolist(), np.rad2deg(self.reference_uc.alpha).tolist()]
+        s = f"E = {_model_number(self.uc_bulk._E / 1000.0, 5)} keV\n"
+        reference = (
+            None
+            if self.reference_uc is self.uc_bulk
+            else [
+                self.reference_uc.a.tolist(),
+                np.rad2deg(self.reference_uc.alpha).tolist(),
+            ]
+        )
         metadata = {
-            "version": 1, "attenuation": float(self.atten), "reference": reference,
-            "rotation": self.reference_rotation.tolist(), "wrapper": wrapper_config,
+            "version": 1,
+            "attenuation": float(self.atten),
+            "reference": reference,
+            "rotation": self.reference_rotation.tolist(),
+            "wrapper": wrapper_config,
             "occupancies": [[list(k), p] for k, p in self._inc_table.items()],
         }
         s += "// CTRModel " + json.dumps(metadata, default=_json_default) + "\n"
@@ -2011,14 +2067,20 @@ class SXRDCrystal(_IncCrystal):
         ):
             s += f"# {uc.__class__.__name__} {uc.name}\n"
             if showErrors and self.werrors is not None:
-                s += f"{no:04d} occupancy = {_model_number(w, 5)} +- {_model_number(self.werrors[i], 5)}\n"
+                error = _model_number(self.werrors[i], 5)
+                s += f"{no:04d} occupancy = {_model_number(w, 5)} +- {error}\n"
             else:
                 s += f"{no:04d} occupancy = {_model_number(w, 5)}\n"
             rows = self._inc_placements.get(uc.name)
             if rows:
-                for matrix, prob, name in zip(rows.incoherentDomainMatrix,
-                                              rows.incoherentDomainOccupancy, rows.incoherentDomainId):
-                    s += _domain_line("IncoherentComponent", matrix, prob, name, pivot=rows.pivot)
+                for matrix, prob, name in zip(
+                    rows.incoherentDomainMatrix,
+                    rows.incoherentDomainOccupancy,
+                    rows.incoherentDomainId,
+                ):
+                    s += _domain_line(
+                        "IncoherentComponent", matrix, prob, name, pivot=rows.pivot
+                    )
             s += uc.toStr(showErrors=showErrors) + "\n"
 
         s += "# UnitCell bulk\n" + self.uc_bulk.toStr(showErrors=showErrors)
@@ -2027,15 +2089,18 @@ class SXRDCrystal(_IncCrystal):
     @staticmethod
     def fromStr(string, atten=None, *, forward_model=False):
         """Read a crystal or restore its recorded wrapper with forward_model=True."""
-        records = [line[len("// CTRModel "):] for line in string.splitlines()
-                   if line.startswith("// CTRModel ")]
+        records = [
+            line[len("// CTRModel ") :]
+            for line in string.splitlines()
+            if line.startswith("// CTRModel ")
+        ]
         if len(records) > 1:
             raise ValueError("Duplicate CTR model metadata")
         metadata = json.loads(records[0], object_hook=_json_object) if records else {}
         if records and metadata.get("version") != 1:
             raise ValueError("Unsupported CTR model version")
         if atten is None:
-            atten = metadata.get("attenuation", .01)
+            atten = metadata.get("attenuation", 0.01)
         if "Incoherent" in string:
             seq = count()
             string = _name_domain_lines(string, lambda: f"xtal_domain_{next(seq)}")
@@ -2071,11 +2136,18 @@ class SXRDCrystal(_IncCrystal):
             classname, name = line1.split(maxsplit=1)
             name = name.strip()
             body = strio.read().splitlines()
-            placement_rows = [_parse_domain_line(line) for line in body
-                              if _domain_keyword(line) == "IncoherentComponent"]
+            placement_rows = [
+                _parse_domain_line(line)
+                for line in body
+                if _domain_keyword(line) == "IncoherentComponent"
+            ]
             if placement_rows:
                 placements.append((name, placement_rows))
-                body = [line for line in body if _domain_keyword(line) != "IncoherentComponent"]
+                body = [
+                    line
+                    for line in body
+                    if _domain_keyword(line) != "IncoherentComponent"
+                ]
             strio = util.StringIO("\n".join(body))
             line2 = next_skip_comment(strio).split()
             uc_stacking.append(int(line2[0]))
@@ -2118,13 +2190,18 @@ class SXRDCrystal(_IncCrystal):
         xtal._stack_policy = policy
         ref = metadata.get("reference")
         if records:
-            xtal.setGlobalReferenceUnitCell(uc_bulk if ref is None else UnitCell(*ref),
-                                            metadata["rotation"])
+            xtal.setGlobalReferenceUnitCell(
+                uc_bulk if ref is None else UnitCell(*ref), metadata["rotation"]
+            )
         for target, rows in placements:
             mats, probs, names, _, pivots = zip(*rows)
             if any(not np.array_equal(p, pivots[0]) for p in pivots):
-                raise ValueError("All placement rows on one component require the same pivot")
-            xtal.set_component_inc_domains(target, mats, probs, names=names, pivot_ref_frac=pivots[0])
+                raise ValueError(
+                    "All placement rows on one component require the same pivot"
+                )
+            xtal.set_component_inc_domains(
+                target, mats, probs, names=names, pivot_ref_frac=pivots[0]
+            )
         if metadata.get("occupancies"):
             entries = metadata["occupancies"]
             table = {tuple(key): value for key, value in entries}
@@ -2138,6 +2215,7 @@ class SXRDCrystal(_IncCrystal):
             xtal._surface_state_plan()._snapshot()
         if forward_model and metadata.get("wrapper") is not None:
             from .CTRincoherent import create_incoherent_model_from_config
+
             return create_incoherent_model_from_config(xtal, metadata["wrapper"])
         return xtal
 
@@ -2265,11 +2343,14 @@ class SXRDCrystal(_IncCrystal):
             if fit_settings:
                 import shutil
                 import h5py
+
                 companion = path.with_suffix(".h5")
                 state = self if wrapper is None else wrapper
                 payload = json.dumps(state.parametersToDict(), default=_json_default)
                 digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as other:
+                with tempfile.NamedTemporaryFile(
+                    dir=path.parent, delete=False
+                ) as other:
                     temporary.append(Path(other.name))
                 if companion.exists():
                     shutil.copyfile(companion, temporary[1])
@@ -2279,7 +2360,9 @@ class SXRDCrystal(_IncCrystal):
                     group = h5.create_group("ctr_model_fit")
                     group.attrs["version"] = 1
                     group.attrs["sha256"] = digest
-                    group.create_dataset("parameters", data=payload, dtype=h5py.string_dtype("utf-8"))
+                    group.create_dataset(
+                        "parameters", data=payload, dtype=h5py.string_dtype("utf-8")
+                    )
                 os.replace(temporary[1], companion)
             os.replace(temporary[0], path)
         finally:
@@ -2294,7 +2377,7 @@ class SXRDCrystal(_IncCrystal):
 
     @staticmethod
     def fromFile(filename, *, forward_model=False, fit_settings=None):
-        """Read an explicit model or basename, optionally restoring wrapper and fit state."""
+        """Read a model or basename and optionally restore its wrapper and fit."""
         path = Path(filename)
         basename = not path.suffix
         if basename:
@@ -2313,19 +2396,27 @@ class SXRDCrystal(_IncCrystal):
         crystal = getattr(model, "coherent_model", model)
         crystal.name = path.name
         companion = path.with_suffix(".h5")
-        if fit_settings is False or (fit_settings is None and (not basename or not companion.exists())):
+        if fit_settings is False or (
+            fit_settings is None and (not basename or not companion.exists())
+        ):
             return model
         try:
             import h5py
+
             with h5py.File(companion, "r") as h5:
                 if "ctr_model_fit" in h5:
                     group = h5["ctr_model_fit"]
                     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
                     if group.attrs["version"] != 1 or group.attrs["sha256"] != digest:
-                        raise ValueError(f"Stale or unsupported CTR fit companion: {companion}")
-                    state = json.loads(group["parameters"].asstr()[()], object_hook=_json_object)
+                        raise ValueError(
+                            f"Stale or unsupported CTR fit companion: {companion}"
+                        )
+                    state = json.loads(
+                        group["parameters"].asstr()[()], object_hook=_json_object
+                    )
                 else:
                     from silx.io import dictdump
+
                     state = dictdump.h5todict(str(companion))
             if model is crystal:
                 crystal.parametersFromDict(state.get("coherent", state))
@@ -2334,7 +2425,11 @@ class SXRDCrystal(_IncCrystal):
             else:
                 crystal.parametersFromDict(state)
         except Exception as exc:
-            if fit_settings is not None or isinstance(exc, ValueError) and "Stale or unsupported" in str(exc):
+            if (
+                fit_settings is not None
+                or isinstance(exc, ValueError)
+                and "Stale or unsupported" in str(exc)
+            ):
                 raise
             warnings.warn(f"Fit settings for {path.name} could not be loaded: {exc}")
         return model

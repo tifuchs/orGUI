@@ -612,7 +612,7 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
         q = self.B_mat @ self.refHKLTransform @ np.vstack(
             (h.ravel(), k.ravel(), l.ravel())
         )
-        multiplier = 1.
+        multiplier = 1.0
         if self._inc_motif is not None:
             matrix, scale = self._inc_motif
             multiplier = scale * np.exp(1j * (self.R_mat @ matrix[:, 3]) @ q)
@@ -772,13 +772,15 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
         if (self.errors is not None) and showErrors:
             return "Water layer  " + "  ".join(
                 f"({_model_number(v, 5)} +- {_model_number(e, 5)})"
-                for v, e in zip(param, self.errors))
+                for v, e in zip(param, self.errors)
+            )
         return "  ".join(_model_number(v, 5) for v in param)
 
     def latticeRODStr(self):
         a, alpha, _, _ = self.getLatticeParameters()
         return f"return\n{self.type}\n" + " ".join(
-            _model_number(v, 4) for v in (*a, *np.rad2deg(alpha)))
+            _model_number(v, 4) for v in (*a, *np.rad2deg(alpha))
+        )
 
     def parameterStr(self, showErrors=True):
         """Return water-model parameters as plain text.
@@ -823,7 +825,8 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
         :rtype: str
         """
         return (
-            self._inc_rows_to_text() + self.latticeRODStr()
+            self._inc_rows_to_text()
+            + self.latticeRODStr()
             + "\n"
             + WaterModel.parameterOrder
             + "\n"
@@ -3694,10 +3697,14 @@ class UnitCell(Lattice, DomainParticipant):
             linear = placement[:, :3]
             fractional = self.R_mat_inv @ linear @ self.R_mat
             for motif, weight in zip(*inner):
-                results.append(np.column_stack((
-                    linear @ motif[:, :3],
-                    fractional @ motif[:, 3] + placement[:, 3],
-                )))
+                results.append(
+                    np.column_stack(
+                        (
+                            linear @ motif[:, :3],
+                            fractional @ motif[:, 3] + placement[:, 3],
+                        )
+                    )
+                )
                 occupancies.append(scale * weight)
         return results, occupancies
 
@@ -3752,8 +3759,7 @@ class UnitCell(Lattice, DomainParticipant):
             Q2 = Q_para2 + Q_perp2  # squared!!!
 
             domainmatrix = [
-                self.R_mat_inv @ mat[:, :-1] @ self.R_mat
-                for mat in matrices
+                self.R_mat_inv @ mat[:, :-1] @ self.R_mat for mat in matrices
             ]
 
             for i in range(len(basis)):
@@ -3808,10 +3814,7 @@ class UnitCell(Lattice, DomainParticipant):
         Q_perp2 = Q_cart2[2]  # squared!!!
         Q2 = Q_para2 + Q_perp2  # squared!!!
 
-        domainmatrix = [
-            self.R_mat_inv @ mat[:, :-1] @ self.R_mat
-            for mat in matrices
-        ]
+        domainmatrix = [self.R_mat_inv @ mat[:, :-1] @ self.R_mat for mat in matrices]
         for i in range(len(basis)):
             f[:] = formf[i][10] + formf[i][11] + 1j * formf[i][12]
             for j in range(5):
@@ -3820,9 +3823,7 @@ class UnitCell(Lattice, DomainParticipant):
                 -(basis[i][4] * Q_para2 + basis[i][5] * Q_perp2) / (16 * np.pi**2)
             )
             f *= basis[i][6]
-            for mat, weight, eff_mat in zip(
-                matrices, occupancies, domainmatrix
-            ):
+            for mat, weight, eff_mat in zip(matrices, occupancies, domainmatrix):
                 xyz_rel = np.dot(eff_mat, basis[i][1:4]) + mat[:, -1]
                 F += (
                     weight
@@ -3885,8 +3886,7 @@ class UnitCell(Lattice, DomainParticipant):
             Q2 = Q_para2 + Q_perp2  # squared!!!
 
             domainmatrix = [
-                self.R_mat_inv @ mat[:, :-1] @ self.R_mat
-                for mat in matrices
+                self.R_mat_inv @ mat[:, :-1] @ self.R_mat for mat in matrices
             ]
             for i, name in zip(range(len(basis)), names):
                 if name in UnitCell.special_formfactors:
@@ -3949,9 +3949,10 @@ class UnitCell(Lattice, DomainParticipant):
         repeat_atten = atten * abs(self.refHKLTransform[2, 2])
         if self.stacking_translation != (0.0, 0.0, 1.0):
             repeat = self.repeat_cartesian
-            if any(not np.allclose(matrix[:, :3] @ repeat, repeat,
-                                   rtol=1e-10, atol=1e-10)
-                   for matrix in matrices):
+            if any(
+                not np.allclose(matrix[:, :3] @ repeat, repeat, rtol=1e-10, atol=1e-10)
+                for matrix in matrices
+            ):
                 raise ValueError(
                     "Bulk coherent domains must preserve stacking_translation; "
                     "use separate bulk cells for different repeat vectors."
@@ -4461,8 +4462,10 @@ class UnitCell(Lattice, DomainParticipant):
         widths = self._atom_column_widths
         if self.errors is not None and showErrors:
             widths = self._atom_error_column_widths
-            fields = [f"({_model_number(v, n)} +- {_model_number(e, n)})"
-                      for v, e, n in zip(values, self.errors[no][1:], digits)]
+            fields = [
+                f"({_model_number(v, n)} +- {_model_number(e, n)})"
+                for v, e, n in zip(values, self.errors[no][1:], digits)
+            ]
         else:
             fields = [_model_number(v, n) for v, n in zip(values, digits)]
         return self.names[no].ljust(widths[0]) + "".join(
@@ -4487,8 +4490,9 @@ class UnitCell(Lattice, DomainParticipant):
         s = self._inc_rows_to_text()
         for mat, occu in zip(self.coherentDomainMatrix, self.coherentDomainOccupancy):
             matT = np.vstack((mat[:, :-1], mat[:, -1]))
-            if (self.stacking_translation != (0.0, 0.0, 1.0)
-                    or any(float(f"{v:.5f}") != v for v in (*matT.flat, occu))):
+            if self.stacking_translation != (0.0, 0.0, 1.0) or any(
+                float(f"{v:.5f}") != v for v in (*matT.flat, occu)
+            ):
                 values = " ".join(format(value, ".17g") for value in matT.flat)
                 s += f"Coherent {occu:.17g} {values}\n"
                 continue
@@ -4772,7 +4776,7 @@ class UnitCell(Lattice, DomainParticipant):
 
     @classmethod
     def fromStr(cls, string, *, crystal=None):
-        """Read a unit-cell block, allocating unlabelled states on its destination crystal."""
+        """Read a unit cell and allocate unlabelled IDs on the destination crystal."""
         string, rows = _local_domain_rows(string, crystal)
         return _attach_local_rows(cls._from_coherent_str(string), rows)
 
