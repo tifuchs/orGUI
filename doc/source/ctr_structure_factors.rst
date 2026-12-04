@@ -1408,11 +1408,10 @@ alternative the coherent rows still add as complex amplitudes. The crystal
 adds the intensities of the complete alternatives, preserving interference with
 the substrate and other material in each realization.
 
-The orientation mixture supports kinematic scattering. A placement in a
-dependent stack must preserve the surface normal. The finite-height material
-model currently supports explicit termination cells and separate overlayers
-anchored to the mean surface. Water attached to individual finite terraces
-requires a height-dependent water model.
+The orientation mixture supports kinematic scattering and DWBA. In DWBA the
+material rotates within the fixed laboratory geometry. The planar interfaces
+must preserve the positive surface normal. A placement in a dependent stack
+must also preserve the surface normal in the kinematic calculation.
 
 A cell's text block can include the following lines. Each holds a probability,
 nine elements of an active Cartesian rotation or reflection in row-major order,
@@ -1966,8 +1965,8 @@ An empty explicit ``films=()`` is rejected rather than treated as unrestricted.
 
 Finite dissolution currently requires one rough surface, unit component
 weights and common outer domains within the dissolving stack. Configurations
-with attached water or depth-dependent crystallinity are unsupported and raise
-errors. Existing models using these features can retain their
+with depth-dependent surface or interface crystallinity raise errors.
+Existing models using depth-dependent order can retain their
 surface-correction behavior with ``boundary=LegacySurfaceBoundary()``.
 
 The discrete front states remove material by height, one structural index per
@@ -1988,6 +1987,12 @@ and outer domains. This preserves the established common-overlayer approximation
 they do not follow individual terraces. At complete exhaustion they remain above
 the protected material. Inventory and exposed-owner statistics describe the
 stack below the target surface, excluding these common overlayers.
+To attach water to individual terraces, call ``surface.attach_water(water)``.
+Each realization places the same water profile at its retained structural
+front in Angstrom. When the last removable film layer dissolves, the water
+follows the exposed protected material. Its intrinsic profile offset is
+measured from that front. Use ``optical_reference="state_specific"`` on
+the height ensemble to calculate DWBA through each wet terrace.
 Separately stacked water retains its native analytic optical reference for
 coherent and ``state_specific`` DWBA. Shared ensemble fields with analytic water
 remain unsupported and raise explicitly.

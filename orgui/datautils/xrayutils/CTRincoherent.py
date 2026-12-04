@@ -1029,7 +1029,6 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
         ``evaluate*`` returns field intensities, never a mixed amplitude.
         Coordinates are r.l.u.; glancing and Vlieg angles are radians.
         """
-        self._validate_dwba_domains()
         if getattr(self, "_dwba_ensemble", None) is None:
             self._dwba_ensemble = SurfaceHeightDWBA(self)
         return self._dwba_ensemble
@@ -1104,8 +1103,11 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
 
     def _validate_model(self, forward_model):
         """Check that the target is bound to the Film it corrects."""
-        if forward_model == "dwba":
-            self._validate_dwba_domains()
+        if forward_model == "dwba" and self.coherent_model._has_inc_domains():
+            # Height topology and continuous optics are resolved for each selected
+            # material in its own conditional batch.
+            self.coherent_model._domain_plan()
+            return
         if self.target_surface()._has_finite_boundary():
             self._snapshot()
             return
@@ -1115,10 +1117,6 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
                 f"{self.surface!r} is not stacked immediately above a Film, "
                 "so it has no sharp boundary to correct"
             )
-
-    def _validate_dwba_domains(self):
-        if self.coherent_model._has_inc_domains():
-            raise ValueError("Incoherent affine domains require kinematic evaluation")
 
     def _bound_target(self):
         """Return the target after applying any pending stacking."""

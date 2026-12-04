@@ -6,6 +6,7 @@ caches last only for one explicit batch or standalone request.
 """
 
 import copy
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from types import MethodType
@@ -13,6 +14,7 @@ from types import MethodType
 import numpy as np
 
 from .CTRdistributions import PoissonProfile
+from ._CTRdomains import DomainEvent
 from .CTRdwba import (
     _amplitude_prefactor, _flux_factor, DWBAState, _PreparedGeometry, _hash_arrays,
     _readonly_result,
@@ -234,7 +236,7 @@ class DWBAEnsembleResult:
     times ``flux_factor``, as in DWBAResult. ``coherent_intensity`` and
     ``incoherent_intensity`` are the field-intensity endpoints; the latter is
     None when the shared coherent fast path skips the states. ``prepared``
-    describes the common geometry and averaged optical reference;
+    describes the common geometry and the first conditional averaged optical reference;
     state-specific optical fields are evaluation-local.
     """
 
@@ -258,13 +260,36 @@ class DWBAEnsembleResult:
             self.prepared.shape, self.prepared.scalar)
 
 
+def _check_domain_geometry(first, other):
+    """Require the same laboratory beams, incident medium and amplitude units."""
+    for a, b in (
+        (first.prepared.hkl, other.prepared.hkl),
+        (first.prepared.alpha_i, other.prepared.alpha_i),
+        (first.prepared.alpha_f, other.prepared.alpha_f),
+        (first.prepared.reference.n[0], other.prepared.reference.n[0]),
+        (first.amplitude_prefactor, other.amplitude_prefactor),
+        (first.flux_factor, other.flux_factor),
+    ):
+        if np.shape(a) != np.shape(b) or not np.allclose(a, b, rtol=1e-11, atol=1e-14):
+            raise ValueError(
+                "DWBA domains require common beam geometry and incident medium")
+
+
 class SurfaceHeightDWBA:
     """DWBA evaluation facade returned by SurfaceHeightDomains.dwba.
 
     Geometry, orientation, and field-cache controls belong to the wrapped
     crystal's ``dwba`` state. Terrace snapshots live only inside ``batch``;
     individual evaluations automatically open and close their own batch.
+    Each evaluation accepts ``domain_id`` to condition the crystal mixture and
+    ``cache_domains=False`` to evaluate fully rebuilt orientation/height stacks.
     """
+
+    _complete = False
+    _fresh_parent = None
+    _domain_optics = None
+    _pose_material = None
+    _normal_shift = None
 
     def __init__(self, model):
         self._model = model
@@ -283,9 +308,31 @@ class SurfaceHeightDWBA:
         the outer snapshot. All terrace data is released at exit, including
         after exceptions; the next batch reads current fitted parameters.
         """
-        self._model._validate_dwba_domains()
         if self._scope is not None:
             yield self
+            return
+        crystal = self._model.coherent_model
+        if crystal._has_inc_domains():
+            with ExitStack() as stack:
+                plan = crystal._domain_plan()
+                finite_poses = (
+                    not self._complete
+                    and self._model.target_surface()._has_finite_boundary()
+                    and crystal._can_reuse_placement_geometry(
+                        plan, self._model._conditional_F2)
+                )
+                self._scope = {
+                    "domain_plan": plan, "children": {}, "stack": stack,
+                    "pose_material": {} if finite_poses else None,
+                    "optics": None if self._complete else {
+                        "profiles": {}, "fields": OrderedDict(),
+                        "blocks": OrderedDict(), "water": OrderedDict(),
+                    },
+                }
+                try:
+                    yield self
+                finally:
+                    self._scope = None
             return
         if self._model.target_surface()._has_finite_boundary():
             with self._finite_batch():
@@ -295,6 +342,7 @@ class SurfaceHeightDWBA:
         with ExitStack() as stack:
             native = self._model.coherent_model.dwba
             stack.enter_context(native.batch())
+            self._attach_optics(native)
             profiles, reuse = native._batch_profiles, native._batch_reuse
             if self._model.optical_reference == "shared":
                 # The shared correction basis already reuses whole amplitudes.
@@ -323,6 +371,10 @@ class SurfaceHeightDWBA:
         return self._scope["selection"]
 
     def _shared_basis(self, prepared, heights):
+        # Legacy shared prefix records assume the original material placement.
+        # Use fully placed flat records when the parent selected a domain.
+        if self._complete or self._model.coherent_model._inc_selection:
+            return None
         if "basis_eligibility" not in self._scope:
             native = self._model.coherent_model.dwba
             records, _, _ = native._atomic_model_snapshot()
@@ -349,11 +401,19 @@ class SurfaceHeightDWBA:
                 native._batch_profiles = {}
             states = []
             for height in heights:
-                state = _flat_crystal(self._model, height).dwba
+                model = self._model
+                if self._complete:
+                    model = copy.copy(model)
+                    model._coherent_model = self._fresh_height_parent()
+                    if model.coherent_model.enable_uc_stacking:
+                        model.coherent_model.apply_stacking()
+                state = _flat_crystal(model, height).dwba
                 self._scope["stack"].enter_context(state.batch())
-                state._batch_profiles = (
-                    self._model.coherent_model.dwba._batch_profiles)
-                state._batch_reuse = self._model.coherent_model.dwba._batch_reuse
+                if not self._complete:
+                    state._batch_profiles = (
+                        self._model.coherent_model.dwba._batch_profiles)
+                state._batch_reuse = (
+                    not self._complete and self._model.coherent_model.dwba._batch_reuse)
                 # These private crystals form reference cycles with their
                 # DWBAState. Release large field tables at scope exit rather
                 # than waiting for cyclic GC during later fit proposals.
@@ -389,13 +449,22 @@ class SurfaceHeightDWBA:
                 shared, crystal_identity=id(state._crystal),
                 bulk_identity=id(state._crystal.uc_bulk), _atomic_model=atomic)
 
-    def _state_intensities(self, coherent, attenuation):
+    def _trace_height(self, trace, height, action, reason):
+        if trace is not None:
+            trace(DomainEvent(self._model.coherent_model._inc_selection,
+                              self._model.surface, action, reason, height=int(height)))
+
+    def _state_intensities(self, coherent, attenuation, trace=None):
         model = self._model
         prepared = coherent.prepared
         heights, probabilities = self._selection()
         if model.optical_reference == "shared":
             basis = self._shared_basis(prepared, heights)
             if basis is not None:
+                if trace is not None:
+                    for height in heights:
+                        self._trace_height(
+                            trace, height, "compute", "shared terrace basis")
                 return coherent.field_intensity, basis._intensity(
                     coherent, heights, probabilities, attenuation)
         states = self._states(heights)
@@ -410,7 +479,12 @@ class SurfaceHeightDWBA:
         incoherent = np.zeros(prepared.shape, dtype=float)
         prefactor = coherent.amplitude_prefactor
         reference_amplitude = coherent.F_reference
-        for probability, (state, state_prepared) in zip(probabilities, preparations):
+        for height, probability, (state, state_prepared) in zip(
+            heights, probabilities, preparations
+        ):
+            self._trace_height(
+                trace, height, "complete" if self._complete else "compute",
+                "flat terrace on its optical reference")
             result = state.evaluate_prepared(
                 state_prepared, bulk_attenuation=attenuation)
             phase = _phase_to(state_prepared, prepared)
@@ -426,9 +500,34 @@ class SurfaceHeightDWBA:
                               else np.abs(amplitude_sum)**2)
         return coherent_intensity, incoherent
 
+    def _fresh_height_parent(self):
+        if self._fresh_parent is not None:
+            return self._fresh_parent()
+        return copy.deepcopy(self._model.coherent_model)
+
     def _evaluate(self, method, args, kwargs):
+        kwargs = dict(kwargs)
+        if not kwargs.pop("cache_domains", True):
+            # Start outside any retained batch. Build each signed height afresh,
+            # including its selected material, optics and native wave fields.
+            model = self._model
+            source = model.coherent_model
+            if not source._has_inc_domains():
+                from ._CTRsurface_states import _copy_geometry
+                model = copy.copy(model)
+                model._coherent_model = copy.deepcopy(source, {id(source.dwba): None})
+                _copy_geometry(source, model.coherent_model)
+            fresh = SurfaceHeightDWBA(model)
+            fresh._complete = True
+            kwargs["cache"] = False
+            return fresh._evaluate(method, args, kwargs)
         single = self._scope is None
         with self.batch():
+            selection = kwargs.pop("domain_id", None)
+            if "domain_plan" in self._scope:
+                return self._evaluate_domains(method, args, kwargs, selection)
+            if selection is not None:
+                self._model.coherent_model._domain_plan().select(selection)
             native = self._model.coherent_model.dwba
             previous = native._batch_reuse
             if single:
@@ -439,6 +538,81 @@ class SurfaceHeightDWBA:
                 return self._evaluate_in_batch(method, args, kwargs)
             finally:
                 native._batch_reuse = previous
+
+    def _attach_optics(self, native):
+        """Share fingerprint-keyed optical work inside one immutable domain batch."""
+        if self._domain_optics is not None:
+            native._batch_profiles = self._domain_optics["profiles"]
+            native._batch_field_blocks = self._domain_optics["blocks"]
+            native._field_cache = self._domain_optics["fields"]
+            native._domain_water_cache = self._domain_optics["water"]
+
+    def _conditional_crystal(self, ids):
+        source = self._model.coherent_model
+        material = self._scope["pose_material"]
+        if material is None:
+            return source._materialize_inc(ids)
+        if "crystal" not in material:
+            material["crystal"] = source._materialize_inc(ids)
+            return material["crystal"]
+        # A finite planner detaches its material before stacking. These crystal
+        # views only select a new external placement and keep their own DWBAState.
+        from ._CTRsurface_states import _copy_geometry
+        crystal = copy.copy(material["crystal"])
+        crystal._dwba_state = None
+        crystal._inc_selection = ids
+        crystal._selected_placements = source._selection_placements(set(ids))
+        _copy_geometry(source, crystal)
+        return crystal
+
+    def _evaluate_domains(self, method, args, kwargs, selection):
+        """Reduce the conditional terrace endpoints over crystal orientations."""
+        scope = self._scope
+        first = None
+        totals = {}
+        # Only the current ray block and polarization may consume these values.
+        common = {}
+        for ids, probability in scope["domain_plan"].select(selection):
+            if ids not in scope["children"]:
+                # The parent plan has already selected a complete joint ID.
+                # Avoid enumerating it a second time when pinning material.
+                crystal = self._conditional_crystal(ids)
+                wrapper = copy.copy(self._model)
+                wrapper._coherent_model = crystal
+                child = SurfaceHeightDWBA(wrapper)
+                child._pose_material = scope["pose_material"]
+                child._domain_optics = scope["optics"]
+                if self._complete:
+                    crystal.dwba.clear_cache()
+                    child._complete = True
+                    source = self._model.coherent_model
+                    child._fresh_parent = lambda ids=ids: source._materialize_inc(ids)
+                scope["stack"].enter_context(child.batch())
+                scope["children"][ids] = child
+            child = scope["children"][ids]
+            if child._normal_shift is None:
+                result = child._evaluate_in_batch(method, args, kwargs)
+            else:
+                result = child._evaluate_finite_in_batch(
+                    method, args, kwargs,
+                    common=common.setdefault(child._normal_shift, {}))
+            if first is None:
+                first = result
+            else:
+                _check_domain_geometry(first, result)
+            # The selected orientation already combined heights on its own
+            # common phase plane. Populations now weight conditional intensities.
+            endpoints = (
+                "field_intensity", "coherent_intensity", "incoherent_intensity")
+            for name in endpoints:
+                value = getattr(result, name)
+                if value is not None:
+                    totals[name] = (totals.get(name, 0.)
+                                    + probability * np.asarray(value))
+        prepared = first.prepared
+        frozen = {name: _readonly_result(value, prepared.shape, prepared.scalar)
+                  for name, value in totals.items()}
+        return replace(first, **frozen)
 
     def _evaluate_in_batch(self, method, args, kwargs):
         if self._model.target_surface()._has_finite_boundary():
@@ -453,14 +627,16 @@ class SurfaceHeightDWBA:
         if bulk_mode != "semi_infinite":
             raise ValueError("Terrace intensities require semi_infinite bulk mode")
         attenuation = kwargs.pop("bulk_attenuation", 0.0)
+        trace = kwargs.pop("trace", None)
         native = model.coherent_model.dwba
         prepared = getattr(native, method)(*args, **kwargs)
         coherent = native.evaluate_prepared(prepared, bulk_attenuation=attenuation)
         coherent_intensity = coherent.field_intensity
         incoherent = None
-        if fraction != 0 or model.optical_reference == "state_specific":
+        if (fraction != 0 or self._complete
+                or model.optical_reference == "state_specific"):
             coherent_intensity, incoherent = self._state_intensities(
-                coherent, attenuation)
+                coherent, attenuation, trace)
         intensity = (coherent_intensity if incoherent is None else
                      (1 - fraction) * coherent_intensity + fraction * incoherent)
         if not np.all(np.isfinite(intensity)) or np.any(intensity < 0):
@@ -475,19 +651,25 @@ class SurfaceHeightDWBA:
             _freeze(coherent_intensity), _freeze(incoherent),
             model.optical_reference)
 
-    def evaluate(self, h, k, l, **kwargs):  # noqa: E741
-        """Evaluate configured hkl (r.l.u.) with native DWBA channel options."""
-        return self._evaluate("prepare", (h, k, l), kwargs)
+    def evaluate(self, h, k, l, *, domain_id=None, cache_domains=True,  # noqa: E741
+                 **kwargs):
+        """Evaluate configured hkl (r.l.u.) and optionally condition on domain IDs."""
+        return self._evaluate("prepare", (h, k, l), dict(
+            kwargs, domain_id=domain_id, cache_domains=cache_domains))
 
-    def evaluate_from_glancing(self, h, k, alpha_i, alpha_f, **kwargs):
+    def evaluate_from_glancing(self, h, k, alpha_i, alpha_f, *, domain_id=None,
+                               cache_domains=True, **kwargs):
         """Evaluate h, k in r.l.u. and glancing angles in radians."""
         return self._evaluate(
-            "prepare_from_glancing", (h, k, alpha_i, alpha_f), kwargs)
+            "prepare_from_glancing", (h, k, alpha_i, alpha_f),
+            dict(kwargs, domain_id=domain_id, cache_domains=cache_domains))
 
-    def evaluate_from_vlieg(self, alpha, delta, gamma, omega, chi, phi, **kwargs):
+    def evaluate_from_vlieg(self, alpha, delta, gamma, omega, chi, phi, *,
+                            domain_id=None, cache_domains=True, **kwargs):
         """Evaluate six measured Vlieg angles in radians."""
         return self._evaluate(
-            "prepare_from_vlieg", (alpha, delta, gamma, omega, chi, phi), kwargs)
+            "prepare_from_vlieg", (alpha, delta, gamma, omega, chi, phi),
+            dict(kwargs, domain_id=domain_id, cache_domains=cache_domains))
 
     def _polarized(self, evaluator, args, s_fraction, outgoing, kwargs):
         native = self._model.coherent_model.dwba
@@ -527,7 +709,26 @@ class SurfaceHeightDWBA:
         if self._scope is not None:
             yield self
             return
-        path, indices, probabilities, certificate = self._model._snapshot()
+        crystal = self._model.coherent_model
+        material = self._pose_material
+        if (material is not None and "snapshot" in material
+                and material["snapshot"][0]._accepts_placement(crystal)):
+            template, indices, probabilities, certificate = material["snapshot"]
+            path = template._with_placement(crystal)
+        else:
+            path, indices, probabilities, certificate = self._model._snapshot()
+            if material is not None and path._accepts_placement(crystal):
+                material["snapshot"] = path, indices, probabilities, certificate
+        if material is not None and path._accepts_placement(crystal):
+            # For a common rigid planar pose, the height distribution and all
+            # one-dimensional optical profiles depend only on its normal shift.
+            rotation, shift = crystal._selected_placements.get(
+                self._model.surface, (np.eye(3), np.zeros(3)))
+            bulk = crystal.uc_bulk
+            basis = crystal.dwba.orientation @ bulk.B_mat @ bulk.refHKLTransform
+            operation = (basis @ rotation @ np.linalg.inv(basis)).T
+            if np.allclose(operation[2], [0., 0., 1.], rtol=0., atol=1e-12):
+                self._normal_shift = float(crystal.dwba._lab_shift(shift)[2])
         self._scope = dict(path=path, indices=indices, probabilities=probabilities,
                            certificate=certificate, states={})
         try:
@@ -536,16 +737,25 @@ class SurfaceHeightDWBA:
                 average = self._scope["average"].dwba
                 stack.callback(average.clear_cache)
                 stack.enter_context(average.batch())
+                self._attach_optics(average)
                 for index, probability in zip(indices, probabilities):
                     if not probability:
                         continue
-                    state = path.state(int(index)).crystal.dwba
+                    selected_path = path
+                    if self._complete:
+                        selected_path = self._fresh_height_parent()._surface_state_plan(
+                            self._model.surface)
+                    state = selected_path.state(int(index)).crystal.dwba
                     self._scope["states"][int(index)] = state
                     stack.callback(state.clear_cache)
                     stack.enter_context(state.batch())
                     # The native cache keys contain the complete cell optics.
                     # Ownership lasts only for this immutable ensemble batch.
-                    state._batch_profiles = average._batch_profiles
+                    if self._complete:
+                        state._batch_reuse = False
+                    else:
+                        state._batch_profiles = average._batch_profiles
+                        self._attach_optics(state)
                 yield self
         finally:
             self._scope = None
@@ -580,15 +790,24 @@ class SurfaceHeightDWBA:
             self._scope["shared_prepared"] = prepared, common
         return self._scope["shared_prepared"][1], union[3]
 
-    def _evaluate_finite_in_batch(self, method, args, kwargs):
+    def _evaluate_finite_in_batch(self, method, args, kwargs, *, common=None):
         kwargs = dict(kwargs)
         if kwargs.pop("bulk_mode", "semi_infinite") != "semi_infinite":
             raise ValueError("Dissolution protects a semi-infinite bulk")
         attenuation = kwargs.pop("bulk_attenuation", 0.)
+        trace = kwargs.pop("trace", None)
         cache_prepared = bool(kwargs.get("cache", True))
         average = self._scope["average"].dwba
-        prepared = getattr(average, method)(*args, **kwargs)
         shared = self._model.optical_reference == "shared"
+        # The state-specific path needs the average only for the common rays,
+        # prefactor and phase plane. Its atomic amplitude is never evaluated.
+        reusable = common is not None and not shared
+        if reusable and "prepared" in common:
+            prepared = common["prepared"]
+        else:
+            prepared = getattr(average, method)(*args, **kwargs)
+            if reusable:
+                common["prepared"] = prepared
         if shared:
             prepared, models = self._finite_shared_prepared(prepared)
             coherent = average.evaluate_prepared(prepared,
@@ -601,6 +820,17 @@ class SurfaceHeightDWBA:
             if not probability:
                 continue
             state = self._scope["states"][int(index)]
+            # No finite solid survives at this front. A passive substrate and
+            # laterally uniform water with the same z placement have exactly
+            # the same field for every certified planar orientation.
+            exhausted = (reusable and all(type(c) is WaterModel
+                                          for c in state._crystal.uc_surface_list))
+            if exhausted and int(index) in common:
+                self._trace_height(trace, index, "reuse", "unchanged exposed substrate")
+                field = common[int(index)]
+                amplitude_sum += probability * field
+                incoherent += probability * np.abs(field)**2
+                continue
             if shared:
                 # Every state has the same bulk frame and all-state union grid.
                 # Only its native record decomposition and owner tokens differ.
@@ -613,12 +843,17 @@ class SurfaceHeightDWBA:
                     _geometry(prepared), polarization_i=prepared.polarization_i,
                     polarization_f=prepared.polarization_f, geometry_rtol=1e-7,
                     geometry_atol=1e-8, cache=cache_prepared)
+            self._trace_height(
+                trace, index, "complete" if self._complete else "compute",
+                "materialized finite terrace")
             result = state.evaluate_prepared(state_prepared,
                                              bulk_attenuation=attenuation)
             phase = _phase_to(state_prepared, prepared)
             field = (coherent.unperturbed_amplitude + prefactor
                      * (result.F_atomic*phase - coherent.F_reference)
                      if shared else result.total_amplitude*phase)
+            if exhausted:
+                common[int(index)] = field
             amplitude_sum += probability*field
             incoherent += probability*np.abs(field)**2
         coherent_intensity = (coherent.field_intensity if shared

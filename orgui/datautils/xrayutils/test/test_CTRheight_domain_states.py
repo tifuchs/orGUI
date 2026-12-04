@@ -126,25 +126,117 @@ def test_legacy_uncached_signed_heights_and_live_endpoint(monkeypatch):
 
 
 @pytest.mark.parametrize("finite", [False, True])
-def test_height_wrapper_rejects_incoherent_affine_dwba_and_tilted_support(finite):
-    """Both boundary laws reject invalid requests before evaluating scattering."""
+def test_height_dwba_retained_facade_and_tilted_support(finite):
+    """A retained facade picks up new placements while preserving support rules."""
     crystal = _crystal()
     if finite:
         model = _bounded_model(crystal, films=["film"], surface="surface")
     else:
         model = SurfaceHeightDomains(crystal, surface="surface")
     previous = model.dwba
+    expected = previous.evaluate(*_hkl()).field_intensity
     tilt = np.column_stack((np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]]), np.zeros(3)))
     with pytest.raises(ValueError, match="surface normal"):
         crystal.set_component_inc_domains("film", [tilt], [1.], names=["tilted"])
     crystal.set_component_inc_domains(
         "film", [np.column_stack((np.eye(3), np.zeros(3)))], [1.], names=["straight"])
-    with pytest.raises(ValueError, match="kinematic"):
-        model.validate(forward_model="dwba")
-    with pytest.raises(ValueError, match="kinematic"):
-        model.dwba.evaluate(*_hkl())
-    with pytest.raises(ValueError, match="kinematic"):
-        previous.evaluate(*_hkl())
+    model.validate(forward_model="dwba")
+    assert previous is model.dwba
+    assert_allclose(previous.evaluate(*_hkl()).field_intensity, expected)
+    assert_allclose(previous.evaluate(*_hkl(), domain_id="straight").field_intensity,
+                    expected)
+
+
+def test_dwba_conditional_heights_linked_and_independent_domains(monkeypatch):
+    """Two linked occurrences and a separate substrate give eight orientations."""
+    from ..CTRcalc import SXRDCrystal
+
+    model = _wrapper(.37)
+    crystal = model.coherent_model
+    crystal.dwba.set_ctr_geometry(alpha_i=.03)
+    shifts = [(0., 0., 0.), (.21, .17, 0.)]
+    crystal.uc_bulk.set_inc_domains(
+        [np.column_stack((np.eye(3), delta)) for delta in shifts], [.2, .8],
+        names=["left", "right"])
+    touched = []
+    materialize = SXRDCrystal._materialize_inc
+
+    def track(parent, ids):
+        if parent is crystal:
+            touched.append(ids)
+        return materialize(parent, ids)
+
+    monkeypatch.setattr(SXRDCrystal, "_materialize_inc", track)
+    states = dict(crystal.iter_inc_domains())
+    assert len(states) == 8
+    rays = _hkl()
+    with model.dwba.batch():
+        conditional = {ids: model.dwba.evaluate(*rays, domain_id=ids).field_intensity
+                       for ids in states}
+        assert_allclose(model.dwba.evaluate(*rays).field_intensity,
+                        sum(states[ids]*value for ids, value in conditional.items()))
+        assert_allclose(model.dwba.evaluate(*rays, domain_id="quarter").field_intensity,
+                        .2 * conditional[("left", "quarter")]
+                        + .8 * conditional[("quarter", "right")])
+    assert len(touched) == len(states)
+    assert not np.array_equal(conditional[("left", "quarter")],
+                              conditional[("quarter", "right")])
+
+    # One fresh selected parent for the conditional mean and another for
+    # each of the two finite heights. A retained batch cannot satisfy them.
+    touched.clear()
+    events = []
+    with model.dwba.batch():
+        fresh = model.dwba.evaluate(*rays, domain_id=("left", "quarter"),
+                                    cache_domains=False, trace=events.append)
+    assert [(event.height, event.action) for event in events] == [
+        (-2, "complete"), (-1, "complete")]
+    assert touched == [("left", "quarter")] * 3
+    assert_allclose(fresh.field_intensity, conditional[("left", "quarter")],
+                    rtol=2e-10, atol=1e-18)
+
+
+def test_wet_vertical_domain_shifts_mix_selected_intensities_in_either_order():
+    """A second inter-orientation phase factor would change liquid attenuation."""
+    from .test_CTRwet_orientation_dwba import _rays, _wet_wrapper
+
+    model = _wet_wrapper(.37)
+    crystal = model.coherent_model
+    shifts = [np.column_stack((np.eye(3), [0., 0., dz])) for dz in (0., .5)]
+    crystal.set_component_inc_domains(["film", "surface"], shifts, [.3, .7],
+                                      names=["unchanged", "lifted"])
+    rays = _rays(3)
+    first = model.dwba.evaluate(*rays, domain_id="unchanged").field_intensity
+    second = model.dwba.evaluate(*rays, domain_id="lifted").field_intensity
+    expected = .3*first + .7*second
+    for table in [{"unchanged": .3, "lifted": .7}, {"lifted": .7, "unchanged": .3}]:
+        crystal.set_inc_domain_occupancies(table)
+        for cached in (True, False):
+            result = model.dwba.evaluate(*rays, cache_domains=cached)
+            assert_allclose(result.field_intensity, expected, rtol=2e-10, atol=1e-18)
+
+
+def test_optimizer_predicts_wet_conditional_reflectivity():
+    """The fit shares native field intensities at the measured beam geometry."""
+    from ..CTRopt import CTROptimizer
+    from ..CTRplotutil import CTRCollection, CTRScanGeometry
+    from .test_CTRopt_dwba import _ctr, _generated_angles
+    from .test_CTRwet_orientation_dwba import _wet_wrapper
+
+    model = _wet_wrapper(.37)
+    crystal = model.coherent_model
+    # Generated angles refer to the incident medium, including continuous water.
+    rod = _ctr(crystal, hk=(1., 0.), geometry=CTRScanGeometry("in", .03),
+               l_values=[.32, .55, .86], records=False)
+    angles = _generated_angles(crystal, rod)
+    expected = model.dwba.evaluate_from_vlieg(
+        *(angles[name] for name in angles.dtype.names), angles_in_ambient=True
+    ).reflectivity
+    opt = CTROptimizer(model, CTRCollection([rod]))
+    opt.set_dwba()
+    opt.set_scale_policy(rod.ctr_id, "fixed")
+    opt.prepareFit()
+    assert_allclose(opt.flat_prediction(), expected, rtol=2e-10, atol=1e-18)
 
 
 def test_tilted_water_retains_the_parent_terrace_height():

@@ -22,7 +22,7 @@ from .CTRdistributions import (
 from .CTRfilm import (
     EpitaxyInterface, Film, RoughSurface, _FrozenMaterial, _motif_population,
 )
-from .CTRuc import UnitCell
+from .CTRuc import UnitCell, WaterModel
 
 
 @dataclass(frozen=True)
@@ -97,40 +97,14 @@ def _conditional_height_plan(crystal, surface):
     if (cache is None or not getattr(crystal, "_inc_request_placements_only", False)
             or "_surface_state_plan" in crystal.__dict__):
         return crystal._surface_state_plan(surface)
-    # Retaining signed interface replacements depends on whether neighbours
-    # have the same placement. A common transform leaves that decision fixed.
-    identity = (np.eye(3), np.zeros(3))
-    placements = crystal._selected_placements
-    target = placements.get(surface, identity)
-    if any(not np.array_equal(a, b)
-           for cell in crystal.uc_surface_list
-           for a, b in zip(placements.get(cell.name, identity), target)):
-        return crystal._surface_state_plan(surface)
     key = ("finite_height_material", id(crystal), surface)
     plan = cache.get(key)
     if plan is None:
         plan = crystal._surface_state_plan(surface)
-        if type(plan) is not _SurfaceStatePlan:
-            return plan
-        cells = {id(r.cell): r.cell for r in plan.records}
-        if (not plan._separate_scattering
-                and not any("F_uc" in c.__dict__ for c in crystal.uc_surface_list)
-                and _native_linear_cells([plan.source.uc_bulk, *cells.values()])):
+        if type(plan) is _SurfaceStatePlan and plan._accepts_placement(crystal):
             cache[key] = plan
         return plan
-    # Material, height support and overlayer anchors are fixed across this
-    # request. Never mutate the stored plan or reuse its previous HKL frame.
-    bound = copy.copy(plan)
-    bound.source = copy.copy(plan.source)
-    bound.source._selected_placements = placements.copy()
-    bound.source._inc_selection = crystal._inc_selection
-    bound.source._inc_bulk_key = crystal._inc_bulk_key
-    bound.source._inc_trace = crystal._inc_trace
-    bound.source._inc_occurrences = crystal._inc_occurrences
-    if crystal._inc_trace is not None:
-        crystal._inc_trace(DomainEvent(crystal._inc_selection, surface, "reuse",
-                                       "finite material inventory and height support"))
-    return bound
+    return plan._with_placement(crystal)
 
 
 class _SurfaceStatePlan:
@@ -160,7 +134,11 @@ class _SurfaceStatePlan:
             raise ValueError("surface must identify one RoughSurface")
         self.surface = matches[0]
         if self.surface.water is not None:
-            raise ValueError("Dissolution water placement is not defined")
+            # Materialized water becomes one independent native occurrence.
+            self._water_name = self.surface.water.name
+            used = set(names) | {self.source.uc_bulk.name}
+            while self._water_name in used:
+                self._water_name = f"{self.surface.name}.{self._water_name}"
         if self.surface.crystallinity_profile is not None:
             raise ValueError("Dissolution depth-dependent surface order is not defined")
         if not self.surface._has_finite_boundary():
@@ -378,6 +356,40 @@ class _SurfaceStatePlan:
                 (components[i], self.source.weights[i], self.source.domains[i])
                 for i in overlayer_indices]
 
+    def _accepts_placement(self, crystal):
+        # Signed replacements commute only when neighbours share a placement.
+        identity = (np.eye(3), np.zeros(3))
+        placements = crystal._selected_placements
+        target = placements.get(self.surface.name, identity)
+        if (self._separate_scattering or "_surface_state_plan" in crystal.__dict__
+                or any(not np.array_equal(a, b)
+                       for cell in crystal.uc_surface_list
+                       for a, b in zip(placements.get(cell.name, identity), target))):
+            return False
+        cells = {id(r.cell): r.cell for r in self.records}
+        water = self.surface.water
+        return (not any("F_uc" in c.__dict__ for c in crystal.uc_surface_list)
+                and (water is None or
+                     (type(water) is WaterModel and "F_uc" not in water.__dict__))
+                and _native_linear_cells([self.source.uc_bulk, *cells.values()]))
+
+    def _with_placement(self, crystal):
+        """Rebind a certified placement-only request on the same immutable material."""
+        if not self._accepts_placement(crystal):
+            return crystal._surface_state_plan(self.surface.name)
+        bound = copy.copy(self)
+        bound.source = copy.copy(self.source)
+        bound.source._selected_placements = crystal._selected_placements.copy()
+        bound.source._inc_selection = crystal._inc_selection
+        bound.source._inc_eval_cache = crystal._inc_eval_cache
+        bound.source._inc_bulk_key = crystal._inc_bulk_key
+        bound.source._inc_trace = crystal._inc_trace
+        bound.source._inc_occurrences = getattr(crystal, "_inc_occurrences", None)
+        if crystal._inc_trace is not None:
+            crystal._inc_trace(DomainEvent(crystal._inc_selection, self.surface.name,
+                                           "reuse", "finite material inventory"))
+        return bound
+
     def _domains(self, cell, parent, owner, role, component_name, order=None):
         layer = float(cell.layers[0])
         sequence = list(parent.layer_cycle.layers)
@@ -476,7 +488,19 @@ class _SurfaceStatePlan:
                     0., 0., (role, height)))
         return records
 
-    def _crystal(self, records):
+    def _placed_water(self, height, placements=None):
+        """Place the continuous ambient at the exposed front in Angstrom."""
+        if self.surface.water is None:
+            return None
+        water = copy.deepcopy(self.surface.water, {id(self.surface): None})
+        water.__dict__.pop("_surface_owner", None)
+        water._bounded_surface_owner_name = self.surface.name
+        water.name = self._water_name
+        water.pos_absolute = height
+        water._placements = placements
+        return water
+
+    def _crystal(self, records, *, water=None):
         components = {}
         # Keep domains grouped to avoid one expensive optical component per
         # atomic plane. The native UnitCell still owns all scattering math.
@@ -504,6 +528,8 @@ class _SurfaceStatePlan:
         source = self.source
         cells = [_FrozenMaterial(parts, name, source.reference_area)
                  for name, parts in components.items()]
+        if water is not None:
+            cells.append(water)
         count = len(cells)
         # Overlayers are common native components at the realized mean front,
         # not removable material or height-dependent terrace decorations.
@@ -523,6 +549,8 @@ class _SurfaceStatePlan:
         crystal._selected_placements = {
             cell.name: placements[cell.name] for cell in cells
             if cell.name in placements}
+        if water is not None and self.surface.name in placements:
+            crystal._selected_placements[water.name] = placements[self.surface.name]
         crystal._inc_eval_cache = getattr(source, "_inc_eval_cache", None)
         crystal._inc_bulk_key = getattr(source, "_inc_bulk_key", None)
         crystal._inc_trace = getattr(source, "_inc_trace", None)
@@ -571,7 +599,11 @@ class _SurfaceStatePlan:
         # oracle rather than assuming that an unknown evaluator is additive.
         bulk = self.source.uc_bulk
         native_cells = [bulk, *cells.values()]
-        if self._separate_scattering or not _native_linear_cells(native_cells):
+        water = self.surface.water
+        native_water = (water is None or
+                        (type(water) is WaterModel and "F_uc" not in water.__dict__))
+        if (self._separate_scattering or not native_water
+                or not _native_linear_cells(native_cells)):
             for index in indices:
                 yield int(index), self.state(index).crystal.F(h, k, l)
             return
@@ -620,6 +652,7 @@ class _SurfaceStatePlan:
             protected = protected + amplitude_for_records(self._protected)
         else:
             amplitude_for_records = native_amplitude
+        water_terms = self._water_amplitudes(hkl) if water is not None else ()
         retained_amplitude = np.zeros_like(protected)
         growth_amplitude = np.zeros_like(protected)
         previous_keep = previous_growth = 0
@@ -632,8 +665,27 @@ class _SurfaceStatePlan:
             termination = amplitude_for_records(r for r in extra if r.role != "growth")
             amplitude = (protected + retained_amplitude
                          + growth_amplitude + termination)
+            if water_terms:
+                height = self._front_height(index)
+                amplitude += sum(base * np.exp(1j*qz*height)
+                                 for base, qz in water_terms)
             yield index, amplitude.reshape(shape)
             previous_keep, previous_growth = keep, max(0, index)
+
+    def _water_amplitudes(self, hkl):
+        """Return area-scaled intrinsic amplitudes and terrace-normal Q in Å⁻¹."""
+        water = self._placed_water(0.)
+        normal_q = []
+        scale = self.surface.uc_area / water.uc_area
+
+        def intrinsic(_surface, h, k, ell):
+            frame = np.vstack((h, k, ell))
+            normal_q.append((water.B_mat @ water.refHKLTransform)[2] @ frame)
+            return scale * water.F_uc(h, k, ell)
+
+        index = self.source.getUcIndex(self.surface.name)
+        amplitudes = list(self.source._iter_scaled_contributions(index, hkl, intrinsic))
+        return tuple(zip(amplitudes, normal_q))
 
     def _translated_motif_evaluator(self, hkl, templates):
         """Reuse each motif at fixed outer HKL and Cartesian linear transform."""
@@ -714,8 +766,8 @@ class _SurfaceStatePlan:
             protected = {r.owner or "__bulk__" for r in self._protected
                          if r.interval in intervals and r.weight > 0}
             exposed = tuple(sorted(set(exposed) | protected))
-        return _SurfaceHeightState(index, float(height), exposed, inventory,
-                                self._crystal(records))
+        crystal = self._crystal(records, water=self._placed_water(height))
+        return _SurfaceHeightState(index, float(height), exposed, inventory, crystal)
 
     def averaged_crystal(self, indices, probabilities):
         """Build the native averaged atomic/optical structure on shared fields."""
@@ -734,7 +786,12 @@ class _SurfaceStatePlan:
                 r.owner, r.role, r.cell, r.matrix, r.weight*probability,
                 r.lower_A, r.upper_A, r.interval, r.optical_bookkeeping)
                            for r in selected)
-        return self._crystal(records)
+        water = None
+        if self.surface.water is not None:
+            heights = np.array([self._front_height(int(i)) for i in indices])
+            weights = np.array(probabilities, copy=True)
+            water = self._placed_water(0., (heights, weights))
+        return self._crystal(records, water=water)
 
     def _snapshot(self):
         indices, probabilities, certificate = bounded_height_states(
@@ -752,8 +809,10 @@ class _SurfaceStatePlan:
         cells = [average.uc_bulk, *(cell for c in average.uc_surface_list
                                    if isinstance(c, _FrozenMaterial)
                                    for cell in c.cells)]
-        if _native_linear_cells(cells):
-            return average.evaluate_kinematic(h, k, ell)
+        water = self.surface.water
+        if (_native_linear_cells(cells) and (water is None or
+                (type(water) is WaterModel and "F_uc" not in water.__dict__))):
+            return self._source_components(average.evaluate_kinematic(h, k, ell))
         # Unknown evaluators need not commute with probability averaging.
         # Keep their complete-state behavior and component decomposition.
         _, indices, probabilities, _ = self._snapshot()
@@ -768,9 +827,22 @@ class _SurfaceStatePlan:
             for component in result.components:
                 components[component.name] = (components.get(component.name, 0.)
                                               + probability * component.amplitude)
-        return KinematicAmplitudeResult(bulk, tuple(
+        result = KinematicAmplitudeResult(bulk, tuple(
             KinematicComponentAmplitude(index, name, value)
             for index, (name, value) in enumerate(components.items())), total)
+        return self._source_components(result)
+
+    def _source_components(self, result):
+        """Attribute the ambient contribution to its owner on the public crystal."""
+        if self.surface.water is None:
+            return result
+        values = {c.name: c.amplitude for c in result.components}
+        ambient = values.pop(self._water_name)
+        values[self.surface.name] = values.get(self.surface.name, 0.) + ambient
+        parts = tuple(KinematicComponentAmplitude(i, c.name,
+                      values[c.name] if c.name in values else np.zeros_like(ambient))
+                      for i, c in enumerate(self.source.uc_surface_list))
+        return KinematicAmplitudeResult(result.bulk, parts, result.total)
 
     def _optical_snapshot(self):
         """Retain analytic references; otherwise use the all-state union grid."""

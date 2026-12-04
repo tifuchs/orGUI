@@ -231,7 +231,7 @@ def _make_analytic(profile, shares, records):
     return StratifiedProfile(profile.values, profile.boundaries, spec), shares
 
 
-def _water_contrast(prepared, record, record_index, **unused):
+def _water_contrast(prepared, record, record_index, *, cache=None):
     """Evaluate one closed water transform per terrace and DWBA channel."""
     water = record.cell
     shares = prepared._atomic_model.reference_shares[record_index]
@@ -251,6 +251,20 @@ def _water_contrast(prepared, record, record_index, **unused):
     if not (np.array_equal(live[0], spec.heights)
             and np.array_equal(live[1], spec.probabilities)):
         raise ValueError("Water terraces changed; prepare the CTR again.")
+    # The orientation batch owns this cache. Each frozen reference includes
+    # the complete optical stack, onset heights, fractions and incident medium.
+    # A fit may change the water perturbation while keeping the same reference.
+    if cache is not None:
+        key = (
+            prepared.reference.fingerprint, prepared.alpha_i.tobytes(),
+            prepared.alpha_f.tobytes(), prepared.is_specular.tobytes(),
+            prepared.polarization_i, prepared.polarization_f, prepared.reference_area,
+            record.component_weight, water.type, tuple(water._settings().items()),
+            water.basis.tobytes(), water.f.tobytes(), water._E, water.pw,
+            water.pos_absolute, water.volume, water.uc_area,
+        )
+        if key in cache:
+            return cache[key]
     fi, ff = prepared.field_i, prepared.field_f
     ii, jf = prepared.field_i_index[selected], prepared.field_f_index[selected]
     media = len(prepared.reference.n)
@@ -277,4 +291,10 @@ def _water_contrast(prepared, record, record_index, **unused):
                 water, q, (spec.centers-spec.heights)[:, None], spec.sigma)
             result[selected] += np.sum(
                 spec.probabilities[:, None]*coeff*np.exp(1j*phase)*transform, axis=0)
-    return result*prepared.reference_area*record.component_weight
+    result *= prepared.reference_area * record.component_weight
+    if cache is not None:
+        if len(cache) >= 32:
+            cache.pop(next(iter(cache)))
+        result.flags.writeable = False
+        cache[key] = result
+    return result

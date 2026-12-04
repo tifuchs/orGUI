@@ -2,6 +2,8 @@
 
 **Proposed API · 4 December 2026 · source baseline `66af688`**
 
+The DWBA restriction in the initial compatibility section below was superseded for placements that preserve the positive surface normal. The native DWBA and height-ensemble entry points now accept named selections at fixed laboratory geometry. For finite terrace water, the existing attachment follows each retained structural front through film exhaustion. The current optical assumptions and result types are described in the [DWBA reference](../source/dwba.rst).
+
 The unit cell declares its alternatives. The crystal resolves which owners switch together and combines the complete crystal amplitudes in intensity. `SurfaceHeightDomains` supplies the conditional height calculation for each selected orientation. The ordinary fitting entry point remains `CTROptimizer(model, rods)` or `CTROptAngleCorrection(model, rods)`.
 
 Sections 1–4 specify the public domain API, section 5 shows the internal handoffs, and sections 6–7 cover persistence and the remaining fitting interfaces in the [implementation plan](ctr_orientational_domains_and_fit_plan.md). Signatures cover new and affected entry points. Ellipses stand for omitted bodies. Existing types retain their module names. In signatures, `ArrayLike` includes scalars, `RealArray` and `ComplexArray` are NumPy float64 and complex128 arrays, and `PathLike` accepts strings and filesystem paths. HKL arguments broadcast in reference r.l.u., and scalar inputs retain orGUI's one-point-array convention.

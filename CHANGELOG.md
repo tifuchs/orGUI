@@ -12,6 +12,9 @@ Other user-visible changes:
   surface-height calculations expose complete amplitudes at signed heights.
   Fits can link material lattice lengths and use measurement-specific resolution
   widths while retaining one fitted scale per rod.
+- DWBA can mix named orientations that preserve the surface normal at fixed
+  beam geometry. Water attached to a dissolving film follows each terrace
+  down to the exposed substrate, including in state-specific DWBA.
 - Automatic UB assignments require a significant rocking peak in raw photon
   counts and a localized increase at the refined detector position. The count
   test uses the fine centroid curve's pixels and frames before detector

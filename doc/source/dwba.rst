@@ -38,6 +38,15 @@ unique-angle field, and 32-entry preparation caches; ``clear_cache`` clears
 them.  Repeated glancing angles are solved and stored once, with native index
 maps selecting their field columns for each scan point.
 
+For named incoherent domains, ``prepare`` freezes the fields of the selected
+physical realizations at the same laboratory geometry. Pass ``domain_id`` to
+select one orientation and obtain its complex amplitude, or omit it to read
+the population-weighted ``result.reflectivity`` or ``result.field_intensity``.
+When using a retained preparation, prepare again if a previously omitted
+zero-population state becomes occupied. The same selection applies to the
+glancing-angle and Vlieg entry points. Use
+``evaluate(..., cache_domains=False)`` for a complete recomputation.
+
 The field cache retains up to 16384 entries by default. Larger repeated scans
 can raise that limit with ``crystal.dwba.set_field_cache_capacity(32768)``;
 entries are allocated only as needed. Lowering the limit immediately evicts
@@ -435,8 +444,12 @@ switching to DWBA::
 
 Every terrace state includes the semi-infinite substrate, all films, the
 surface termination and signed film replacement. Their amplitudes interfere
-within each state. Orientational domains retain their native coherent
-amplitude weights. Incident and analysed exit polarization channels are then
+within each state. Coherent motif rows retain their amplitude weights.
+Named incoherent orientations act on the selected material at fixed incident
+and exit geometry. Within each orientation the height model combines the
+coherent and incoherent terrace intensities according to its incoherent
+fraction. The final field intensity is the population-weighted sum across
+orientations. Incident and analysed exit polarization channels are then
 summed in intensity. The result exposes ``reflectivity``, ``field_intensity``,
 ``flux_factor`` and ``amplitude_prefactor``, with the same meaning and units as
 the coherent API, but has no mixed complex amplitude. States are mixed as

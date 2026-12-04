@@ -2,6 +2,14 @@
 
 4 December 2026. Use the [domain API](ctr_domain_api_proposal.md) for public signatures and the [scientific implementation plan](ctr_orientational_domains_and_fit_plan.md) for model semantics and the fit acceptance statistic. This schedule is for three contributing agents and one integrator. The first deliverable is a native fixed-parameter prediction loaded from a text model, with one physical scale per rod. Fitted fractions, portable restart, linked lattice lengths and constraints follow.
 
+## DWBA extension and benchmark results
+
+The subsequent DWBA extension covers surface-normal-preserving orientations and water attached to finite terraces. Its independent benchmark builds eight ordinary wet crystals and compares their flux reflectivity and field intensity with the cached and fully recomputed ensemble. Run `python benchmarks/benchmark_wet_orientation_dwba.py` from the checkout. The original gates below record the scope of the first implementation.
+
+The wet benchmark uses four in-plane rotations, two heights (fully exposed substrate and one retained layer), 24 specular/asymmetric rays and the two co-polarized channels. Before implementation, manual mixing took 46.5 ms. A replay against the original solver at `a54b7ad` reproduced all 384 ordinary complex amplitudes exactly. On the final integration run, the medians over 11 samples were 89.2 ms manual, 70.0 ms cached and 281.3 ms for complete reconstruction. Absolute timings varied on this host. Alternating the manual and cached calculations gave a median paired speedup of 1.22×. Comparisons use `rtol=2e-10` and `atol=1e-18` on the dimensionless field intensity and flux reflectivity.
+
+The original kinematic four-tilt fit also passed its archived numerical gate with 26,042 nodes, 5,596 observations and χ²/N = 6.3441491420749525. Three samples on the integration build took 28.04 s manual and 5.48 s cached (medians). The entire seed check took 191 s. Both improvements use the existing public domain and occupancy contract.
+
 ## Branches and ownership
 
 The integrator owns the before/after timing gate and runs it on an otherwise idle host. The other agents can work concurrently between timed runs. Use the same pinned native backend and one numerical-library thread for both measurements.

@@ -503,8 +503,6 @@ class CTROptimizer:
             self.model.validate(forward_model="dwba")
         if not isinstance(self.xtal, SXRDCrystal):
             raise TypeError("DWBA fitting requires an SXRDCrystal model")
-        if self.xtal._has_inc_domains():
-            raise ValueError("DWBA with incoherent affine domains is unsupported")
         if self._fit_resolution and self.resolution_calculation == "sample":
             raise ValueError(
                 "DWBA fitting does not support fitted-width resolution sampling; "
@@ -868,19 +866,13 @@ class CTROptimizer:
 
     def _validate_dwba_central_coordinates(self, ctr, angles):
         """Require every central Vlieg record to reconstruct the measured HKL."""
-        polarization = ctr.reduction.polarization
-        polarization_i, polarization_f, _ = self.xtal.dwba._polarization_pairs(
-            polarization.s_fraction, polarization.outgoing
-        )[0]
-        prepared = self.xtal.dwba.prepare_from_vlieg(
+        geometry = self.xtal.dwba._geometry_from_vlieg(
             *(angles[name] for name in _DWBA_ANGLE_NAMES),
             angles_in_ambient=getattr(ctr, "angles", None) is None,
-            polarization_i=polarization_i,
-            polarization_f=polarization_f,
         )
         expected_hkl = np.vstack((ctr.harr, ctr.karr, ctr.l))
         if not np.allclose(
-            prepared.hkl.reshape(3, -1), expected_hkl, rtol=1e-7, atol=1e-8
+            geometry.hkl_reference, expected_hkl, rtol=1e-7, atol=1e-8
         ):
             raise ValueError(
                 f"{ctr!r}: central angle records do not reproduce every "

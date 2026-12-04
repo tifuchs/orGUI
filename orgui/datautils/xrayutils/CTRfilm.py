@@ -3023,6 +3023,10 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
 
         Retained water probabilities are normalized separately from historical
         solid coherent truncation. The omitted probability is reported.
+        This surface-level distribution describes the parent growth/etch law.
+        For finite-film exhaustion, inspect the complete crystal with
+        ``surface_height_state(...).front_height_A`` or
+        ``surface_height_statistics(...)`` to obtain the realized front.
         """
         if self.underlying_film is None:
             raise ValueError("Stack PoissonSurface on a Film before placing water.")
