@@ -344,6 +344,7 @@ def _hash_record_geometry(records, *, include_identity=True):
         cell = record.cell
         if isinstance(cell, WaterModel):
             digest.update(_hash_arrays(cell.B_mat, cell.refHKLTransform, [cell._E]))
+            digest.update(getattr(cell, "_dwba_domain_pose", b""))
             continue
         planes = _internal_plane_geometry(cell) or {}
         digest.update(
@@ -1069,11 +1070,14 @@ class DWBAState:
             if transform is not None or motif is not None:
                 water = copy.copy(water)
                 shift = 0.0
+                pose = []
                 if transform is not None:
                     self._live_position_transform(water, transform[0])
                     shift += self._lab_shift(transform[1])[2]
+                    pose.extend(transform)
                 if motif is not None:
                     matrix, scale = motif
+                    pose.append(matrix)
                     position = self._live_position_transform(water, np.eye(3))
                     self._validate_planar_transform(position @ matrix[:, :3])
                     shift += (position @ water.R_mat @ matrix[:, 3])[2]
@@ -1081,6 +1085,7 @@ class DWBAState:
                         continue
                     water._dwba_domain_scale = scale
                 water.pos_absolute += shift
+                water._dwba_domain_pose = _hash_arrays(*pose)
             physical.append((index, water))
         return physical
 

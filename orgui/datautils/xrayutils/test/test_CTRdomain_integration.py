@@ -147,6 +147,38 @@ def test_native_dwba_rotates_atoms_at_fixed_incident_and_exit_beams(local):
         crystal.dwba.evaluate_prepared(prepared)
 
 
+@pytest.mark.parametrize("local", [False, True])
+def test_prepared_water_domains_validate_pose_and_keep_density_live(local):
+    """A pose change invalidates frozen fields while water basis fits remain live."""
+    from .._CTRnative import HAS_CPP_ACCEL
+    from .test_CTRdwba import _layered_cell
+    from .test_CTRwater import _water
+
+    if not HAS_CPP_ACCEL:
+        pytest.skip("Native CTR extension required")
+    water = _water("step_sharp")
+    crystal = SXRDCrystal(_layered_cell("substrate"), water)
+
+    def assign(z):
+        matrix = np.column_stack((np.eye(3), [0.0, 0.0, z]))
+        if local:
+            water.set_inc_domains([matrix], [1.0], names=["shift"])
+        else:
+            crystal.set_component_inc_domains("water", [matrix], [1.0], names=["shift"])
+
+    assign(0.125)
+    prepared = crystal.dwba.prepare_from_glancing(
+        0.0, 0.0, 0.045, 0.045, domain_id="shift"
+    )
+    before = crystal.dwba.evaluate_prepared(prepared).F_atomic
+    water.basis[0] += 0.17
+    after = crystal.dwba.evaluate_prepared(prepared).F_atomic
+    assert abs(after - before) > 1e-6
+    assign(0.25)
+    with pytest.raises(ValueError, match="geometry changed"):
+        crystal.dwba.evaluate_prepared(prepared)
+
+
 def test_dwba_rejects_a_tilted_interface():
     """Tilting the optical normal is outside the planar reference model."""
     from .test_CTRdwba import _layered_cell
