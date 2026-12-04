@@ -99,7 +99,8 @@ class DomainParticipant:
 def _domain_line(keyword, matrix, weight, name, *, scale=1., pivot=None):
     values = [weight, *matrix[:, :3].flat, *matrix[:, 3]]
     row = keyword + " " + " ".join(format(x, ".17g") for x in values)
-    row += " id=" + json.dumps(name, ensure_ascii=True)
+    row += " id=" + (name if re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+                     else json.dumps(name, ensure_ascii=True))
     if scale != 1.:
         row += f" scale={scale:.17g}"
     if pivot is not None:
@@ -144,8 +145,10 @@ def _parse_domain_line(line):
         raise ValueError("Empty domain name")
     if keyword == "Incoherent" and "pivot" in options or keyword == "IncoherentComponent" and "scale" in options:
         raise ValueError(f"Invalid {keyword} row options")
-    return m, numbers[0], name, float(options.get("scale", 1.)), np.fromstring(
-        options.get("pivot", "0,0,0"), sep=",")
+    pivot = np.array([float(v) for v in options.get("pivot", "0,0,0").split(",")])
+    if pivot.shape != (3,) or not np.isfinite(pivot).all():
+        raise ValueError("A component pivot needs three finite reference-fractional coordinates")
+    return m, numbers[0], name, float(options.get("scale", 1.)), pivot
 
 
 def _domain_keyword(line):
@@ -267,6 +270,7 @@ class _DomainPlan:
                         ids, obj.incoherentDomainAmplitudeScale)
             self.rows.append(dict(zip(ids, obj.incoherentDomainOccupancy)))
         for row in crystal._inc_placements.values():
+            crystal._check_inc_placement_normal(row.incoherentDomainMatrix)
             self.rows.append(dict(zip(row.incoherentDomainId, row.incoherentDomainOccupancy)))
         self.names = set().union(*self.rows)
         self.blocks = []
@@ -379,16 +383,20 @@ class _IncCrystal:
             _check_rows(matrices, occupancies, [str(i) for i in range(len(matrices))])
             names = [self.newIncoherentDomainId() for _ in matrices]
         mats, weights, ids, _ = _check_rows(matrices, occupancies, names)
-        if self.enable_uc_stacking or self._stack_policy is not None or self._has_height_boundary():
-            basis = self.reference_rotation @ self.reference_uc.B_mat
-            normal = basis[:, 2] / np.linalg.norm(basis[:, 2])
-            if any(not np.allclose(m[:, :3] @ normal, normal, rtol=0, atol=1e-9) for m in mats):
-                raise ValueError("Dependent stack placements must preserve the surface normal")
+        self._check_inc_placement_normal(mats)
         for target in targets:
             if ids:
                 self._inc_placements[target] = _Placement(mats, weights, ids, pivot)
             else:
                 self._inc_placements.pop(target, None)
+
+    def _check_inc_placement_normal(self, matrices):
+        if self.enable_uc_stacking or self._stack_policy is not None or self._has_height_boundary():
+            basis = self.reference_rotation @ self.reference_uc.B_mat
+            normal = basis[:, 2] / np.linalg.norm(basis[:, 2])
+            if any(not np.allclose(m[:, :3] @ normal, normal, rtol=0, atol=1e-9)
+                   for m in matrices):
+                raise ValueError("Dependent stack placements must preserve the surface normal")
 
     def set_inc_domain_occupancies(self, occupancies):
         """Replace physical joint probabilities, or clear the crystal override with None."""

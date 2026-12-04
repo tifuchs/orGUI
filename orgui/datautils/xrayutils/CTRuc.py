@@ -4455,45 +4455,19 @@ class UnitCell(Lattice, DomainParticipant):
         return f"{repr_super}\n{len(self.names):d} atoms in unit cell"
 
     def atomToStr(self, no, showErrors=True):
-        param = self.basis[no][1:]
-        name = self.names[no]
+        """Format the atom row with round-trip precision and legible column spacing."""
+        values = self.basis[no][1:]
         digits = (5, 5, 5, 4, 4, 4, 0)
-        with_errors = self.errors is not None and showErrors
-        needs_precision = any(float(f"{v:.{n}f}") != v for v, n in zip(param, digits))
-        if with_errors:
-            needs_precision |= any(float(f"{v:.{n}f}") != v
-                                   for v, n in zip(self.errors[no][1:], digits))
-        if self.stacking_translation != (0.0, 0.0, 1.0) or needs_precision:
-            if self.errors is not None and showErrors:
-                values = [f"({value:.17g} +- {error:.17g})"
-                          for value, error in zip(param, self.errors[no][1:])]
-            else:
-                values = [format(value, ".17g") for value in param]
-            return name + " " + " ".join(values)
-        if (self.errors is not None) and showErrors:
-            err = self.errors[no][1:]
-            values = [
-                f"({param[index]:.5f} +- {err[index]:.5f})"
-                for index in range(3)
-            ]
-            values.extend(
-                f"({param[index]:.4f} +- {err[index]:.4f})"
-                for index in range(3, 6)
-            )
-            values.append(f"({param[6]:.0f} +- {err[6]:.0f})")
-            return f"{name:<{self._atom_error_column_widths[0]}}" + "".join(
-                f"{value:>{width}}"
-                for value, width in zip(
-                    values,
-                    self._atom_error_column_widths[1:],
-                )
-            )
-
-        formats = (".5f", ".5f", ".5f", ".4f", ".4f", ".4f", ".0f")
-        values = [format(value, spec) for value, spec in zip(param, formats)]
-        return f"{name:<{self._atom_column_widths[0]}}" + "".join(
-            f"{value:>{width}}"
-            for value, width in zip(values, self._atom_column_widths[1:])
+        widths = self._atom_column_widths
+        if self.errors is not None and showErrors:
+            widths = self._atom_error_column_widths
+            fields = [f"({_model_number(v, n)} +- {_model_number(e, n)})"
+                      for v, e, n in zip(values, self.errors[no][1:], digits)]
+        else:
+            fields = [_model_number(v, n) for v, n in zip(values, digits)]
+        return self.names[no].ljust(widths[0]) + "".join(
+            field.rjust(max(width, len(field) + 1))
+            for field, width in zip(fields, widths[1:])
         )
 
     def _parameter_header(self, showErrors=True):

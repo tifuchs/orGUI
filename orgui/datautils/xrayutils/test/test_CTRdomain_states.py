@@ -92,7 +92,7 @@ def test_automatic_id_ignores_later_reserved_name():
     x, y = _cell("first"), _cell("second")
     x.set_inc_domains([_matrix()], [1.], names=["replace_me"])
     y.set_inc_domains([_matrix()], [1.], names=["xtal_domain_0"])
-    source = CTRcalc.SXRDCrystal(_cell("bulk"), x, y).toStr().replace(' id="replace_me"', '')
+    source = CTRcalc.SXRDCrystal(_cell("bulk"), x, y).toStr().replace(" id=replace_me", "")
     restored = CTRcalc.SXRDCrystal.fromStr(source)
     assert restored["first"].incoherentDomainId == ["xtal_domain_1"]
     assert restored["second"].incoherentDomainId == ["xtal_domain_0"]
@@ -144,3 +144,13 @@ def test_domain_fit_coordinates_restart_and_limits(tmp_path):
     x[0] = .3
     restored.setParameters(x)
     assert restored.incoherentDomainOccupancy[(names[1],)] == pytest.approx(.7 * .61)
+
+
+def test_changing_legacy_stack_policy_revalidates_placement():
+    """A rotation allowed on an isolated component may invalidate the later stack."""
+    crystal = CTRcalc.SXRDCrystal(_cell("substrate"), _cell("patch"))
+    tilt = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+    crystal.set_component_inc_domains("patch", [_matrix(tilt)], [1.], names=["tilted"])
+    crystal.enable_uc_stacking = True
+    with pytest.raises(ValueError, match="surface normal"):
+        crystal.materialize_domain_state("tilted")
