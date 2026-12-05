@@ -4,7 +4,7 @@ from functools import lru_cache
 
 import numpy as np
 from scipy.optimize import brentq
-from scipy.special import erfcx, log_ndtr, ndtr
+from scipy.special import erfcx, log_ndtr, ndtr, ndtri_exp
 
 from .CTRutil import LinearFitFunctions
 
@@ -148,6 +148,22 @@ class _Growth:
             area = np.minimum(x, self.mean)
         return np.clip(np.diff(area) / np.diff(edges), 0.0, 1.0)
 
+    def quadrature(self, bins=64):
+        """Conditionally averaged positive heights plus the zero-growth atom."""
+        if not self.width:
+            return np.array([self.mean]), np.ones(1)
+        # Each interval has the same *conditional* probability. Integrate
+        # the normal density analytically in it to preserve mean thickness.
+        logp = log_ndtr(self.k)
+        positive = np.exp(logp)
+        logsurvival = logp + np.log(np.arange(bins, 0, -1) / bins)
+        bounds = np.r_[-ndtri_exp(logsurvival), np.inf]
+        weights = np.full(bins, positive / bins)
+        ratio = np.exp(-0.5 * bounds**2 - _LOG_SQRT_2PI - logp) * bins
+        heights = self.tau * np.maximum(0.0, self.k + ratio[:-1] - ratio[1:])
+        heights *= self.mean / (heights @ weights)
+        return np.r_[0.0, heights], np.r_[1.0 - positive, weights]
+
 
 class Modifier(LinearFitFunctions):
     """Named optical parameters using orGUI's absolute/relative fit machinery."""
@@ -184,10 +200,23 @@ class Layer(Modifier):
     """Anchored cap; material is a named film or (delta,beta) per electron/Å³."""
 
     def __init__(
-        self, name, anchor, material, offset, thickness, electron_density, roughness
+        self,
+        name,
+        anchor,
+        material,
+        offset,
+        thickness,
+        electron_density,
+        roughness,
+        volume_fraction=None,
     ):
         self._anchor = anchor
         self._material = material if isinstance(material, str) else tuple(material)
+        if volume_fraction is not None:
+            volume_fraction = float(volume_fraction)
+            if not np.isfinite(volume_fraction) or not 0.0 <= volume_fraction <= 1.0:
+                raise ValueError("volume_fraction must be finite and in [0, 1]")
+        self._volume_fraction = volume_fraction
         super().__init__(
             name,
             offset=offset,
@@ -206,27 +235,54 @@ class Layer(Modifier):
         """Return the source film name or optical factors at the snapshot energy."""
         return self._material
 
-    def additions(self, state):
-        offset, thickness, density, sigma = self.basis
-        if thickness == 0.0 or density == 0.0:
+    @property
+    def volume_fraction(self):
+        """Return the explicit cap occupancy, or None to use named-material density."""
+        return self._volume_fraction
+
+    def liquid_exclusion(self, state):
+        """Return the fraction of liquid replaced on this cap's local footprint."""
+        if self.volume_fraction is not None:
+            return self.volume_fraction
+        if not isinstance(self.material, str):
+            raise ValueError(
+                "Wet cap with optical factors needs explicit volume_fraction"
+            )
+        bulk = state.films[self.material].material_density
+        density = self.basis[self.parameterLookup["electron_density"]]
+        if bulk <= 0.0 or density > bulk * (1.0 + 1e-12):
+            raise ValueError(
+                "Wet cap density exceeds named material density; "
+                "provide explicit volume_fraction for a different packing"
+            )
+        return min(1.0, density / bulk)
+
+    def occupied(self, state):
+        """Yield (shape, covered area, terrace top) for local water exclusion."""
+        offset, thickness, _, sigma = self.basis
+        if not thickness:
             return
         if self.anchor == "surface":
-            positions = [(state.surface_z, 1.0)]
+            yield _Box(state.surface_z + offset, thickness, sigma), 1.0, None
         else:
-            source, edge = self.anchor
-            film = state.films[source]
-            if edge == "top":
-                positions = zip(film.growth_heights, film.growth_weights)
-            else:
-                positions = [(film.bottom, np.sum(film.growth_weights))]
+            name, edge = self.anchor
+            film = state.films[name]
+            for height, weight in zip(film.growth_heights, film.growth_weights):
+                if weight:
+                    start = height if edge == "top" else film.bottom
+                    yield _Box(start + offset, thickness, sigma), weight, height
+
+    def additions(self, state):
+        density = self.basis[self.parameterLookup["electron_density"]]
+        if density == 0.0:
+            return
         optics = (
             state.films[self.material].material_optics
             if isinstance(self.material, str)
             else self.material
         )
-        for z, weight in positions:
-            if weight:
-                yield _Box(z + offset, thickness, sigma), density * weight, optics
+        for shape, weight, _ in self.occupied(state):
+            yield shape, density * weight, optics
 
 
 class FilmGain(Modifier):

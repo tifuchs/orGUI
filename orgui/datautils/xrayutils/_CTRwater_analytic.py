@@ -265,6 +265,24 @@ def _water_contrast(prepared, record, record_index, *, cache=None):
         )
         if key in cache:
             return cache[key]
+
+    def transform(q):
+        origins = (spec.centers - spec.heights)[:, None]
+        return _contrast_transform(water, q, origins, spec.sigma)
+
+    result = _local_water_amplitude(prepared, spec, selected, transform)
+    result *= prepared.reference_area * record.component_weight
+    if cache is not None:
+        if len(cache) >= 32:
+            cache.pop(next(iter(cache)))
+        result.flags.writeable = False
+        cache[key] = result
+    return result
+
+
+def _local_water_amplitude(prepared, spec, selected, transform):
+    """Weight localized per-area transforms with their native host waves."""
+    result = np.zeros(len(prepared.alpha_i), complex)
     fi, ff = prepared.field_i, prepared.field_f
     ii, jf = prepared.field_i_index[selected], prepared.field_f_index[selected]
     media = len(prepared.reference.n)
@@ -287,14 +305,6 @@ def _water_contrast(prepared, record, record_index, *, cache=None):
             q = -(sign_i*ki + sign_f*kf)
             phase = (sign_i*ki*(fi.z_reference[host]-spec.centers)[:, None]
                      + sign_f*kf*(ff.z_reference[host]-spec.centers)[:, None])
-            transform = _contrast_transform(
-                water, q, (spec.centers-spec.heights)[:, None], spec.sigma)
             result[selected] += np.sum(
-                spec.probabilities[:, None]*coeff*np.exp(1j*phase)*transform, axis=0)
-    result *= prepared.reference_area * record.component_weight
-    if cache is not None:
-        if len(cache) >= 32:
-            cache.pop(next(iter(cache)))
-        result.flags.writeable = False
-        cache[key] = result
+                spec.probabilities[:, None]*coeff*np.exp(1j*phase)*transform(q), axis=0)
     return result

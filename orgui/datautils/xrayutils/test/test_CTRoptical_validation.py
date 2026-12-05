@@ -98,3 +98,43 @@ def test_window_stops_at_first_failed_l_even_for_out_of_order_measurements():
     check = model.validate_dwba(crystal, rods, sigma_limit=1.0)
     np.testing.assert_array_equal(check.rods[0].accepted, [False, True, False])
     assert_allclose(check.selected_measurements()[0].l, [rods[0].l[1]])
+
+
+@pytest.mark.parametrize("kind", ["step_tanh", "step_erf"])
+def test_smooth_water_validation_uses_native_reference_with_density_gain(kind):
+    from .test_CTRwet_orientation_dwba import _wet_flat
+
+    source, oracle = (_wet_flat(0, 2, kind) for _ in range(2))
+    for crystal in (source, oracle):
+        film = crystal["film"]
+        film.unitcell.crystallinity = 0.0
+        film.createLayers()
+    rods = _measurement(source)
+    model = OpticalProfileModel.from_model(source)
+    alpha = np.arcsin(
+        rods[0].l * model.reference_001[2] / (2 * model.ambient_wave_number)
+    )
+    for gain in (0.0, 0.2):
+        if gain:
+            model.augment_film("film", density_gain=gain)
+            oracle.weights[oracle.getUcIndex("film")] *= 1 + gain
+        expected = oracle.dwba.evaluate_from_glancing(0, 0, alpha, alpha).reflectivity
+        (check,) = model.validate_dwba(source, rods).rods
+        assert_allclose(check.dwba, expected, rtol=1e-7, atol=1e-12)
+
+
+def test_bounded_wet_crystal_validates_the_native_coherent_average():
+    from .test_CTRfinite_terrace_water import _wet_model
+
+    source = _wet_model().coherent_model
+    model = OpticalProfileModel.from_model(source)
+    rods = _measurement(source)
+    alpha = np.arcsin(
+        rods[0].l * model.reference_001[2] / (2 * model.ambient_wave_number)
+    )
+    expected = source.dwba.evaluate_from_glancing(0, 0, alpha, alpha).reflectivity
+    (baseline,) = model.validate_dwba(source, rods).rods
+    assert_allclose(baseline.dwba, expected, rtol=1e-8, atol=1e-12)
+    model.augment_film("film", extension=2.0, extension_roughness=0.4)
+    (grown,) = model.validate_dwba(source, rods).rods
+    assert np.isfinite(grown.dwba).all() and np.any(grown.dwba != baseline.dwba)

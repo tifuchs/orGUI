@@ -1062,6 +1062,22 @@ complex128 optical_admittance(
     return -kz;
 }
 
+// With a real angle in a complex incident medium, q_parallel/k0 is complex:
+// depth attenuation alone cannot identify an outgoing *propagating* mode.
+// Continue the lossless outgoing root at fixed Re(q_parallel/k0). In the
+// evanescent sector select the root decaying into increasing sample depth.
+// The boundary Re(p)=Re(n) passes through the branch point p=n.
+// The public kz has the opposite sign to the inward depth wave number.
+complex128 outgoing_layer_kz(
+    const complex128 index, const complex128 parallel_over_k0, const double k0
+) {
+    complex128 root = std::sqrt(index * index - parallel_over_k0 * parallel_over_k0);
+    if (parallel_over_k0.real() >= index.real() && root.imag() > 0.0) {
+        root = -root;
+    }
+    return -k0 * root;
+}
+
 void propagate_optical_state(
     complex128 &field,
     complex128 &derivative,
@@ -1173,15 +1189,8 @@ py::tuple solve_layered_electric_field(
         const double angle = alpha_data[point];
         const complex128 parallel_over_k0 = n_data[0] * std::cos(angle);
         for (py::ssize_t medium = 0; medium < media; ++medium) {
-            complex128 value = -k0 * std::sqrt(
-                n_data[medium] * n_data[medium]
-                - parallel_over_k0 * parallel_over_k0
-            );
-            if (value.imag() < 0.0
-                || (value.imag() == 0.0 && value.real() > 0.0)) {
-                value = -value;
-            }
-            kz_data[medium * points + point] = value;
+            kz_data[medium * points + point] = outgoing_layer_kz(
+                n_data[medium], parallel_over_k0, k0);
         }
         kz_data[point] = -k0 * n_data[0] * std::sin(angle);
 

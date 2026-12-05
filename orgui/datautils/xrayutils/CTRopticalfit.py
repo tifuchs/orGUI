@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import CTRoptics
+from ._CTRoptical_liquid import LiquidDisplacement, attached_water_growth
 from ._CTRoptical_modifiers import FilmGain, Layer
 from ._CTRoptical_snapshot import freeze_model
 
@@ -24,6 +25,8 @@ class RenderedState:
     extra_rho: np.ndarray
     extra_optics: np.ndarray
     phase_origin: float
+    water_delta_rho: np.ndarray
+    propagation: CTRoptics.StratifiedProfile
 
 
 def _grid(edges, original=()):
@@ -64,6 +67,31 @@ def _profile(z, optics, edges):
     )
 
 
+def _propagation_profile(total, baseline):
+    """Avoid creating an absorbing incident flight path from ambient padding.
+
+    Preserve the original reference plane. The inventory grid can extend far
+    into the liquid for a broad, very dilute distribution of growth heights.
+    Its unresolved outer cells have the same optical index as the ambient.
+    """
+    top = baseline.boundaries[-1]
+    if total.beta[-1] == 0.0 or total.boundaries[-1] <= top:
+        return total
+    n = (1.0 - total.delta) - 1j * total.beta
+    padding = np.abs(n - n[-1]) <= np.spacing(abs(n[-1]))
+    last_contrast = np.flatnonzero(~padding[:-1])
+    keep = np.searchsorted(total.boundaries, top, side="right")
+    if last_contrast.size:
+        keep = max(keep, int(last_contrast[-1]) + 1)
+    if keep == len(total.boundaries):
+        return total
+    edges = total.boundaries[:keep]
+    z = np.r_[total.z[:keep], edges[-1] + max(1.0, abs(edges[-1]) * 1e-12)]
+    return _profile(
+        z, np.vstack([total.values[:keep, 1:], total.values[-1:, 1:]]), edges
+    )
+
+
 def _identity(profile):
     # Solver and phase depend on the true boundaries and optical constants.
     return profile.boundaries.tobytes(), profile.values[:, 1:].tobytes()
@@ -84,7 +112,18 @@ def _state_key(state):
         )
         for name, film in sorted(state.films.items())
     )
-    return _identity(state.profile), state.surface_z, films
+    water = state.water
+    if water is not None:
+        water = (
+            water.attached_film,
+            water.delta_beta.tobytes(),
+            water.rho.tobytes(),
+            water.placement_heights.tobytes(),
+            water.probabilities.tobytes(),
+            water.local_edges.tobytes(),
+            water.local_values.tobytes(),
+        )
+    return _identity(state.profile), state.surface_z, films, water
 
 
 def _render_state(state, modifiers, step):
@@ -95,13 +134,19 @@ def _render_state(state, modifiers, step):
         for m in modifiers
         if isinstance(m, FilmGain) and m.basis[0] and np.any(state.films[m.name].rho)
     ]
-    if not pieces and not gains:
+    liquid = LiquidDisplacement(state, modifiers) if state.water is not None else None
+    wet_edges = list(liquid.edges(step)) if liquid is not None else []
+    if not pieces and not gains and not wet_edges:
         return (
             baseline,
             _readonly(np.zeros(len(baseline.z))),
             _readonly(np.zeros_like(baseline.values[:, 1:])),
+            _readonly(np.zeros(len(baseline.z))),
         )
-    edges, z = _grid([shape.edges(step) for shape, _, _ in pieces], baseline.boundaries)
+    edges, z = _grid(
+        [*(shape.edges(step) for shape, _, _ in pieces), *wet_edges],
+        baseline.boundaries,
+    )
     row = np.searchsorted(baseline.boundaries, z)
     rho = np.zeros(len(z))
     optical = np.zeros((len(z), 2))
@@ -112,16 +157,22 @@ def _render_state(state, modifiers, step):
         added = density * shape.averages(edges)
         rho[1:-1] += added
         optical[1:-1] += added[:, None] * optics
+    liquid_rho = np.zeros(len(z))
+    if wet_edges:
+        change = liquid.difference(edges, z, row)
+        optical += change[:, :2]
+        liquid_rho = change[:, 2]
     return (
         _profile(z, baseline.values[row, 1:] + optical, edges),
         _readonly(rho),
         _readonly(optical),
+        _readonly(liquid_rho),
     )
 
 
 def _common_profile(group, states):
     if group.optical_reference == "single":
-        return states[0].total
+        return states[0].propagation
     edited = [
         (s, st.probability)
         for s, st in zip(states, group.states)
@@ -137,7 +188,7 @@ def _common_profile(group, states):
         optical += (
             weight * state.extra_optics[np.searchsorted(state.total.boundaries, z)]
         )
-    return _profile(z, optical, edges)
+    return _propagation_profile(_profile(z, optical, edges), group.common)
 
 
 class OpticalProfileModel:
@@ -169,11 +220,28 @@ class OpticalProfileModel:
             self._state_ids.append(ids)
 
     @classmethod
-    def from_model(cls, model, *, domain_id=None, slice_width=0.5):
-        """Snapshot the selected fitted domain ensemble; maximum smooth slice in Å."""
-        optical = cls(freeze_model(model, domain_id=domain_id), slice_width=slice_width)
+    def from_model(
+        cls, model, *, domain_id=None, slice_width=0.5, water_slice_width=0.25
+    ):
+        """Snapshot the fitted ensemble, with solid and water slice widths in Å.
+
+        Tanh water smooths the liquid profile and preserves a sharp crystal
+        interface. At a coincident solid/liquid onset the native analytic
+        DWBA interface can instead smooth their combined jump.
+        """
+        optical = cls(
+            freeze_model(
+                model, domain_id=domain_id, water_slice_width=water_slice_width
+            ),
+            slice_width=slice_width,
+        )
         optical.domain_id = copy.deepcopy(domain_id)
         return optical
+
+    @property
+    def water_slice_width(self):
+        """Return the construction-time liquid discretization in Å."""
+        return self.snapshot.water_slice_width
 
     @classmethod
     def from_crystal(cls, crystal, **options):
@@ -257,6 +325,7 @@ class OpticalProfileModel:
         material,
         offset=0.0,
         roughness=0.0,
+        volume_fraction=None,
     ):
         """Add a Gaussian-smoothed slab of density in e/Å³ and lengths in Å.
 
@@ -264,6 +333,13 @@ class OpticalProfileModel:
         ``'surface'`` for a blanket cap at each state's exposed solid surface.
         Material is a frozen film name or a pair of optical factors
         (delta,beta) per e/Å³ for the snapshot energy.
+
+        In liquid, ``volume_fraction`` is the fraction of the local layer
+        volume excluding water. A named film defaults to the supplied layer
+        electron density divided by its fully occupied density. Raw optical
+        factors require an explicit fraction. Use zero for excess density
+        added at fixed liquid occupation. Overlapping cap masks exclude a
+        fraction of the liquid still present in their common footprint.
         """
         if anchor == "surface":
             if any(s.surface_z is None for g in self.snapshot.groups for s in g.states):
@@ -292,11 +368,21 @@ class OpticalProfileModel:
                 raise ValueError(
                     "material must specify finite (delta,beta) per e/Å³ and beta >= 0"
                 )
-        return self._register(
-            Layer(
-                name, anchor, material, offset, thickness, electron_density, roughness
-            )
+        layer = Layer(
+            name,
+            anchor,
+            material,
+            offset,
+            thickness,
+            electron_density,
+            roughness,
+            volume_fraction,
         )
+        for group in self.snapshot.groups:
+            for state in group.states:
+                if state.water is not None:
+                    layer.liquid_exclusion(state)
+        return self._register(layer)
 
     def getStartParamAndLimits(self, force_recalculate=False):  # noqa: N802
         """Collect start, lower and upper values in modifier registration order."""
@@ -381,10 +467,14 @@ class OpticalProfileModel:
             states = []
             for state, idx in zip(group.states, ids):
                 if idx not in rendered:
-                    rendered[idx] = _render_state(
+                    values = _render_state(
                         state, self.modifiers.values(), self.slice_width
                     )
-                total, rho, optics = rendered[idx]
+                    rendered[idx] = (
+                        *values,
+                        _propagation_profile(values[0], state.profile),
+                    )
+                total, rho, optics, liquid_rho, propagation = rendered[idx]
                 states.append(
                     RenderedState(
                         group.domain_id,
@@ -394,7 +484,9 @@ class OpticalProfileModel:
                         total,
                         rho,
                         optics,
-                        total.boundaries[-1],
+                        propagation.boundaries[-1],
+                        liquid_rho,
+                        propagation,
                     )
                 )
             states = tuple(states)
@@ -404,6 +496,9 @@ class OpticalProfileModel:
         self._stack_keys = {}
         self._render_key = key
         return self._groups
+
+    def _attached_water_growth(self, state, bins=64):
+        return attached_water_growth(state, self.modifiers.values(), bins=bins)
 
     def state_profiles(self):
         """Return physical states with frozen/edited slabs and joint area weights."""
@@ -418,7 +513,9 @@ class OpticalProfileModel:
             raise ValueError("Multiple optical stacks; inspect state_profiles()")
         group, common, states = groups[0]
         return (
-            states[0].total if group.optical_reference == "state_specific" else common
+            states[0].propagation
+            if group.optical_reference == "state_specific"
+            else common
         )
 
     def added_electron_density(self, z=None):
@@ -480,7 +577,9 @@ class OpticalProfileModel:
                 n = 1.0 - common.delta[-1] - 1j * common.beta[-1]
                 k0 = 2.0 * np.pi * self.energy_eV / (1000.0 * CTRoptics.HC_KEV_ANGSTROM)
                 for state, physical in zip(states, group.states):
-                    r = self._amplitude(state.total, angles, angle_key, polarization)
+                    r = self._amplitude(
+                        state.propagation, angles, angle_key, polarization
+                    )
                     dz = state.phase_origin - common.boundaries[-1]
                     aligned = r * np.exp(2j * k0 * n * np.sin(angles) * dz)
                     mean += physical.probability * aligned

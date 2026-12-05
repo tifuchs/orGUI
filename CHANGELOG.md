@@ -9,6 +9,10 @@ Other user-visible changes:
 
 - Specular XRR fits can start from a frozen CTR optical profile, add a smooth
   layer or extend and densify a film, and compare the optical fit with DWBA.
+  Wet-film fits support sharp and smooth liquid references and account for
+  displaced water during growth. For local incidence in absorbing media, the
+  field solver now selects the inward propagating substrate wave even when
+  the substrate absorbs less strongly than the incident liquid.
 - Stationary integration and rocking-curve reduction now save variable-length
   text metadata without compression. This avoids a Blosc crash during saving
   and keeps the selected compression on numeric counter arrays.

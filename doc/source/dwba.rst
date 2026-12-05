@@ -927,13 +927,38 @@ DWBA R = 1.02038 at the stored model settings. The example budget therefore
 accepts no interval starting at that point. Apply the check to the actual
 CTR fit, uncertainty and measured range for the sample.
 
-The input optical reference must be stepwise constant. Sharp water
-references are supported where the source DWBA model supports those
-fields. Smooth continuous water references require a separate
-discretization or field solver. The snapshot preserves a wet sample's
-existing water distribution during a density addition. For wet specular
-measurements use an equal-angle scan in the incident medium; external
-cell angles require a refraction model.
+Water above a film
+~~~~~~~~~~~~~~~~~~
+
+For a wet sample use an equal-angle specular scan in the incident liquid.
+An external cell angle requires a cell-refraction model. The upper half-space
+of the optical stack contains the bulk liquid. The incident angle passed to
+``model.reflectivity`` is in radians inside that medium.
+
+The fit freezes sharp water references directly and samples smooth tanh and
+erf references once. Set ``water_slice_width`` in angstrom when constructing
+the model to check convergence of this separate liquid grid. The physical
+layering or adsorption of water may also contribute molecular contrast in
+DWBA. Use ``validate_dwba`` to check the fitted angular range. The native
+analytic tanh DWBA comparison supports s polarization. Overlapping smooth
+interfaces can give different results in an analytic interface model and a
+discretized depth-density model even after refining the grid.
+
+Densifying a film at fixed thickness preserves its water profile. Extending
+a film that owns terrace-following water translates the liquid column above
+each growing terrace, including its offset from the solid. Growth into a
+separately placed liquid excludes water in the newly occupied volume. A cap
+can specify ``volume_fraction`` between 0 and 1. For a named material its
+default derives from the cap electron density and the frozen material's full
+density. Supply the fraction explicitly when using optical coefficients
+without a named material in a wet fit. Zero gives additive excess density at
+fixed water occupation. The nonnegative fitted inventory counts added solid
+electrons. Each rendered state's ``water_delta_rho`` reports the signed liquid
+change in electrons per cubic angstrom. Wet finite-height ensembles with
+state-specific optical references retain the individual liquid profiles.
+
+Layer parameters
+~~~~~~~~~~~~~~~~
 
 For an additional layer, use ``model.add_layer("cap", anchor=("RuO2", "top"),
 material="RuO2", offset=0., thickness=8., electron_density=.25,

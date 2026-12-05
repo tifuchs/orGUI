@@ -123,8 +123,8 @@ def test_frozen_sharp_water_preserves_onsets_and_edited_native_fields():
         )
         assert_allclose(after.continuous.solve(angles, pol).r_S, expected.r_S)
         assert not np.allclose(before.continuous.solve(angles, pol).r_S, expected.r_S)
-    with pytest.raises(NotImplementedError, match="stepwise"):
-        freeze_model(_wet_flat(0, 2, "step_tanh"))
+    smooth = freeze_model(_wet_flat(0, 2, "step_tanh"))
+    assert smooth.groups[0].states[0].water.reference_kind == "tanh"
 
 
 @pytest.mark.parametrize("gain", [0.0, 0.30])

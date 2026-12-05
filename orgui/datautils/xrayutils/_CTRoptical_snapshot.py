@@ -16,6 +16,7 @@ from .CTRoptics import HC_KEV_ANGSTROM, StratifiedProfile
 from .CTRuc import WaterModel
 from .CTRutil import atomic_number, special_numbers
 from ._CTRincoherent_dwba import _flat_crystal
+from ._CTRoptical_water import FrozenWater, freeze_water
 from ._CTRwater_analytic import _AnalyticWaterReference
 
 
@@ -35,6 +36,7 @@ class FrozenFilm:
     top: float
     growth_heights: np.ndarray
     growth_weights: np.ndarray
+    terrace_indices: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class OpticalState:
     films: dict
     phase_origin: float
     surface_z: float | None = None
+    water: FrozenWater | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,7 @@ class OpticalSnapshot:
     reference_001: np.ndarray
     has_water: bool
     source_fingerprint: bytes
+    water_slice_width: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -162,17 +166,10 @@ def _composition(cell, layer=None):
     return electrons, forward * scale
 
 
-def _capture(crystal, digest):
+def _capture(crystal, digest, water_slice_width):
     with crystal.dwba.batch():
         records, model, profile = crystal.dwba._atomic_model_snapshot()
     analytic = profile.continuous
-    if analytic is not None and not (
-        isinstance(analytic, _AnalyticWaterReference) and not np.any(analytic.widths)
-    ):
-        raise NotImplementedError(
-            "Optical fitting requires a stepwise reference; "
-            "this crystal uses continuous water optics."
-        )
     digest.update(_hash_record_geometry(records, include_identity=False))
     digest.update(profile.values.tobytes())
     digest.update(profile.boundaries.tobytes())
@@ -202,10 +199,14 @@ def _capture(crystal, digest):
                     [c.getLayerCrystallinity(i) for i in c.crystallinity_layers]
                 ).tobytes()
             )
+    model, profile, frozen_water = freeze_water(
+        records, model, profile, water_slice_width
+    )
     return (
         records,
         model,
         StratifiedProfile(_array(profile.values), _array(profile.boundaries)),
+        frozen_water,
     )
 
 
@@ -259,7 +260,7 @@ def _material_sources(parent):
 
 
 def _film(parent, film, weight, surface, state, captured):
-    records, atomic, profile = captured
+    records, atomic, profile, _ = captured
     cell = film.unitcell
     count, forward = _composition(cell)
     if count <= 0:
@@ -292,6 +293,8 @@ def _film(parent, film, weight, surface, state, captured):
     correction = np.zeros_like(direct)
     for slot, (index, layer) in enumerate(atomic.layer_reference_layout):
         r = records[index]
+        if isinstance(r.cell, WaterModel):
+            continue
         if r.component_name == film.name:
             destination = direct
         elif surface is not None and r.component_name == surface.name:
@@ -348,7 +351,25 @@ def _film(parent, film, weight, surface, state, captured):
         top,
         _array(np.asarray(heights)[active]),
         _array(weights[active]),
+        tuple(np.flatnonzero(active)),
     )
+
+
+def _attached_water(data, surfaces, films):
+    """Track which film, if any, owns the liquid placement distribution."""
+    water = data[3]
+    if water is None:
+        return None
+    owner = next(
+        (name for name, surface in surfaces.items() if surface.water is not None), None
+    )
+    if owner is None:
+        return water
+    film = films[owner]
+    # Film and liquid may carry independently translated orientation or motif
+    # poses. Their terrace indices remain paired even if the z coordinates differ.
+    placements = tuple(zip(film.growth_heights, film.terrace_indices, strict=True))
+    return replace(water, attached_film=owner, growth_placements=placements)
 
 
 def _surface_height(group, state, films, surfaces):
@@ -380,8 +401,10 @@ def _surface_height(group, state, films, surfaces):
     return None
 
 
-def freeze_model(model, *, domain_id=None):
+def freeze_model(model, *, domain_id=None, water_slice_width=0.25):
     """Capture immutable, substrate-to-ambient optical arrays at the source energy."""
+    if not np.isfinite(water_slice_width) or water_slice_width <= 0:
+        raise ValueError("water_slice_width must be positive and finite (Å)")
     source = model.coherent_model if isinstance(model, SurfaceHeightDomains) else model
     if not isinstance(source, SXRDCrystal):
         raise TypeError(f"Optical fitting does not support {type(model).__name__}")
@@ -407,7 +430,7 @@ def freeze_model(model, *, domain_id=None):
                 )
             ).encode()
         )
-        common = _capture(group.common_crystal, digest)
+        common = _capture(group.common_crystal, digest, water_slice_width)
         if (
             group.optical_reference == "shared"
             and isinstance(model, SurfaceHeightDomains)
@@ -423,7 +446,7 @@ def freeze_model(model, *, domain_id=None):
             data = (
                 common
                 if state.crystal is group.common_crystal
-                else _capture(state.crystal, digest)
+                else _capture(state.crystal, digest, water_slice_width)
             )
             profile = data[2]
             has_water |= any(isinstance(r.cell, WaterModel) for r in data[0])
@@ -435,14 +458,17 @@ def freeze_model(model, *, domain_id=None):
             for name, film in films.items():
                 digest.update(name.encode())
                 for value in (
-                    film.delta_beta,
-                    film.rho,
                     film.material_optics,
                     [film.material_density, film.top, film.bottom],
                     film.growth_heights,
                     film.growth_weights,
                 ):
                     digest.update(np.asarray(value).tobytes())
+            water = _attached_water(data, surfaces, films)
+            if water is not None:
+                digest.update(
+                    repr((water.attached_film, water.growth_placements)).encode()
+                )
             states.append(
                 OpticalState(
                     state.state_id,
@@ -451,6 +477,7 @@ def freeze_model(model, *, domain_id=None):
                     films,
                     float(profile.boundaries[-1]),
                     _surface_height(group, state, films, surfaces),
+                    water,
                 )
             )
         groups.append(
@@ -464,5 +491,10 @@ def freeze_model(model, *, domain_id=None):
             )
         )
     return OpticalSnapshot(
-        energy, tuple(groups), _array(reference_001), has_water, digest.digest()
+        energy,
+        tuple(groups),
+        _array(reference_001),
+        has_water,
+        digest.digest(),
+        float(water_slice_width),
     )

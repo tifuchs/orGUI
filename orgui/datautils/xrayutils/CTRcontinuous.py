@@ -14,10 +14,12 @@ from .CTRoptics import HC_KEV_ANGSTROM
 
 
 def _kappa(epsilon, parallel, k0):
-    value = k0 * np.sqrt(np.asarray(epsilon, complex) - parallel**2)
-    return np.where(
-        (value.imag > 0) | ((value.imag == 0) & (value.real < 0)), -value, value
-    )
+    # Match outgoing_layer_kz in CTRcalc_cpp.cpp, with the positive-depth
+    # convention of this ODE. With a lossy ambient an inward propagating
+    # mode can have either sign of imaginary normal wave number.
+    index = np.sqrt(np.asarray(epsilon, complex))
+    root = np.sqrt(np.asarray(epsilon, complex) - parallel**2)
+    return k0 * np.where((parallel.real >= index.real) & (root.imag > 0), -root, root)
 
 
 @dataclass(frozen=True)
@@ -170,7 +172,7 @@ def solve_continuous_field(
     k0 = 2 * np.pi / (HC_KEV_ANGSTROM / (energy_eV * 1e-3))
     parallel = complex(n_ambient) * np.cos(angles)
     kb = _kappa(n_substrate**2, parallel, k0)
-    kt = _kappa(n_ambient**2, parallel, k0)
+    kt = k0 * n_ambient * np.sin(angles)
     count = len(angles)
     p = polarization == "p"
     initial = np.r_[np.ones(count, complex), 1j * kb / (n_substrate**2 if p else 1)]
@@ -404,7 +406,8 @@ def solve_tanh_field(
         raise ValueError("Photon energy must be positive and finite.")
     k0 = 2 * np.pi / (HC_KEV_ANGSTROM / (energy_eV * 1e-3))
     parallel = complex(n_ambient) * np.cos(angles)
-    kb, kt = _kappa(eps_b, parallel, k0), _kappa(eps_t, parallel, k0)
+    kb = _kappa(eps_b, parallel, k0)
+    kt = k0 * n_ambient * np.sin(angles)
     a, b = 0.5j * w * kb, 0.5j * w * kt
     log_inc = (
         loggamma(1 + 2 * a) + loggamma(2 * b) - loggamma(a + b) - loggamma(1 + a + b)

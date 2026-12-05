@@ -673,6 +673,13 @@ def solve_electric_field(
     ``Angstrom^-1``. Field sampling is deliberately separate; use
     :func:`sample_electric_field` when values at particular depths are needed.
 
+    A real local angle in an absorbing incident medium fixes a complex
+    tangential wave number. The outgoing wave is continued from real
+    tangential momentum at fixed real part. This selects forward propagation
+    below the tangential critical momentum and decay into the sample above it.
+    Such an inhomogeneous propagating wave can grow along the surface normal
+    even though both materials absorb.
+
     :param numpy.ndarray profile:
         ``(N, 3)`` optical profile with z in Angstrom, delta, and beta.
     :param float energy_eV:

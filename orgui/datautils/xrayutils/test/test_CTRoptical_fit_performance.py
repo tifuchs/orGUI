@@ -78,6 +78,29 @@ def _observe_work(monkeypatch):
     return work
 
 
+@pytest.mark.parametrize("reference", ["layered", "tanh", "erf"])
+def test_attached_water_trials_reuse_frozen_optics(reference, monkeypatch):
+    """Changing wet-film extension uses one batched slab solve per s-polarized rod."""
+    from pathlib import Path
+
+    root = Path(CTRcalc.__file__).resolve().parents[3]
+    source = CTRcalc.SXRDCrystal.fromFile(
+        root / f"examples/CTR/RuO2_TiO2_water_{reference}.xtal"
+    )
+    model = CTRopticalfit.OpticalProfileModel.from_model(source)
+    growth = model.augment_film("RuO2", extension=1.0, extension_roughness=0.5)
+    growth.addFitParameter("extension", limits=(0.0, 10.0))
+    rod = _ctr(source, l_values=[0.015, 0.04, 0.12], records=False)
+    work = _observe_work(monkeypatch)
+    fit = CTRopt.CTROptimizer(model, CTRplotutil.CTRCollection([rod]))
+    fit.prepareFit()
+    before = fit.flat_prediction([1.0])
+    after = fit.flat_prediction([2.0])
+    np.testing.assert_array_equal(after, fit.flat_prediction([2.0]))
+    assert np.any(before != after)
+    assert work == Counter(render=2, solve=2)
+
+
 @pytest.mark.parametrize(
     "state_count, policy, render_count, solve_stacks",
     [

@@ -25,6 +25,8 @@ class _WaterReference:
     shares: np.ndarray
     values: np.ndarray
     fingerprint: bytes
+    # Extra optical contrast (delta + i beta) has no atomic subtraction row.
+    optical_overlay: np.ndarray | None = None
 
     def __post_init__(self):
         density = (self.shares[..., 0] + 1j*self.shares[..., 1]) / _scale(
@@ -68,9 +70,13 @@ class _WaterReference:
     def epsilon(self, z):
         """Return the full physical step/adsorption reference permittivity."""
         z = np.asarray(z)
-        density = self._solid_density[np.searchsorted(self.boundaries, z)]
+        rows = np.searchsorted(self.boundaries, z)
+        density = self._solid_density[rows]
         density = density + self._water_density(z)
-        return (1 - self._scale * density) ** 2
+        index = 1 - self._scale * density
+        if self.optical_overlay is not None:
+            index = index - self.optical_overlay[rows]
+        return index ** 2
 
     def reference_density(self, z):
         """Return tagged densities in electrons per cubic Angstrom."""
