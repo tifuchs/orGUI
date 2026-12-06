@@ -30,3 +30,28 @@ python -m benchmarks.benchmark_ctr_scattering_threads --baseline-native PATH_TO_
 ```
 
 Omit `--ctr-root` to run the portable film cases alone. The JSON includes all timing samples, output digests, both binary hashes, and hashes of the archive inputs.
+
+## Kinematic scheduling follow-up
+
+We compared the fixed-range scheduler at `b5404c8` with scheduling based on the number of scan points, atoms and coherent domains. Each native range targets at least 2,048 atom–domain contributions. The caller's thread setting caps the number of workers. A short scan uses one balanced range per worker. Once there is enough work for at least two tiles per worker, workers claim additional tiles from a shared counter, up to eight tiles per worker for the call. Each point keeps its original summation order.
+
+The table gives median wall time in milliseconds. Before and after used the same thread setting, workload, CPU mask and release toolchain. One controller alternated the two binaries, running only one prediction at a time. The calling thread was pinned to the same performance core. The synthetic 48-site film used seven samples per setting, with 128 predictions per short-scan sample and ten per long-scan sample. The archived LaNiO₃ prediction used five samples per setting.
+
+| Workload | Thread limit | Before (ms) | After (ms) |
+| --- | ---: | ---: | ---: |
+| 32-point film | 4 | 0.441 | 0.431 |
+| 32-point film | 24 | 0.552 | 0.530 |
+| 32-point film | Auto | 0.587 | 0.552 |
+| 4,096-point film | 1 | 26.54 | 26.65 |
+| 4,096-point film | 4 | 8.75 | 8.15 |
+| 4,096-point film | 12 | 5.16 | 4.26 |
+| 4,096-point film | 24 | 4.62 | 4.20 |
+| 4,096-point film | Auto | 4.47 | 3.82 |
+| LaNiO₃ 0100 prediction, 26,042 nodes | 1 | 2474 | 2542 |
+| LaNiO₃ 0100 prediction, 26,042 nodes | 4 | 1609 | 1581 |
+| LaNiO₃ 0100 prediction, 26,042 nodes | 24 | 1412 | 1391 |
+| LaNiO₃ 0100 prediction, 26,042 nodes | Auto | 1432 | 1365 |
+
+With a limit of 24 on the 32-point fixture, the bulk call used one worker and the film call used five. The previous scheduler used 24 for each call. All benchmark output digests matched between builds and thread settings. The archived serial samples spanned 2.44–2.76 s before and 2.41–2.87 s after, with a 2.8% higher median after the change.
+
+A separate nine-pair serial replay on the same performance core measured 2,482 ms before and 2,478 ms after. The higher serial median in the mixed-thread run did not reproduce.

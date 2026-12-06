@@ -55,11 +55,9 @@ def workloads(stack):
     crystal = SXRDCrystal(cell, film, stacking=np.array([1]))
     crystal.dwba.set_ctr_geometry(alpha_i=np.deg2rad(.2))
 
-    def kinematic():
-        return crystal.F(*kin_hkl)
-
-    kin_hkl = (np.ones(4096), np.zeros(4096), np.linspace(.1001, 2.998, 4096))
-    yield "kinematic_film_4096", kinematic
+    for count in (32, 4096):
+        kin_hkl = (np.ones(count), np.zeros(count), np.linspace(.1001, 2.998, count))
+        yield f"kinematic_film_{count}", lambda hkl=kin_hkl: crystal.F(*hkl)
 
     def scatter(p):
         result = crystal.dwba.evaluate_prepared(p)

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <xxhash.h>
@@ -430,19 +432,54 @@ std::unique_ptr<Matrix3[]> effective_domain_matrices(const Inputs &inputs) {
     );
 }
 
-// Each output point owns its amplitude sum, including the order of all atom
-// and coherent-domain contributions. Amortize automatic thread launches over
-// several thousand such contributions, including for small unit cells.
+// Each scheduled range should amortize its cost over 2048 atom-domain terms.
+// Divide long scans into up to eight ranges per worker to balance uneven cores.
+std::pair<py::ssize_t, py::ssize_t> kinematic_point_schedule(
+    py::ssize_t points, py::ssize_t atoms, py::ssize_t domains, int threads
+) {
+    if (threads == 1 || points < 2 || atoms == 0 || domains == 0) return {1, 1};
+    constexpr py::ssize_t min_contributions = 2048;
+    const auto grain = 1 + (min_contributions - 1) / atoms / domains;
+    const auto useful_ranges = std::max<py::ssize_t>(1, points / grain);
+    const auto workers = ctr_point_range_count(useful_ranges, threads, 1);
+    // One balanced range each avoids queue traffic and an uneven last wave
+    // when the scan is too short for two complete tiles per worker.
+    if (workers == 1 || useful_ranges / workers < 2) return {workers, workers};
+    constexpr py::ssize_t tiles_per_worker = 8;
+    const auto tiles = useful_ranges / workers < tiles_per_worker
+        ? useful_ranges : workers * tiles_per_worker;
+    return {workers, tiles};
+}
+
 template <class CalculatePoint>
 void for_kinematic_points(py::ssize_t points, py::ssize_t atoms,
                           py::ssize_t domains, int threads,
                           const CalculatePoint &calculate_point) {
-    constexpr py::ssize_t min_contributions = 4096;
-    const auto grain = 1 + (min_contributions - 1)
-        / std::max<py::ssize_t>(1, atoms) / std::max<py::ssize_t>(1, domains);
-    for_ctr_points(points, threads, grain, [&](py::ssize_t begin, py::ssize_t end) {
+    const auto calculate_range = [&](py::ssize_t begin, py::ssize_t end) {
         for (auto p = begin; p < end; ++p) {
             calculate_point(p);
+        }
+    };
+    const auto schedule = kinematic_point_schedule(points, atoms, domains, threads);
+    const auto workers = schedule.first;
+    const auto tiles = schedule.second;
+    if (workers == 1) {
+        calculate_range(0, points);
+        return;
+    }
+    const CTRPointRanges ranges(points, tiles);
+    if (tiles == workers) {
+        run_ctr_workers(workers, [&](py::ssize_t i) { ranges.evaluate(i, calculate_range); });
+        return;
+    }
+    // A claim only assigns output indices. Inputs are immutable and workers
+    // join before the caller reads the independently written amplitudes.
+    std::atomic<py::ssize_t> next{0};
+    run_ctr_workers(workers, [&](py::ssize_t) {
+        for (;;) {
+            const auto tile = next.fetch_add(1, std::memory_order_relaxed);
+            if (tile >= tiles) return;
+            ranges.evaluate(tile, calculate_range);
         }
     });
 }
@@ -1524,6 +1561,12 @@ py::array_t<double> homogeneous_bulk_optical_constants(
 #include "CTRdwba_cpp.hpp"
 
 PYBIND11_MODULE(_CTRcalc_cpp, module) {
+    module.def("_kinematic_point_schedule", [](py::ssize_t points, py::ssize_t atoms,
+                                               py::ssize_t domains) {
+        if (points < 0 || atoms < 0 || domains < 0)
+            throw std::invalid_argument("kinematic dimensions must be nonnegative");
+        return kinematic_point_schedule(points, atoms, domains, resolve_ctr_threads());
+    }, "Return the native worker and tile counts for a kinematic calculation.");
     module.doc() = "CPU C++ acceleration kernels for CTR calculations.";
     module.def("unitcell_F_uc_bulk", &unitcell_F_uc_bulk);
     module.def("unitcell_F_uc_bulk_direct", &unitcell_F_uc_bulk_direct);

@@ -15,6 +15,8 @@ Other user-visible changes:
   `with ctr_threads(n):` to set a limit for one fit. Use
   `set_default_ctr_threads(n)` or `ORGUI_CTR_THREADS` for a process default.
   A limit of 0 requests automatic thread selection.
+  Kinematic kernels limit parallel work on short scans and distribute
+  blocks of points dynamically on long scans.
   Wet-film fits support sharp and smooth liquid references and account for
   displaced water during growth. For local incidence in absorbing media, the
   field solver now selects the inward propagating substrate wave even when

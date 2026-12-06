@@ -36,7 +36,7 @@ def _kernel_args(name, count):
     "unitcell_F_uc", "unitcell_F_bulk", "unitcell_F_uc_bulk",
     "unitcell_F_uc_bulk_direct",
 ])
-@pytest.mark.parametrize("count", [0, 1, 517])
+@pytest.mark.parametrize("count", [0, 1, 32, 517, 4097])
 def test_point_partition_preserves_kinematic_amplitude(name, count):
     kernel = getattr(_CTRcalc_cpp, name)
     args = _kernel_args(name, count)
@@ -47,8 +47,29 @@ def test_point_partition_preserves_kinematic_amplitude(name, count):
 
     serial = calculate(1)
     with ThreadPoolExecutor(max_workers=2) as callers:
-        for result in callers.map(calculate, (0, 3)):
+        for result in callers.map(calculate, (0, 3, 24)):
             np.testing.assert_array_equal(result, serial)
+
+
+def test_kinematic_schedule_limits_small_scans_and_tiles_long_scans():
+    schedule = _CTRcalc_cpp._kinematic_point_schedule
+    with ctr_threads(24):
+        available, _ = schedule(4097, 48, 8)
+        assert schedule(32, 48, 1) == (1, 1)
+        # The film has enough work for five ranges, even with a limit of 24.
+        workers, tiles = schedule(32, 48, 8)
+        assert workers == min(available, 5)
+        assert workers <= tiles <= 5
+    if available >= 4:
+        with ctr_threads(4):
+            # Prefer four equally sized ranges to an uneven fifth tile.
+            assert schedule(32, 48, 8) == (4, 4)
+    with ctr_threads(3):
+        workers, tiles = schedule(4097, 48, 8)
+        assert workers == min(available, 3)
+        assert tiles == (8 * workers if workers > 1 else 1)
+    with ctr_threads(1):
+        assert schedule(4097, 48, 8) == (1, 1)
 
 
 def test_kinematic_threads_reuse_full_grid_form_factors():

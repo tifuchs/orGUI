@@ -8,7 +8,10 @@ in electrons.
 The C++ backend evaluates kinematic bulk and finite-cell structure factors
 on one thread by default. Use ``with ctr_threads(4):`` around a calculation
 or fit to divide its reciprocal-space points among up to four native
-threads. Each point retains the same atom and coherent-domain summation
+threads. Short scans use fewer threads when there are too few atom and
+domain contributions to justify the requested number. On longer scans,
+threads claim additional blocks of points as they finish.
+Each point retains the same atom and coherent-domain summation
 order. See :ref:`ctr-native-threads` for the process and environment settings.
 
 For a worked calculation, see :doc:`ctr_film_dissolution`: five stages of
