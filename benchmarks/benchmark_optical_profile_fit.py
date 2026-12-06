@@ -395,9 +395,9 @@ def main():
     if args.threads < 0:
         parser.error("--threads must be nonnegative")
     if args.worker:
-        from orgui.datautils.xrayutils.CTRoptics import optical_solver_workers
+        from orgui.datautils.xrayutils import ctr_workers
 
-        with optical_solver_workers(args.threads):
+        with ctr_workers(args.threads):
             print(json.dumps(_measure(args)))
         return
     if args.output is None:

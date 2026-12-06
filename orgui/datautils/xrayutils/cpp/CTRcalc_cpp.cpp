@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -19,6 +20,7 @@
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 namespace py = pybind11;
 
@@ -1212,14 +1214,26 @@ complex128 surface_reflection(
         ? -tangential_reflection : tangential_reflection;
 }
 
+// Resolve once on the calling Python thread, before releasing the GIL.
+// Each threaded CTR kernel can then choose its own partition and grain size.
+int resolve_ctr_workers(std::optional<int> requested = std::nullopt) {
+    if (!requested) {
+        return py::module_::import("orgui.datautils.xrayutils._CTRworkers")
+            .attr("get_ctr_workers")().cast<int>();
+    }
+    if (*requested < 0) {
+        throw std::invalid_argument("CTR workers must be nonnegative");
+    }
+    return *requested;
+}
+
 // Divide independent angles into contiguous ranges. Each range owns its scratch
 // and writes its original output columns. No Python objects are touched here.
 template <typename SolveRange>
-void solve_optical_angles(py::ssize_t points, py::ssize_t media, int workers,
+void solve_optical_angles(py::ssize_t points, py::ssize_t media,
+                          std::optional<int> requested_workers,
                           const SolveRange &solve_range) {
-    if (workers < 0) {
-        throw std::invalid_argument("optical solver workers must be nonnegative");
-    }
+    const int workers = resolve_ctr_workers(requested_workers);
     static const auto hardware = std::max(1u, std::thread::hardware_concurrency());
     py::ssize_t count = std::min<py::ssize_t>(points, hardware);
     if (workers == 0) {
@@ -1258,7 +1272,7 @@ py::array_t<complex128> solve_layered_reflection(
     const double k0,
     const Array1D &alpha,
     const std::string &polarization,
-    int workers
+    std::optional<int> workers
 ) {
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
     const auto media = refractive_indices.shape(0);
@@ -1286,7 +1300,7 @@ py::tuple solve_layered_electric_field(
     const double k0,
     const Array1D &alpha,
     const std::string &polarization,
-    int workers
+    std::optional<int> workers
 ) {
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
     const auto media = refractive_indices.shape(0);
@@ -1543,11 +1557,11 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
     module.def("form_factor_cache_expected_bytes", &form_factor_cache_expected_bytes);
     module.def("solve_layered_reflection", &solve_layered_reflection,
                py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
-               py::arg("alpha"), py::arg("polarization"), py::arg("workers") = 0,
+               py::arg("alpha"), py::arg("polarization"), py::arg("workers") = py::none(),
                "Return complex specular amplitudes at glancing angles in radians.");
     module.def("solve_layered_electric_field", &solve_layered_electric_field,
                py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
-               py::arg("alpha"), py::arg("polarization"), py::arg("workers") = 0);
+               py::arg("alpha"), py::arg("polarization"), py::arg("workers") = py::none());
     module.def("sample_layered_electric_field", &sample_layered_electric_field);
     module.def(
         "homogeneous_bulk_optical_constants",

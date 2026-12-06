@@ -132,7 +132,7 @@ def main():
 
 
 if __name__ == "__main__":
-    from orgui.datautils.xrayutils.CTRoptics import optical_solver_workers
+    from orgui.datautils.xrayutils import ctr_workers
 
-    with optical_solver_workers(1):
+    with ctr_workers(1):
         main()

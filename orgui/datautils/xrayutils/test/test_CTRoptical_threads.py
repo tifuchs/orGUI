@@ -41,6 +41,7 @@ def test_threaded_solvers_match_serial(polarization):
 
 
 def test_worker_limit_is_nested_and_restored(monkeypatch):
+    monkeypatch.delenv("ORGUI_CTR_WORKERS", raising=False)
     calls = []
     solve = optics._CTRcalc_cpp.solve_layered_reflection
 

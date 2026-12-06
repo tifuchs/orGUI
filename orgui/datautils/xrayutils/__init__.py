@@ -29,6 +29,9 @@ __maintainer__ = "Timo Fuchs"
 __email__ = "tfuchs@cornell.edu"
 
 __all__ = [
+    "ctr_workers",
+    "get_ctr_workers",
+    "set_default_ctr_workers",
     "CTRcalc",
     "CTRdwba",
     "CTRoptics",
@@ -43,6 +46,8 @@ __all__ = [
 
 import importlib
 from warnings import warn
+
+from ._CTRworkers import ctr_workers, get_ctr_workers, set_default_ctr_workers
 
 deprecated_names = {"id31_tools_5": "id31_tools"}
 backend_names = ["id31_tools", "P212_tools"]

@@ -25,7 +25,7 @@ import psutil  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orgui.datautils.xrayutils.CTRoptics import optical_solver_workers  # noqa: E402
+from orgui.datautils.xrayutils import ctr_workers  # noqa: E402
 
 
 def _import(path, name):
@@ -101,7 +101,7 @@ def _proposal(model, kind, index):
     model.validate(forward_model="dwba")
 
 
-@optical_solver_workers(1)
+@ctr_workers(1)
 def _job(index):
     start = time.perf_counter()
     model = _load()
@@ -148,7 +148,7 @@ def _sample():
     return elapsed, controls
 
 
-@optical_solver_workers(1)
+@ctr_workers(1)
 def main():
     """Measure complete native calls, legal proposals and process throughput."""
     parser = argparse.ArgumentParser(description=__doc__)

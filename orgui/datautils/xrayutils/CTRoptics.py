@@ -1,36 +1,15 @@
 """Optical constants derived from CTR structural models."""
 
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
-import operator
 
 import numpy as np
 
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
+from ._CTRworkers import ctr_workers, get_ctr_workers
 
 
 HC_KEV_ANGSTROM = 12.398419843320026
-_optical_workers = ContextVar("optical_workers", default=0)
-
-
-@contextmanager
-def optical_solver_workers(workers):
-    """Limit native threads per optical solve in the current execution context.
-
-    Use this around a full DWBA calculation or XRR fit. The default (0)
-    selects workers by problem size. Use 1 for serial execution, for example
-    when running independent fits in parallel. Positive limits include the
-    calling thread. Leaving the context restores the previous limit.
-    """
-    workers = operator.index(workers)
-    if not 0 <= workers <= np.iinfo(np.intc).max:
-        raise ValueError("workers must be a nonnegative C int")
-    token = _optical_workers.set(workers)
-    try:
-        yield
-    finally:
-        _optical_workers.reset(token)
+optical_solver_workers = ctr_workers
 
 
 @dataclass(frozen=True)
@@ -750,7 +729,7 @@ def solve_electric_field(
         profile, energy_eV, alpha, polarization, boundaries
     )
     result = _CTRcalc_cpp.solve_layered_electric_field(
-        n, z_interfaces, k0, angles, polarization, _optical_workers.get()
+        n, z_interfaces, k0, angles, polarization, get_ctr_workers()
     )
     (
         kz,
@@ -845,7 +824,7 @@ def _specular_reflection(
         profile, energy_eV, alpha, polarization, boundaries
     )
     reflection = _CTRcalc_cpp.solve_layered_reflection(
-        n, z_interfaces, k0, angles, polarization, _optical_workers.get()
+        n, z_interfaces, k0, angles, polarization, get_ctr_workers()
     )
     if not shape:
         return complex(reflection[0])
