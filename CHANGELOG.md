@@ -10,10 +10,10 @@ Other user-visible changes:
 - Specular XRR fits can start from a frozen CTR optical profile, add a smooth
   layer or extend and densify a film, and compare the optical fit with DWBA.
   Pure XRR fits evaluate only the surface reflection amplitude for each stack.
-  XRR and DWBA slab solvers distribute incidence angles across native CPU
-  threads. Use `ORGUI_CTR_WORKERS` or `set_default_ctr_workers()` to set the
-  default across CTR calculations, and `with ctr_workers(1):` to override
-  it for one fit when parallelizing over samples.
+  XRR and DWBA slab solvers run serially by default. Use
+  `with ctr_threads(n):` to set a limit for one fit. Use
+  `set_default_ctr_threads(n)` or `ORGUI_CTR_THREADS` for a process default.
+  A limit of 0 requests automatic thread selection.
   Wet-film fits support sharp and smooth liquid references and account for
   displaced water during growth. For local incidence in absorbing media, the
   field solver now selects the inward propagating substrate wave even when

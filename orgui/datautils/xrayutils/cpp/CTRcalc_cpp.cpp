@@ -1216,13 +1216,13 @@ complex128 surface_reflection(
 
 // Resolve once on the calling Python thread, before releasing the GIL.
 // Each threaded CTR kernel can then choose its own partition and grain size.
-int resolve_ctr_workers(std::optional<int> requested = std::nullopt) {
+int resolve_ctr_threads(std::optional<int> requested = std::nullopt) {
     if (!requested) {
-        return py::module_::import("orgui.datautils.xrayutils._CTRworkers")
-            .attr("get_ctr_workers")().cast<int>();
+        return py::module_::import("orgui.datautils.xrayutils._CTRthreads")
+            .attr("get_ctr_threads")().cast<int>();
     }
     if (*requested < 0) {
-        throw std::invalid_argument("CTR workers must be nonnegative");
+        throw std::invalid_argument("CTR threads must be nonnegative");
     }
     return *requested;
 }
@@ -1231,18 +1231,18 @@ int resolve_ctr_workers(std::optional<int> requested = std::nullopt) {
 // and writes its original output columns. No Python objects are touched here.
 template <typename SolveRange>
 void solve_optical_angles(py::ssize_t points, py::ssize_t media,
-                          std::optional<int> requested_workers,
+                          std::optional<int> requested_threads,
                           const SolveRange &solve_range) {
-    const int workers = resolve_ctr_workers(requested_workers);
+    const int threads = resolve_ctr_threads(requested_threads);
     static const auto hardware = std::max(1u, std::thread::hardware_concurrency());
     py::ssize_t count = std::min<py::ssize_t>(points, hardware);
-    if (workers == 0) {
+    if (threads == 0) {
         // Amortize thread launch over a few thousand angle-medium pairs.
-        constexpr py::ssize_t min_layer_angles_per_worker = 2048;
-        const auto grain = 1 + (min_layer_angles_per_worker - 1) / media;
+        constexpr py::ssize_t min_layer_angles_per_thread = 2048;
+        const auto grain = 1 + (min_layer_angles_per_thread - 1) / media;
         count = std::min(count, points / grain);
     } else {
-        count = std::min<py::ssize_t>(count, workers);
+        count = std::min<py::ssize_t>(count, threads);
     }
     py::gil_scoped_release release;
     if (count < 2) {
@@ -1260,7 +1260,7 @@ void solve_optical_angles(py::ssize_t points, py::ssize_t media,
         begin = end;
     }
     solve_range(begin, points);
-    // get() propagates worker errors. Async futures also join on unwinding.
+    // get() propagates thread errors. Async futures also join on unwinding.
     for (auto &task : tasks) {
         task.get();
     }
@@ -1272,7 +1272,7 @@ py::array_t<complex128> solve_layered_reflection(
     const double k0,
     const Array1D &alpha,
     const std::string &polarization,
-    std::optional<int> workers
+    std::optional<int> threads
 ) {
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
     const auto media = refractive_indices.shape(0);
@@ -1283,7 +1283,7 @@ py::array_t<complex128> solve_layered_reflection(
     const bool p_polarized = polarization == "p";
     py::array_t<complex128> reflection(points);
     auto *r = reflection.mutable_data();
-    solve_optical_angles(points, media, workers, [&](py::ssize_t begin, py::ssize_t end) {
+    solve_optical_angles(points, media, threads, [&](py::ssize_t begin, py::ssize_t end) {
         std::vector<complex128> layer_kz(media);
         for (py::ssize_t point = begin; point < end; ++point) {
             complex128 field, derivative;
@@ -1300,7 +1300,7 @@ py::tuple solve_layered_electric_field(
     const double k0,
     const Array1D &alpha,
     const std::string &polarization,
-    std::optional<int> workers
+    std::optional<int> threads
 ) {
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
     const auto media = refractive_indices.shape(0);
@@ -1331,7 +1331,7 @@ py::tuple solve_layered_electric_field(
     }
 
     const bool p_polarized = polarization == "p";
-    solve_optical_angles(points, media, workers, [&](py::ssize_t begin, py::ssize_t end) {
+    solve_optical_angles(points, media, threads, [&](py::ssize_t begin, py::ssize_t end) {
         std::vector<complex128> layer_kz(media);
         std::vector<complex128> field_reference(media);
         std::vector<complex128> derivative_reference(media);
@@ -1557,11 +1557,11 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
     module.def("form_factor_cache_expected_bytes", &form_factor_cache_expected_bytes);
     module.def("solve_layered_reflection", &solve_layered_reflection,
                py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
-               py::arg("alpha"), py::arg("polarization"), py::arg("workers") = py::none(),
+               py::arg("alpha"), py::arg("polarization"), py::arg("threads") = py::none(),
                "Return complex specular amplitudes at glancing angles in radians.");
     module.def("solve_layered_electric_field", &solve_layered_electric_field,
                py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
-               py::arg("alpha"), py::arg("polarization"), py::arg("workers") = py::none());
+               py::arg("alpha"), py::arg("polarization"), py::arg("threads") = py::none());
     module.def("sample_layered_electric_field", &sample_layered_electric_field);
     module.def(
         "homogeneous_bulk_optical_constants",

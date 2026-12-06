@@ -5,11 +5,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
-from ._CTRworkers import ctr_workers, get_ctr_workers
+from ._CTRthreads import get_ctr_threads
 
 
 HC_KEV_ANGSTROM = 12.398419843320026
-optical_solver_workers = ctr_workers
 
 
 @dataclass(frozen=True)
@@ -729,7 +728,7 @@ def solve_electric_field(
         profile, energy_eV, alpha, polarization, boundaries
     )
     result = _CTRcalc_cpp.solve_layered_electric_field(
-        n, z_interfaces, k0, angles, polarization, get_ctr_workers()
+        n, z_interfaces, k0, angles, polarization, get_ctr_threads()
     )
     (
         kz,
@@ -824,7 +823,7 @@ def _specular_reflection(
         profile, energy_eV, alpha, polarization, boundaries
     )
     reflection = _CTRcalc_cpp.solve_layered_reflection(
-        n, z_interfaces, k0, angles, polarization, get_ctr_workers()
+        n, z_interfaces, k0, angles, polarization, get_ctr_threads()
     )
     if not shape:
         return complex(reflection[0])

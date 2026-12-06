@@ -921,31 +921,27 @@ validation. Fit parameters describe excess relative to the specified
 crystalline reference. The integrated excess is available in electrons per
 square angstrom through ``fit.model.added_areal_density()``.
 
-Both the XRR reflection solver and the DWBA layered electric-field solver
-can evaluate independent incidence angles on native CPU threads. The default
-selects a worker count from the number of angles and optical media; small
-solves run serially. Both use the shared CTR worker setting. For example,
-set a default for the application and temporarily limit a fit running
-alongside other samples:
+The XRR reflection solver and the DWBA layered electric-field solver both
+run serially by default. To evaluate independent incidence angles in
+parallel, set a process-wide thread limit or override it for a single fit.
 
 .. code-block:: python
 
-   from orgui.datautils.xrayutils import ctr_workers, set_default_ctr_workers
+   from orgui.datautils.xrayutils import ctr_threads, set_default_ctr_threads
 
-   set_default_ctr_workers(8)
-   with ctr_workers(1):
+   set_default_ctr_threads(8)
+   with ctr_threads(1):
        result = least_squares(fit.weighted_residues, fit.get_parameters(),
                               bounds=fit.get_bounds())
 
-``get_ctr_workers()`` in the same package returns the effective limit.
+``get_ctr_threads()`` in the same package returns the effective limit.
 The innermost context takes priority over the process default, which takes
-priority over the ``ORGUI_CTR_WORKERS`` environment variable. With all three
-unset, the limit is 0 (automatic). An explicit 0 at any level requests
-automatic selection. ``set_default_ctr_workers(None)`` restores the
-environment default. A context also restores the enclosing setting on
-exceptions. For spawned worker processes, set the environment variable
-before launching them. The earlier ``CTRoptics.optical_solver_workers``
-name remains an alias for ``ctr_workers``.
+priority over the ``ORGUI_CTR_THREADS`` environment variable. With all three
+unset, the limit is 1. An explicit 0 lets the solver choose a thread count
+from the number of angles, optical media, and available hardware threads.
+``set_default_ctr_threads(None)`` restores the environment default. Nested
+contexts restore the enclosing setting, including on exceptions. To configure
+spawned processes, set the environment variable before launching them.
 
 For the shipped RuO2/TiO2 Poisson model and the 00L example data, the
 first measured point at L = 0.015 gives optical R = 0.99227 and full

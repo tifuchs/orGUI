@@ -1,4 +1,4 @@
-"""Serial/parallel parity and worker selection for both layered optics solvers."""
+"""Serial/parallel parity and thread selection for both layered optics solvers."""
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from .. import CTRoptics as optics
+from .. import ctr_threads
 
 
 @pytest.mark.parametrize("polarization", ["s", "p"])
@@ -21,8 +22,8 @@ def test_threaded_solvers_match_serial(polarization):
     )
     angles = rng.uniform(0.001, 0.025, (13, 11))
 
-    def calculate(workers):
-        with optics.optical_solver_workers(workers):
+    def calculate(threads):
+        with ctr_threads(threads):
             field = optics.solve_electric_field(profile, 12000.0, angles, polarization)
             reflection = optics._specular_reflection(
                 profile, 12000.0, angles, polarization
@@ -40,8 +41,8 @@ def test_threaded_solvers_match_serial(polarization):
             np.testing.assert_array_equal(reflection, expected)
 
 
-def test_worker_limit_is_nested_and_restored(monkeypatch):
-    monkeypatch.delenv("ORGUI_CTR_WORKERS", raising=False)
+def test_thread_limit_is_nested_and_restored(monkeypatch):
+    monkeypatch.delenv("ORGUI_CTR_THREADS", raising=False)
     calls = []
     solve = optics._CTRcalc_cpp.solve_layered_reflection
 
@@ -51,12 +52,12 @@ def test_worker_limit_is_nested_and_restored(monkeypatch):
 
     monkeypatch.setattr(optics._CTRcalc_cpp, "solve_layered_reflection", record)
     args = ([[-1, 1e-5, 1e-7], [1, 0, 0]], 10000.0, 0.01, "s")
-    with optics.optical_solver_workers(1):
-        with pytest.raises(RuntimeError), optics.optical_solver_workers(8):
+    with ctr_threads(3):
+        with pytest.raises(RuntimeError), ctr_threads(8):
             optics._specular_reflection(*args)
             raise RuntimeError
         optics._specular_reflection(*args)
     optics._specular_reflection(*args)
-    assert calls == [8, 1, 0]
-    with pytest.raises(ValueError), optics.optical_solver_workers(-1):
-        pytest.fail("Invalid worker count accepted")
+    assert calls == [8, 3, 1]
+    with pytest.raises(ValueError), ctr_threads(-1):
+        pytest.fail("Invalid thread count accepted")

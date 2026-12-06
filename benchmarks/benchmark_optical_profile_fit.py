@@ -365,7 +365,7 @@ def main():
     )
     parser.add_argument("--pairs", type=int, default=7)
     parser.add_argument(
-        "--threads", type=int, default=1, help="Optical solver workers (0 for auto)"
+        "--threads", type=int, default=1, help="Optical solver threads (0 for auto)"
     )
     parser.add_argument("--max-l", type=float, default=0.12)
     parser.add_argument("--slice-width", type=float, default=0.5)
@@ -395,9 +395,9 @@ def main():
     if args.threads < 0:
         parser.error("--threads must be nonnegative")
     if args.worker:
-        from orgui.datautils.xrayutils import ctr_workers
+        from orgui.datautils.xrayutils import ctr_threads
 
-        with ctr_workers(args.threads):
+        with ctr_threads(args.threads):
             print(json.dumps(_measure(args)))
         return
     if args.output is None:

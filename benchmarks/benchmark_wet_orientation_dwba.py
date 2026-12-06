@@ -121,7 +121,7 @@ def main():
 
 
 if __name__ == "__main__":
-    from orgui.datautils.xrayutils import ctr_workers
+    from orgui.datautils.xrayutils import ctr_threads
 
-    with ctr_workers(1):
+    with ctr_threads(1):
         main()
