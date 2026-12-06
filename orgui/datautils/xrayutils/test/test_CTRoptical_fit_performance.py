@@ -63,7 +63,8 @@ def _observe_work(monkeypatch):
 
     for owner, name, label in (
         (CTRopticalfit, "_render_state", "render"),
-        (CTRoptics._CTRcalc_cpp, "solve_layered_electric_field", "solve"),
+        (CTRoptics._CTRcalc_cpp, "solve_layered_reflection", "solve"),
+        (CTRoptics._CTRcalc_cpp, "solve_layered_electric_field", "internal fields"),
         (CTRcalc.SXRDCrystal, "_materialize_inc", "materialize domain"),
         (CTRcalc.SXRDCrystal, "stratified_optical_profile", "build crystal slabs"),
         (CTRcalc.SXRDCrystal, "optical_profile", "build crystal profile"),

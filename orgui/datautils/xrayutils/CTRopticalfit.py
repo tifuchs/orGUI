@@ -549,13 +549,13 @@ class OpticalProfileModel:
             # Bound memory for ad-hoc scans over arbitrarily many angle grids.
             if len(self._amplitudes) >= max(64, 8 * len(self._stack_keys)):
                 self._amplitudes.clear()
-            self._amplitudes[key] = CTRoptics.solve_electric_field(
+            self._amplitudes[key] = CTRoptics._specular_reflection(
                 profile.values,
                 self.energy_eV,
                 angles,
                 pol,
                 boundaries=profile.boundaries,
-            ).r_S
+            )
         return self._amplitudes[key]
 
     def reflectivity(self, alpha, polarization="s"):

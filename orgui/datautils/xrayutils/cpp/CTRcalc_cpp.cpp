@@ -1117,7 +1117,7 @@ void propagate_optical_state(
     derivative = next_derivative;
 }
 
-py::tuple solve_layered_electric_field(
+void validate_layered_optics(
     const ComplexArray1D &refractive_indices,
     const Array1D &z_interfaces,
     const double k0,
@@ -1142,9 +1142,112 @@ py::tuple solve_layered_electric_field(
     if (polarization != "s" && polarization != "p") {
         throw py::value_error("polarization must be 's' or 'p'");
     }
+    constexpr double half_pi = 1.570796326794896619231321691639751442;
+    for (py::ssize_t point = 0; point < alpha_info.shape[0]; ++point) {
+        if (!std::isfinite(alpha.data()[point])
+            || alpha.data()[point] <= 0.0
+            || alpha.data()[point] > half_pi) {
+            throw py::value_error(
+                "alpha must contain values in (0, pi/2] radians"
+            );
+        }
+    }
+}
 
-    const auto media = n_info.shape[0];
-    const auto points = alpha_info.shape[0];
+// Propagate one angle from the substrate to the incident interface.
+// DWBA also uses the normalized surface state to reconstruct the internal fields.
+complex128 surface_reflection(
+    const complex128 *n_data, const double *interface_data, py::ssize_t media,
+    double k0, double angle, bool p_polarized, complex128 *layer_kz,
+    complex128 &field_top, complex128 &derivative_top
+) {
+    const complex128 parallel_over_k0 = n_data[0] * std::cos(angle);
+    for (py::ssize_t medium = 1; medium < media; ++medium) {
+        layer_kz[medium] = outgoing_layer_kz(
+            n_data[medium], parallel_over_k0, k0);
+    }
+    layer_kz[0] = -k0 * n_data[0] * std::sin(angle);
+
+    const complex128 terminal_kz = layer_kz[media - 1];
+    if (p_polarized) {
+        field_top = -terminal_kz / (n_data[media - 1] * n_data[media - 1]);
+        derivative_top = complex128(1.0, 0.0);
+    } else {
+        field_top = complex128(1.0, 0.0);
+        derivative_top = -terminal_kz;
+    }
+    for (py::ssize_t medium = media - 2; medium > 0; --medium) {
+        const double thickness = (
+            interface_data[medium - 1] - interface_data[medium]
+        );
+        propagate_optical_state(
+            field_top,
+            derivative_top,
+            n_data[medium],
+            layer_kz[medium],
+            thickness,
+            p_polarized,
+            true
+        );
+    }
+
+    const complex128 incident_admittance = optical_admittance(
+        n_data[0], layer_kz[0], p_polarized
+    );
+    const complex128 normalization = 2.0 / (
+        field_top + derivative_top / incident_admittance
+    );
+    field_top *= normalization;
+    derivative_top *= normalization;
+    const complex128 tangential_reflection = 0.5 * (
+        field_top - derivative_top / incident_admittance
+    );
+    // The transfer state stores tangential fields.  In the right-handed
+    // Renaud p basis, an upward branch has the opposite tangential sign,
+    // so convert at the public amplitude boundary and keep the stable
+    // transfer propagation itself unchanged.
+    return p_polarized
+        ? -tangential_reflection : tangential_reflection;
+}
+
+py::array_t<complex128> solve_layered_reflection(
+    const ComplexArray1D &refractive_indices,
+    const Array1D &z_interfaces,
+    const double k0,
+    const Array1D &alpha,
+    const std::string &polarization
+) {
+    validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
+    const auto media = refractive_indices.shape(0);
+    const auto points = alpha.shape(0);
+    const auto *n = refractive_indices.data();
+    const auto *interfaces = z_interfaces.data();
+    const auto *angles = alpha.data();
+    const bool p_polarized = polarization == "p";
+    py::array_t<complex128> reflection(points);
+    auto *r = reflection.mutable_data();
+    {
+        py::gil_scoped_release release;
+        std::vector<complex128> layer_kz(media);
+        for (py::ssize_t point = 0; point < points; ++point) {
+            complex128 field, derivative;
+            r[point] = surface_reflection(n, interfaces, media, k0, angles[point],
+                                          p_polarized, layer_kz.data(), field, derivative);
+        }
+    }
+    return reflection;
+}
+
+py::tuple solve_layered_electric_field(
+    const ComplexArray1D &refractive_indices,
+    const Array1D &z_interfaces,
+    const double k0,
+    const Array1D &alpha,
+    const std::string &polarization
+) {
+    validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
+    const auto media = refractive_indices.shape(0);
+    const auto points = alpha.shape(0);
     auto kz = py::array_t<complex128>({media, points});
     auto A_plus = py::array_t<complex128>({media, points});
     auto A_minus = py::array_t<complex128>({media, points});
@@ -1154,19 +1257,9 @@ py::tuple solve_layered_electric_field(
     auto transmission = py::array_t<complex128>(points);
     auto z_reference = py::array_t<double>(media);
 
-    const auto *n_data = static_cast<const complex128 *>(n_info.ptr);
-    const auto *interface_data = static_cast<const double *>(interface_info.ptr);
-    const auto *alpha_data = static_cast<const double *>(alpha_info.ptr);
-    constexpr double half_pi = 1.570796326794896619231321691639751442;
-    for (py::ssize_t point = 0; point < points; ++point) {
-        if (!std::isfinite(alpha_data[point])
-            || alpha_data[point] <= 0.0
-            || alpha_data[point] > half_pi) {
-            throw py::value_error(
-                "alpha must contain values in (0, pi/2] radians"
-            );
-        }
-    }
+    const auto *n_data = refractive_indices.data();
+    const auto *interface_data = z_interfaces.data();
+    const auto *alpha_data = alpha.data();
     auto *kz_data = static_cast<complex128 *>(kz.request().ptr);
     auto *plus_data = static_cast<complex128 *>(A_plus.request().ptr);
     auto *minus_data = static_cast<complex128 *>(A_minus.request().ptr);
@@ -1183,60 +1276,16 @@ py::tuple solve_layered_electric_field(
     const bool p_polarized = polarization == "p";
     {
     py::gil_scoped_release release;
+    std::vector<complex128> layer_kz(media);
     std::vector<complex128> field_reference(media);
     std::vector<complex128> derivative_reference(media);
     for (py::ssize_t point = 0; point < points; ++point) {
-        const double angle = alpha_data[point];
-        const complex128 parallel_over_k0 = n_data[0] * std::cos(angle);
-        for (py::ssize_t medium = 0; medium < media; ++medium) {
-            kz_data[medium * points + point] = outgoing_layer_kz(
-                n_data[medium], parallel_over_k0, k0);
-        }
-        kz_data[point] = -k0 * n_data[0] * std::sin(angle);
-
-        const complex128 terminal_kz = kz_data[(media - 1) * points + point];
-        complex128 field_top;
-        complex128 derivative_top;
-        if (p_polarized) {
-            field_top = -terminal_kz / (n_data[media - 1] * n_data[media - 1]);
-            derivative_top = complex128(1.0, 0.0);
-        } else {
-            field_top = complex128(1.0, 0.0);
-            derivative_top = -terminal_kz;
-        }
-        for (py::ssize_t medium = media - 2; medium > 0; --medium) {
-            const double thickness = (
-                interface_data[medium - 1] - interface_data[medium]
-            );
-            propagate_optical_state(
-                field_top,
-                derivative_top,
-                n_data[medium],
-                kz_data[medium * points + point],
-                thickness,
-                p_polarized,
-                true
-            );
-        }
-
-        const complex128 incident_admittance = optical_admittance(
-            n_data[0], kz_data[point], p_polarized
+        complex128 field_top, derivative_top;
+        reflection_data[point] = surface_reflection(
+            n_data, interface_data, media, k0, alpha_data[point], p_polarized,
+            layer_kz.data(), field_top, derivative_top
         );
-        const complex128 normalization = 2.0 / (
-            field_top + derivative_top / incident_admittance
-        );
-        field_top *= normalization;
-        derivative_top *= normalization;
-        const complex128 tangential_reflection = 0.5 * (
-            field_top - derivative_top / incident_admittance
-        );
-        // The transfer state stores tangential fields.  In the right-handed
-        // Renaud p basis, an upward branch has the opposite tangential sign,
-        // so convert at the public amplitude boundary and keep the stable
-        // transfer propagation itself unchanged.
-        reflection_data[point] = p_polarized
-            ? -tangential_reflection : tangential_reflection;
-
+        const complex128 terminal_kz = layer_kz.back();
         field_reference[0] = field_top;
         derivative_reference[0] = derivative_top;
         complex128 field_at_interface = field_top;
@@ -1252,7 +1301,7 @@ py::tuple solve_layered_electric_field(
                     field_at_interface,
                     derivative_at_interface,
                     n_data[interface + 1],
-                    kz_data[(interface + 1) * points + point],
+                    layer_kz[interface + 1],
                     thickness,
                     p_polarized,
                     false
@@ -1261,7 +1310,8 @@ py::tuple solve_layered_electric_field(
         }
 
         for (py::ssize_t medium = 0; medium < media; ++medium) {
-            const complex128 medium_kz = kz_data[medium * points + point];
+            const complex128 medium_kz = layer_kz[medium];
+            kz_data[medium * points + point] = medium_kz;
             complex128 difference(0.0, 0.0);
             if (medium_kz != complex128(0.0, 0.0)) {
                 if (p_polarized) {
@@ -1449,6 +1499,8 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
     module.def("reset_form_factor_cache_stats", &reset_form_factor_cache_stats);
     module.def("set_form_factor_cache_budget", &set_form_factor_cache_budget, py::call_guard<py::gil_scoped_release>());
     module.def("form_factor_cache_expected_bytes", &form_factor_cache_expected_bytes);
+    module.def("solve_layered_reflection", &solve_layered_reflection,
+               "Return complex specular amplitudes at glancing angles in radians.");
     module.def("solve_layered_electric_field", &solve_layered_electric_field);
     module.def("sample_layered_electric_field", &sample_layered_electric_field);
     module.def(

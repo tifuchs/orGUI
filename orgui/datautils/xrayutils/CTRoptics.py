@@ -662,6 +662,34 @@ def _validated_boundaries(profile, boundaries):
     return np.ascontiguousarray(boundaries)
 
 
+def _layered_solver_inputs(profile, energy_eV, alpha, polarization, boundaries):
+    _require_native_optics()
+    profile = np.asarray(profile, dtype=np.float64)
+    if profile.ndim != 2 or profile.shape[1] != 3 or len(profile) < 2:
+        raise ValueError("profile must be an (N, 3) array with at least two rows.")
+    if not np.all(np.isfinite(profile)) or not np.all(np.diff(profile[:, 0]) > 0.0):
+        raise ValueError("profile values must be finite with increasing z.")
+    boundaries = _validated_boundaries(profile, boundaries)
+    if not np.isfinite(energy_eV) or energy_eV <= 0.0:
+        raise ValueError("energy_eV must be finite and positive.")
+    alpha_array = np.asarray(alpha, dtype=np.float64)
+    if alpha_array.size == 0 or not np.all(np.isfinite(alpha_array)):
+        raise ValueError("alpha must contain finite angle values.")
+    if np.any(alpha_array <= 0.0) or np.any(alpha_array > 0.5 * np.pi):
+        raise ValueError("alpha must contain values in (0, pi/2] radians.")
+    if polarization not in {"s", "p"}:
+        raise ValueError("polarization must be 's' or 'p'.")
+
+    wavelength = HC_KEV_ANGSTROM / (energy_eV * 1e-3)
+    k0 = 2.0 * np.pi / wavelength
+    angles = np.ascontiguousarray(np.atleast_1d(alpha_array).ravel())
+    n = np.ascontiguousarray(
+        (1.0 - profile[:, 1] - 1j * profile[:, 2])[::-1]
+    )
+    z_interfaces = np.ascontiguousarray(boundaries[::-1])
+    return n, z_interfaces, k0, angles, alpha_array.shape
+
+
 def solve_electric_field(
     profile, energy_eV, alpha, polarization="s", boundaries=None
 ):
@@ -695,32 +723,9 @@ def solve_electric_field(
         Immutable per-medium electric-field amplitudes.
     :rtype: LayeredElectricField
     """
-    _require_native_optics()
-    profile = np.asarray(profile, dtype=np.float64)
-    if profile.ndim != 2 or profile.shape[1] != 3 or len(profile) < 2:
-        raise ValueError("profile must be an (N, 3) array with at least two rows.")
-    if not np.all(np.isfinite(profile)) or not np.all(np.diff(profile[:, 0]) > 0.0):
-        raise ValueError("profile values must be finite with increasing z.")
-    boundaries = _validated_boundaries(profile, boundaries)
-    if not np.isfinite(energy_eV) or energy_eV <= 0.0:
-        raise ValueError("energy_eV must be finite and positive.")
-    alpha_array = np.asarray(alpha, dtype=np.float64)
-    scalar = alpha_array.ndim == 0
-    if alpha_array.size == 0 or not np.all(np.isfinite(alpha_array)):
-        raise ValueError("alpha must contain finite angle values.")
-    if np.any(alpha_array <= 0.0) or np.any(alpha_array > 0.5 * np.pi):
-        raise ValueError("alpha must contain values in (0, pi/2] radians.")
-    if polarization not in {"s", "p"}:
-        raise ValueError("polarization must be 's' or 'p'.")
-
-    wavelength = HC_KEV_ANGSTROM / (energy_eV * 1e-3)
-    k0 = 2.0 * np.pi / wavelength
-    angle_shape = alpha_array.shape
-    angles = np.ascontiguousarray(np.atleast_1d(alpha_array).ravel())
-    n = np.ascontiguousarray(
-        (1.0 - profile[:, 1] - 1j * profile[:, 2])[::-1]
+    n, z_interfaces, k0, angles, angle_shape = _layered_solver_inputs(
+        profile, energy_eV, alpha, polarization, boundaries
     )
-    z_interfaces = np.ascontiguousarray(boundaries[::-1])
     result = _CTRcalc_cpp.solve_layered_electric_field(
         n, z_interfaces, k0, angles, polarization
     )
@@ -734,7 +739,7 @@ def solve_electric_field(
         r_S,
         t_S,
     ) = result
-    if scalar:
+    if not angle_shape:
         kz = kz[:, 0]
         A_plus = A_plus[:, 0]
         A_minus = A_minus[:, 0]
@@ -812,14 +817,13 @@ def sample_electric_field(field, z):
 def _specular_reflection(
     profile, energy_eV, alpha, polarization, boundaries=None
 ):
-    """Return native reflection amplitudes for a one-dimensional angle array."""
-    alpha = np.asarray(alpha, dtype=np.float64)
-    if alpha.ndim != 1:
-        raise ValueError("alpha must be one-dimensional.")
-    return solve_electric_field(
-        profile,
-        energy_eV,
-        alpha,
-        polarization,
-        boundaries=boundaries,
-    ).r_S
+    """Return complex surface reflection at glancing angles in radians."""
+    n, z_interfaces, k0, angles, shape = _layered_solver_inputs(
+        profile, energy_eV, alpha, polarization, boundaries
+    )
+    reflection = _CTRcalc_cpp.solve_layered_reflection(
+        n, z_interfaces, k0, angles, polarization
+    )
+    if not shape:
+        return complex(reflection[0])
+    return _readonly_contiguous(reflection.reshape(shape))

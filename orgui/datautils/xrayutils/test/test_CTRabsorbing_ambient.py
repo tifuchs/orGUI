@@ -5,7 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from ..CTRcontinuous import solve_continuous_field, solve_tanh_field
-from ..CTRoptics import HC_KEV_ANGSTROM, solve_electric_field
+from ..CTRoptics import HC_KEV_ANGSTROM, _specular_reflection, solve_electric_field
 from .test_CTRwet_orientation_dwba import _wet_flat
 
 
@@ -44,6 +44,14 @@ def test_outgoing_root_across_total_reflection_in_absorbing_ambient(pol, beta):
     field = solve_electric_field(values, 10000.0, angles, pol, boundaries=[0.0])
     assert_allclose(-field.kz[-1] / k0, depth, rtol=2e-9)
     assert_allclose(field.r_S, r, rtol=3e-8, atol=1e-12)
+    reflected = _specular_reflection(
+        values, 10000.0, angles.reshape(2, 2), pol, boundaries=[0.0]
+    )
+    assert_allclose(reflected, r.reshape(2, 2), rtol=3e-8, atol=1e-12)
+    assert_allclose(
+        _specular_reflection(values, 10000.0, angles[0], pol, boundaries=[0.0]),
+        r[0], rtol=3e-8, atol=1e-12,
+    )
     assert depth[0].imag < 0  # decays with depth when evanescent
     assert (depth[-1] / (substrate**2 if pol == "p" else 1)).real > 0
     assert_allclose(field.A_minus[-1], 0.0, atol=1e-13)

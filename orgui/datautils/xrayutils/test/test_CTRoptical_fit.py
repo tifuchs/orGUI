@@ -214,14 +214,20 @@ def test_outer_domains_sum_intensities_and_share_identical_solver_calls(monkeypa
                 boundaries=g.common.boundaries,
             ).r_S
         )
-    solver = CTRoptics.solve_electric_field
+    solver = CTRoptics._CTRcalc_cpp.solve_layered_reflection
     calls = []
 
     def counted(*args, **kwargs):
         calls.append(1)
         return solver(*args, **kwargs)
 
-    monkeypatch.setattr(CTRoptics, "solve_electric_field", counted)
+    def forbidden(*args, **kwargs):
+        pytest.fail("An XRR proposal requested internal electric fields")
+
+    monkeypatch.setattr(CTRoptics._CTRcalc_cpp, "solve_layered_reflection", counted)
+    monkeypatch.setattr(
+        CTRoptics._CTRcalc_cpp, "solve_layered_electric_field", forbidden
+    )
     r = model.reflectivity(angles)
     assert_allclose(r, 0.2 * abs(expected[0]) ** 2 + 0.8 * abs(expected[1]) ** 2)
     assert np.max(abs(r - abs(0.2 * expected[0] + 0.8 * expected[1]) ** 2)) > 1e-5
