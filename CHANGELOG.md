@@ -10,6 +10,9 @@ Other user-visible changes:
 - Specular XRR fits can start from a frozen CTR optical profile, add a smooth
   layer or extend and densify a film, and compare the optical fit with DWBA.
   Pure XRR fits evaluate only the surface reflection amplitude for each stack.
+  XRR and DWBA slab solvers distribute incidence angles across native CPU
+  threads. Use `CTRoptics.optical_solver_workers(1)` around a fit to run it
+  serially when parallelizing over samples.
   Wet-film fits support sharp and smooth liquid references and account for
   displaced water during growth. For local incidence in absorbing media, the
   field solver now selects the inward propagating substrate wave even when

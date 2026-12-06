@@ -221,7 +221,7 @@ configure_file(
 py.extension_module(
   '_CTRcalc_cpp',
   files('orgui/datautils/xrayutils/cpp/CTRcalc_cpp.cpp'),
-  dependencies: [pybind11_dep, xxhash_dep],
+  dependencies: [pybind11_dep, xxhash_dep, dependency('threads')],
   install: true,
   subdir: 'orgui/datautils/xrayutils'
 )

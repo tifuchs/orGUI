@@ -121,4 +121,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from orgui.datautils.xrayutils.CTRoptics import optical_solver_workers
+
+    with optical_solver_workers(1):
+        main()

@@ -25,6 +25,8 @@ import psutil  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from orgui.datautils.xrayutils.CTRoptics import optical_solver_workers  # noqa: E402
+
 
 def _import(path, name):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -56,6 +58,13 @@ def _setup(request, native, ensemble=None):
     if native:
         from orgui.datautils.xrayutils import CTRdwba, CTRoptics, CTRuc
         binary = _import(native, "_CTRcalc_cpp")
+        # Saved serial extensions predate the native worker-count argument.
+        field_solver = binary.solve_layered_electric_field
+        if "workers" not in (field_solver.__doc__ or ""):
+            def serial_field(n, z, k0, angles, pol, workers=1):
+                return field_solver(n, z, k0, angles, pol)
+
+            binary.solve_layered_electric_field = serial_field
         for module in (CTRdwba, CTRoptics, CTRuc):
             module._CTRcalc_cpp = binary
 
@@ -92,6 +101,7 @@ def _proposal(model, kind, index):
     model.validate(forward_model="dwba")
 
 
+@optical_solver_workers(1)
 def _job(index):
     start = time.perf_counter()
     model = _load()
@@ -138,6 +148,7 @@ def _sample():
     return elapsed, controls
 
 
+@optical_solver_workers(1)
 def main():
     """Measure complete native calls, legal proposals and process throughput."""
     parser = argparse.ArgumentParser(description=__doc__)

@@ -364,6 +364,9 @@ def main():
         "--case", choices=["film", "cap", "combined"], default="combined"
     )
     parser.add_argument("--pairs", type=int, default=7)
+    parser.add_argument(
+        "--threads", type=int, default=1, help="Optical solver workers (0 for auto)"
+    )
     parser.add_argument("--max-l", type=float, default=0.12)
     parser.add_argument("--slice-width", type=float, default=0.5)
     parser.add_argument("--states", type=int, choices=[1, 4, 8], default=1)
@@ -389,8 +392,13 @@ def main():
     args = parser.parse_args()
     if args.pairs <= 0 or args.slice_width <= 0:
         parser.error("--pairs and --slice-width must be positive")
+    if args.threads < 0:
+        parser.error("--threads must be nonnegative")
     if args.worker:
-        print(json.dumps(_measure(args)))
+        from orgui.datautils.xrayutils.CTRoptics import optical_solver_workers
+
+        with optical_solver_workers(args.threads):
+            print(json.dumps(_measure(args)))
         return
     if args.output is None:
         parser.error("--output is required for a benchmark run")
@@ -427,6 +435,8 @@ def main():
                 "benchmarks.benchmark_optical_profile_fit",
                 "--worker",
                 worker,
+                "--threads",
+                str(args.threads),
                 "--case",
                 args.case,
                 "--max-l",
@@ -475,7 +485,7 @@ def main():
         if args.states == 1
         else "synthetic " + args.ensemble,
         slice_width=args.slice_width,
-        threads=1,
+        threads=args.threads,
         pairs=runs,
         accuracy_passed=accurate,
         speedup_ratios=ratios,

@@ -921,6 +921,14 @@ validation. Fit parameters describe excess relative to the specified
 crystalline reference. The integrated excess is available in electrons per
 square angstrom through ``fit.model.added_areal_density()``.
 
+Both the XRR reflection solver and the DWBA layered electric-field solver
+can evaluate independent incidence angles on native CPU threads. The default
+selects a worker count from the number of angles and optical media; small
+solves run serially. To limit the threads used by each solve, wrap the fit
+in ``with CTRoptics.optical_solver_workers(4):`` after importing
+``CTRoptics`` from ``orgui.datautils.xrayutils``. A limit of one is useful
+when several samples are already being fitted in parallel.
+
 For the shipped RuO2/TiO2 Poisson model and the 00L example data, the
 first measured point at L = 0.015 gives optical R = 0.99227 and full
 DWBA R = 1.02038 at the stored model settings. The example budget therefore

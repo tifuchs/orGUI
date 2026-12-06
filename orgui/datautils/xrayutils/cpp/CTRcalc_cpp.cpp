@@ -4,12 +4,14 @@
 #include <complex>
 #include <cstring>
 #include <cstdint>
+#include <future>
 #include <list>
 #include <map>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1210,12 +1212,53 @@ complex128 surface_reflection(
         ? -tangential_reflection : tangential_reflection;
 }
 
+// Divide independent angles into contiguous ranges. Each range owns its scratch
+// and writes its original output columns. No Python objects are touched here.
+template <typename SolveRange>
+void solve_optical_angles(py::ssize_t points, py::ssize_t media, int workers,
+                          const SolveRange &solve_range) {
+    if (workers < 0) {
+        throw std::invalid_argument("optical solver workers must be nonnegative");
+    }
+    static const auto hardware = std::max(1u, std::thread::hardware_concurrency());
+    py::ssize_t count = std::min<py::ssize_t>(points, hardware);
+    if (workers == 0) {
+        // Amortize thread launch over a few thousand angle-medium pairs.
+        constexpr py::ssize_t min_layer_angles_per_worker = 2048;
+        const auto grain = 1 + (min_layer_angles_per_worker - 1) / media;
+        count = std::min(count, points / grain);
+    } else {
+        count = std::min<py::ssize_t>(count, workers);
+    }
+    py::gil_scoped_release release;
+    if (count < 2) {
+        solve_range(0, points);
+        return;
+    }
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(count - 1);
+    const auto width = points / count;
+    const auto remainder = points % count;
+    py::ssize_t begin = 0;
+    for (py::ssize_t i = 0; i < count - 1; ++i) {
+        const auto end = begin + width + (i < remainder);
+        tasks.emplace_back(std::async(std::launch::async, solve_range, begin, end));
+        begin = end;
+    }
+    solve_range(begin, points);
+    // get() propagates worker errors. Async futures also join on unwinding.
+    for (auto &task : tasks) {
+        task.get();
+    }
+}
+
 py::array_t<complex128> solve_layered_reflection(
     const ComplexArray1D &refractive_indices,
     const Array1D &z_interfaces,
     const double k0,
     const Array1D &alpha,
-    const std::string &polarization
+    const std::string &polarization,
+    int workers
 ) {
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
     const auto media = refractive_indices.shape(0);
@@ -1226,15 +1269,14 @@ py::array_t<complex128> solve_layered_reflection(
     const bool p_polarized = polarization == "p";
     py::array_t<complex128> reflection(points);
     auto *r = reflection.mutable_data();
-    {
-        py::gil_scoped_release release;
+    solve_optical_angles(points, media, workers, [&](py::ssize_t begin, py::ssize_t end) {
         std::vector<complex128> layer_kz(media);
-        for (py::ssize_t point = 0; point < points; ++point) {
+        for (py::ssize_t point = begin; point < end; ++point) {
             complex128 field, derivative;
             r[point] = surface_reflection(n, interfaces, media, k0, angles[point],
                                           p_polarized, layer_kz.data(), field, derivative);
         }
-    }
+    });
     return reflection;
 }
 
@@ -1243,7 +1285,8 @@ py::tuple solve_layered_electric_field(
     const Array1D &z_interfaces,
     const double k0,
     const Array1D &alpha,
-    const std::string &polarization
+    const std::string &polarization,
+    int workers
 ) {
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
     const auto media = refractive_indices.shape(0);
@@ -1274,91 +1317,90 @@ py::tuple solve_layered_electric_field(
     }
 
     const bool p_polarized = polarization == "p";
-    {
-    py::gil_scoped_release release;
-    std::vector<complex128> layer_kz(media);
-    std::vector<complex128> field_reference(media);
-    std::vector<complex128> derivative_reference(media);
-    for (py::ssize_t point = 0; point < points; ++point) {
-        complex128 field_top, derivative_top;
-        reflection_data[point] = surface_reflection(
-            n_data, interface_data, media, k0, alpha_data[point], p_polarized,
-            layer_kz.data(), field_top, derivative_top
-        );
-        const complex128 terminal_kz = layer_kz.back();
-        field_reference[0] = field_top;
-        derivative_reference[0] = derivative_top;
-        complex128 field_at_interface = field_top;
-        complex128 derivative_at_interface = derivative_top;
-        for (py::ssize_t interface = 0; interface < media - 1; ++interface) {
-            field_reference[interface + 1] = field_at_interface;
-            derivative_reference[interface + 1] = derivative_at_interface;
-            if (interface + 1 < media - 1) {
-                const double thickness = (
-                    interface_data[interface] - interface_data[interface + 1]
-                );
-                propagate_optical_state(
-                    field_at_interface,
-                    derivative_at_interface,
-                    n_data[interface + 1],
-                    layer_kz[interface + 1],
-                    thickness,
-                    p_polarized,
-                    false
-                );
-            }
-        }
-
-        for (py::ssize_t medium = 0; medium < media; ++medium) {
-            const complex128 medium_kz = layer_kz[medium];
-            kz_data[medium * points + point] = medium_kz;
-            complex128 difference(0.0, 0.0);
-            if (medium_kz != complex128(0.0, 0.0)) {
-                if (p_polarized) {
-                    difference = (
-                        derivative_reference[medium] * (-medium_kz)
-                        / (n_data[medium] * n_data[medium])
+    solve_optical_angles(points, media, workers, [&](py::ssize_t begin, py::ssize_t end) {
+        std::vector<complex128> layer_kz(media);
+        std::vector<complex128> field_reference(media);
+        std::vector<complex128> derivative_reference(media);
+        for (py::ssize_t point = begin; point < end; ++point) {
+            complex128 field_top, derivative_top;
+            reflection_data[point] = surface_reflection(
+                n_data, interface_data, media, k0, alpha_data[point], p_polarized,
+                layer_kz.data(), field_top, derivative_top
+            );
+            const complex128 terminal_kz = layer_kz.back();
+            field_reference[0] = field_top;
+            derivative_reference[0] = derivative_top;
+            complex128 field_at_interface = field_top;
+            complex128 derivative_at_interface = derivative_top;
+            for (py::ssize_t interface = 0; interface < media - 1; ++interface) {
+                field_reference[interface + 1] = field_at_interface;
+                derivative_reference[interface + 1] = derivative_at_interface;
+                if (interface + 1 < media - 1) {
+                    const double thickness = (
+                        interface_data[interface] - interface_data[interface + 1]
                     );
-                } else {
-                    difference = derivative_reference[medium] / (-medium_kz);
+                    propagate_optical_state(
+                        field_at_interface,
+                        derivative_at_interface,
+                        n_data[interface + 1],
+                        layer_kz[interface + 1],
+                        thickness,
+                        p_polarized,
+                        false
+                    );
                 }
             }
-            const complex128 plus = 0.5 * (
-                field_reference[medium] + difference
-            );
-            const complex128 tangential_minus = 0.5 * (
-                field_reference[medium] - difference
-            );
-            const complex128 minus = p_polarized
-                ? -tangential_minus : tangential_minus;
-            plus_data[medium * points + point] = plus;
-            minus_data[medium * points + point] = minus;
-            if (medium_kz != complex128(0.0, 0.0)) {
-                plus_over_data[medium * points + point] = plus / medium_kz;
-                minus_over_data[medium * points + point] = minus / medium_kz;
-            } else {
-                plus_over_data[medium * points + point] = complex128(0.0, 0.0);
-                minus_over_data[medium * points + point] = complex128(0.0, 0.0);
+
+            for (py::ssize_t medium = 0; medium < media; ++medium) {
+                const complex128 medium_kz = layer_kz[medium];
+                kz_data[medium * points + point] = medium_kz;
+                complex128 difference(0.0, 0.0);
+                if (medium_kz != complex128(0.0, 0.0)) {
+                    if (p_polarized) {
+                        difference = (
+                            derivative_reference[medium] * (-medium_kz)
+                            / (n_data[medium] * n_data[medium])
+                        );
+                    } else {
+                        difference = derivative_reference[medium] / (-medium_kz);
+                    }
+                }
+                const complex128 plus = 0.5 * (
+                    field_reference[medium] + difference
+                );
+                const complex128 tangential_minus = 0.5 * (
+                    field_reference[medium] - difference
+                );
+                const complex128 minus = p_polarized
+                    ? -tangential_minus : tangential_minus;
+                plus_data[medium * points + point] = plus;
+                minus_data[medium * points + point] = minus;
+                if (medium_kz != complex128(0.0, 0.0)) {
+                    plus_over_data[medium * points + point] = plus / medium_kz;
+                    minus_over_data[medium * points + point] = minus / medium_kz;
+                } else {
+                    plus_over_data[medium * points + point] = complex128(0.0, 0.0);
+                    minus_over_data[medium * points + point] = complex128(0.0, 0.0);
+                }
             }
+            plus_data[point] = complex128(1.0, 0.0);
+            minus_data[point] = reflection_data[point];
+            plus_data[(media - 1) * points + point] = field_reference[media - 1];
+            minus_data[(media - 1) * points + point] = complex128(0.0, 0.0);
+            if (terminal_kz != complex128(0.0, 0.0)) {
+                plus_over_data[(media - 1) * points + point] = (
+                    field_reference[media - 1] / terminal_kz
+                );
+            } else if (p_polarized) {
+                plus_over_data[(media - 1) * points + point] = (
+                    -derivative_reference[media - 1]
+                    / (n_data[media - 1] * n_data[media - 1])
+                );
+            }
+            minus_over_data[(media - 1) * points + point] = complex128(0.0, 0.0);
+            transmission_data[point] = field_reference[media - 1];
         }
-        plus_data[point] = complex128(1.0, 0.0);
-        minus_data[point] = reflection_data[point];
-        plus_data[(media - 1) * points + point] = field_reference[media - 1];
-        minus_data[(media - 1) * points + point] = complex128(0.0, 0.0);
-        if (terminal_kz != complex128(0.0, 0.0)) {
-            plus_over_data[(media - 1) * points + point] = (
-                field_reference[media - 1] / terminal_kz
-            );
-        } else if (p_polarized) {
-            plus_over_data[(media - 1) * points + point] = (
-                -derivative_reference[media - 1]
-                / (n_data[media - 1] * n_data[media - 1])
-            );
-        }
-        minus_over_data[(media - 1) * points + point] = complex128(0.0, 0.0);
-        transmission_data[point] = field_reference[media - 1];
-    }
-    }
+    });
     return py::make_tuple(
         kz,
         A_plus,
@@ -1500,8 +1542,12 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
     module.def("set_form_factor_cache_budget", &set_form_factor_cache_budget, py::call_guard<py::gil_scoped_release>());
     module.def("form_factor_cache_expected_bytes", &form_factor_cache_expected_bytes);
     module.def("solve_layered_reflection", &solve_layered_reflection,
+               py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
+               py::arg("alpha"), py::arg("polarization"), py::arg("workers") = 0,
                "Return complex specular amplitudes at glancing angles in radians.");
-    module.def("solve_layered_electric_field", &solve_layered_electric_field);
+    module.def("solve_layered_electric_field", &solve_layered_electric_field,
+               py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
+               py::arg("alpha"), py::arg("polarization"), py::arg("workers") = 0);
     module.def("sample_layered_electric_field", &sample_layered_electric_field);
     module.def(
         "homogeneous_bulk_optical_constants",
