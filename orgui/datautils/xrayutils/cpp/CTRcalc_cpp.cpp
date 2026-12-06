@@ -4,7 +4,6 @@
 #include <complex>
 #include <cstring>
 #include <cstdint>
-#include <future>
 #include <list>
 #include <map>
 #include <limits>
@@ -12,7 +11,6 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -21,6 +19,8 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+
+#include "CTRthreads.hpp"
 
 namespace py = pybind11;
 
@@ -430,6 +430,23 @@ std::unique_ptr<Matrix3[]> effective_domain_matrices(const Inputs &inputs) {
     );
 }
 
+// Each output point owns its amplitude sum, including the order of all atom
+// and coherent-domain contributions. Amortize automatic thread launches over
+// several thousand such contributions, including for small unit cells.
+template <class CalculatePoint>
+void for_kinematic_points(py::ssize_t points, py::ssize_t atoms,
+                          py::ssize_t domains, int threads,
+                          const CalculatePoint &calculate_point) {
+    constexpr py::ssize_t min_contributions = 4096;
+    const auto grain = 1 + (min_contributions - 1)
+        / std::max<py::ssize_t>(1, atoms) / std::max<py::ssize_t>(1, domains);
+    for_ctr_points(points, threads, grain, [&](py::ssize_t begin, py::ssize_t end) {
+        for (auto p = begin; p < end; ++p) {
+            calculate_point(p);
+        }
+    });
+}
+
 py::array_t<complex128> unitcell_core(
     const Array1D &h,
     const Array1D &k,
@@ -479,8 +496,10 @@ py::array_t<complex128> unitcell_core(
     constexpr double two_pi = 2.0 * pi;
     constexpr double dw_denominator = 16.0 * pi * pi;
 
+    const int threads = resolve_ctr_threads();
     py::gil_scoped_release release;
-    for (py::ssize_t p = 0; p < inputs.h.shape[0]; ++p) {
+    for_kinematic_points(inputs.h.shape[0], inputs.basis.shape[0],
+                         inputs.coherent_domain_matrix.shape[0], threads, [&](py::ssize_t p) {
         double hh = h_data[p];
         double kk = k_data[p];
         double ll = l_data[p];
@@ -593,7 +612,7 @@ py::array_t<complex128> unitcell_core(
             amplitude_imag = divided_imag;
         }
         out[p] = complex128{amplitude_real, amplitude_imag};
-    }
+    });
     return result;
 }
 
@@ -777,6 +796,7 @@ py::array_t<complex128> unitcell_F_uc(
     constexpr double pi = 3.141592653589793238462643383279502884;
     constexpr double two_pi = 2.0 * pi;
     constexpr double dw_denominator = 16.0 * pi * pi;
+    const int threads = resolve_ctr_threads();
     py::gil_scoped_release release;
 
     // These snapshots are deliberately made before hashing: exact numerical
@@ -830,7 +850,7 @@ py::array_t<complex128> unitcell_F_uc(
         factors.push_back(std::move(values));
     }
 
-    for (py::ssize_t p = 0; p < n_points; ++p) {
+    for_kinematic_points(n_points, n_atoms, n_domains, threads, [&](py::ssize_t p) {
         double amplitude_real = 0.0;
         double amplitude_imag = 0.0;
         for (std::size_t g = 0; g < species.size(); ++g) {
@@ -858,7 +878,7 @@ py::array_t<complex128> unitcell_F_uc(
             }
         }
         out[p] = complex128{amplitude_real, amplitude_imag};
-    }
+    });
     return result;
 }
 
@@ -1214,56 +1234,16 @@ complex128 surface_reflection(
         ? -tangential_reflection : tangential_reflection;
 }
 
-// Resolve once on the calling Python thread, before releasing the GIL.
-// Each threaded CTR kernel can then choose its own partition and grain size.
-int resolve_ctr_threads(std::optional<int> requested = std::nullopt) {
-    if (!requested) {
-        return py::module_::import("orgui.datautils.xrayutils._CTRthreads")
-            .attr("get_ctr_threads")().cast<int>();
-    }
-    if (*requested < 0) {
-        throw std::invalid_argument("CTR threads must be nonnegative");
-    }
-    return *requested;
-}
-
-// Divide independent angles into contiguous ranges. Each range owns its scratch
-// and writes its original output columns. No Python objects are touched here.
 template <typename SolveRange>
 void solve_optical_angles(py::ssize_t points, py::ssize_t media,
                           std::optional<int> requested_threads,
                           const SolveRange &solve_range) {
     const int threads = resolve_ctr_threads(requested_threads);
-    static const auto hardware = std::max(1u, std::thread::hardware_concurrency());
-    py::ssize_t count = std::min<py::ssize_t>(points, hardware);
-    if (threads == 0) {
-        // Amortize thread launch over a few thousand angle-medium pairs.
-        constexpr py::ssize_t min_layer_angles_per_thread = 2048;
-        const auto grain = 1 + (min_layer_angles_per_thread - 1) / media;
-        count = std::min(count, points / grain);
-    } else {
-        count = std::min<py::ssize_t>(count, threads);
-    }
+    // Amortize thread launch over a few thousand angle-medium pairs.
+    constexpr py::ssize_t min_layer_angles_per_thread = 2048;
+    const auto grain = threads == 0 ? 1 + (min_layer_angles_per_thread - 1) / media : 1;
     py::gil_scoped_release release;
-    if (count < 2) {
-        solve_range(0, points);
-        return;
-    }
-    std::vector<std::future<void>> tasks;
-    tasks.reserve(count - 1);
-    const auto width = points / count;
-    const auto remainder = points % count;
-    py::ssize_t begin = 0;
-    for (py::ssize_t i = 0; i < count - 1; ++i) {
-        const auto end = begin + width + (i < remainder);
-        tasks.emplace_back(std::async(std::launch::async, solve_range, begin, end));
-        begin = end;
-    }
-    solve_range(begin, points);
-    // get() propagates thread errors. Async futures also join on unwinding.
-    for (auto &task : tasks) {
-        task.get();
-    }
+    for_ctr_points(points, threads, grain, solve_range);
 }
 
 py::array_t<complex128> solve_layered_reflection(

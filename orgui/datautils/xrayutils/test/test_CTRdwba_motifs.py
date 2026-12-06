@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from .. import CTRuc
+from .. import CTRuc, ctr_threads
 from .test_CTRdwba import _synthetic_record_call
 from .test_CTRincoherent_dwba import _hkl, _model
 
@@ -72,10 +72,11 @@ def test_motif_keys_keep_records_and_near_equal_scattering_states():
     assert CTRuc._CTRcalc_cpp._dwba_motif_work()["motifs"] == 5
 
 
-def test_repeated_coordinates_reuse_lateral_work():
+@pytest.mark.parametrize("threads", [1, 3])
+def test_repeated_coordinates_reuse_lateral_work(threads):
     """Identical in-plane momenta require just one set of lateral exponentials."""
     crystal = _model().coherent_model
-    with crystal.dwba.batch():
+    with ctr_threads(threads), crystal.dwba.batch():
         crystal.dwba.evaluate(1., 0., .45)
         single = CTRuc._CTRcalc_cpp._dwba_motif_work()
         crystal.dwba.evaluate(1., 0., np.full(32, .45))

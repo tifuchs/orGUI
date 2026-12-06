@@ -921,9 +921,22 @@ validation. Fit parameters describe excess relative to the specified
 crystalline reference. The integrated excess is available in electrons per
 square angstrom through ``fit.model.added_areal_density()``.
 
-The XRR reflection solver and the DWBA layered electric-field solver both
-run serially by default. To evaluate independent incidence angles in
-parallel, set a process-wide thread limit or override it for a single fit.
+For the shipped RuO2/TiO2 Poisson model and the 00L example data, the
+first measured point at L = 0.015 gives optical R = 0.99227 and full
+DWBA R = 1.02038 at the stored model settings. The example budget therefore
+accepts no interval starting at that point. Apply the check to the actual
+CTR fit, uncertainty and measured range for the sample.
+
+.. _ctr-native-threads:
+
+Native CTR threads
+~~~~~~~~~~~~~~~~~~
+
+The native kinematic structure factors, layered DWBA record amplitudes,
+and XRR and DWBA slab solvers run serially by default. Set a process-wide
+thread limit or override it for one fit to evaluate independent scan
+points in parallel. Ordinary and prepared layered DWBA evaluations use
+the same setting. Continuous-reference water uses a separate evaluator.
 
 .. code-block:: python
 
@@ -938,16 +951,10 @@ parallel, set a process-wide thread limit or override it for a single fit.
 The innermost context takes priority over the process default, which takes
 priority over the ``ORGUI_CTR_THREADS`` environment variable. With all three
 unset, the limit is 1. An explicit 0 lets the solver choose a thread count
-from the number of angles, optical media, and available hardware threads.
+from the scan size, work per point, and available hardware threads.
 ``set_default_ctr_threads(None)`` restores the environment default. Nested
 contexts restore the enclosing setting, including on exceptions. To configure
 spawned processes, set the environment variable before launching them.
-
-For the shipped RuO2/TiO2 Poisson model and the 00L example data, the
-first measured point at L = 0.015 gives optical R = 0.99227 and full
-DWBA R = 1.02038 at the stored model settings. The example budget therefore
-accepts no interval starting at that point. Apply the check to the actual
-CTR fit, uncertainty and measured range for the sample.
 
 Water above a film
 ~~~~~~~~~~~~~~~~~~

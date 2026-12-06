@@ -1,0 +1,79 @@
+"""Thread-policy and amplitude parity for native kinematic CTR calculations."""
+
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+from .. import CTRuc, ctr_threads
+from .._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
+from .test_CTRdomain_integration import _wrapper
+
+
+pytestmark = pytest.mark.skipif(
+    not HAS_CPP_ACCEL, reason="Native CTR extension required"
+)
+
+
+def _kernel_args(name, count):
+    rng = np.random.default_rng(9241)
+    hkl = tuple(rng.uniform(-1.2, 1.5, (3, count)))
+    basis = rng.uniform(0.1, 0.9, (24, 7))
+    species = rng.uniform(0.2, 1.0, (3, 13))
+    form_factors = species[np.arange(len(basis)) % len(species)]
+    reference = np.array([[1., 0.1, 0.], [0., 1., 0.], [0., -0.2, 1.]])
+    bulk_axes = np.diag([1.1, 0.97, 1.04])
+    domains = np.array([
+        np.column_stack((np.eye(3), np.zeros(3))),
+        np.column_stack((np.diag([-1., -1., 1.]), [0.1, 0.04, 0.3])),
+    ])
+    attenuation = () if name == "unitcell_F_uc" else (0.03,)
+    return (*hkl, *attenuation, basis, form_factors, reference, bulk_axes,
+            np.eye(3), np.eye(3), domains, np.array([0.3, 0.7]), 1.)
+
+
+@pytest.mark.parametrize("name", [
+    "unitcell_F_uc", "unitcell_F_bulk", "unitcell_F_uc_bulk",
+    "unitcell_F_uc_bulk_direct",
+])
+@pytest.mark.parametrize("count", [0, 1, 517])
+def test_point_partition_preserves_kinematic_amplitude(name, count):
+    kernel = getattr(_CTRcalc_cpp, name)
+    args = _kernel_args(name, count)
+
+    def calculate(limit):
+        with ctr_threads(limit):
+            return kernel(*args)
+
+    serial = calculate(1)
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        for result in callers.map(calculate, (0, 3)):
+            np.testing.assert_array_equal(result, serial)
+
+
+def test_kinematic_threads_reuse_full_grid_form_factors():
+    args = _kernel_args("unitcell_F_uc", 513)
+    with ctr_threads(1):
+        _CTRcalc_cpp.unitcell_F_uc(*args)
+    before = CTRuc.form_factor_cache_stats()
+    with ctr_threads(3):
+        _CTRcalc_cpp.unitcell_F_uc(*args)
+    after = CTRuc.form_factor_cache_stats()
+    assert after["hits"] - before["hits"] == 3
+    assert after["misses"] == before["misses"]
+
+
+def test_incoherent_kinematic_fit_resolves_thread_policy(monkeypatch):
+    monkeypatch.setattr(CTRuc, "CTR_ACCEL_BACKEND", "cpp")
+    model = _wrapper(0.37)
+    ell = np.linspace(0.11, 2.79, 67)
+    hkl = np.resize([1., -2.], len(ell)), np.resize([-1., 1., 0.], len(ell)), ell
+    with ctr_threads(1):
+        expected = model.F2(*hkl)
+    # A valid context must take precedence even for nested bulk and film calls.
+    monkeypatch.setenv("ORGUI_CTR_THREADS", "invalid")
+    with ctr_threads(3):
+        np.testing.assert_array_equal(model.F2(*hkl), expected)
+    monkeypatch.setattr("orgui.datautils.xrayutils._CTRthreads._default_threads", None)
+    with pytest.raises(ValueError, match="ORGUI_CTR_THREADS"):
+        model.F2(*hkl)

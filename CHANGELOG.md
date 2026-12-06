@@ -10,6 +10,7 @@ Other user-visible changes:
 - Specular XRR fits can start from a frozen CTR optical profile, add a smooth
   layer or extend and densify a film, and compare the optical fit with DWBA.
   Pure XRR fits evaluate only the surface reflection amplitude for each stack.
+  The native kinematic structure factors, layered DWBA scattering, and
   XRR and DWBA slab solvers run serially by default. Use
   `with ctr_threads(n):` to set a limit for one fit. Use
   `set_default_ctr_threads(n)` or `ORGUI_CTR_THREADS` for a process default.

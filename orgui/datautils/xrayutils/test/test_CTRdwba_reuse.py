@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from .. import CTRuc
+from .. import CTRuc, ctr_threads
 from .test_CTRdwba import _synthetic_record_call
 from .test_CTRincoherent_dwba import _hkl, _model
 
@@ -32,6 +32,55 @@ def native_arguments(monkeypatch):
     args[35:39] = [np.array([[.2, .1, -.3]]), np.array([0], dtype=np.int64),
                    np.array([.9]), np.array([-.1])]
     return native, args
+
+
+def _repeat_points(args, count):
+    for index in (0, 1, 3, 4, 18, 19, 20, 21):
+        args[index] = np.repeat(args[index], count, axis=0)
+
+
+@pytest.mark.parametrize("threads", [0, 3])
+def test_records_threading_preserves_cache_and_amplitudes(native_arguments, threads):
+    native, args = native_arguments
+    _repeat_points(args, 35)
+    # Mix rod runs, revisits and specular flags across uneven range boundaries.
+    args[0][:, 0] = np.repeat([.24, .31, .24, -.18, .06], 7)
+    args[1][::3] = 0
+    for cache_enabled in (False, True):
+        def evaluate(limit):
+            cache = CTRuc._CTRcalc_cpp._DWBAFiniteCache() if cache_enabled else None
+            with ctr_threads(limit):
+                cold = native(*args, cache)
+                warm = native(*args, cache)
+            return cold, warm, CTRuc._CTRcalc_cpp._dwba_motif_work()
+
+        expected_cold, expected_warm, serial_work = evaluate(1)
+        actual_cold, actual_warm, work = evaluate(threads)
+        assert_array_equal(actual_cold, expected_cold)
+        assert_array_equal(actual_warm, expected_warm)
+        assert work["finite_cache_hits"] == int(cache_enabled)
+        for key in ("instances", "motifs", "normal_exponentials", "motif_channels"):
+            assert work[key] == serial_work[key]
+
+
+def test_worker_bragg_pole_preserves_cache(native_arguments):
+    native, args = native_arguments
+    _repeat_points(args, 19)
+    args[1][:] = 0
+    args[5][1, 0] = args[10][1, 0] = -1
+    args[39] = np.array([1., 0., 1.])
+    cache = CTRuc._CTRcalc_cpp._DWBAFiniteCache()
+    with ctr_threads(3):
+        expected = native(*args, cache)
+        # Q_parallel . c_parallel + Qz * cz = -2 + 2 at one point.
+        previous = args[0][2, 0]
+        args[0][2, 0] = -2.
+        with pytest.raises(ValueError, match="exact Bragg pole"):
+            native(*args, cache)
+        args[0][2, 0] = previous
+        actual = native(*args, cache)
+        assert CTRuc._CTRcalc_cpp._dwba_motif_work()["finite_cache_hits"] == 1
+        assert_array_equal(actual, expected)
 
 
 def test_native_reuses_finite_work_across_channels_and_damping(native_arguments):
@@ -93,8 +142,7 @@ def test_dense_scan_bypasses_retention_without_dropping_points(native_arguments)
     """The dense kernel evaluates all points, including beyond the cache cutoff."""
     native, args = native_arguments
     cache = CTRuc._CTRcalc_cpp._DWBAFiniteCache()
-    for index in (0, 1, 3, 4, 18, 19, 20, 21):
-        args[index] = np.repeat(args[index], 129, axis=0)
+    _repeat_points(args, 129)
     expected = native(*args)
     actual = native(*args, cache)
     assert actual[0].shape == (2, 129)
@@ -167,10 +215,13 @@ def test_extreme_range_falls_back_to_scaled_sum(
     args[31][:, 2] = depth
     for index in (35, 36, 37, 38):
         args[index] = args[index][:0]
-    expected = native(*args)
+    _repeat_points(args, 17)
+    with ctr_threads(1):
+        expected = native(*args)
     assert np.all(np.isfinite(expected))
     cache = CTRuc._CTRcalc_cpp._DWBAFiniteCache()
-    actual = native(*args, cache)
+    with ctr_threads(3):
+        actual = native(*args, cache)
     assert_allclose(actual, expected, rtol=1e-13, atol=0.)
     assert CTRuc._CTRcalc_cpp._dwba_motif_work()["finite_cache_bytes"] == 0
 

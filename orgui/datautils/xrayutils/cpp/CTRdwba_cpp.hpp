@@ -281,6 +281,7 @@ py::array_t<complex128> unitcell_F_DWBA_bulk(
         k0 * k0 / (2.0 * pi * classical_electron_radius)
     ) * (complex128(1.0, 0.0) - reference_n_data[media - 1]);
 
+    const int threads = resolve_ctr_threads();
     {
     py::gil_scoped_release release;
     const auto geometry_index = [points](
@@ -521,139 +522,145 @@ py::array_t<complex128> unitcell_F_DWBA_bulk(
         }
     }
 
-    for (py::ssize_t point = 0; point < points; ++point) {
-        const double Qx = Q_data[point * 2];
-        const double Qy = Q_data[point * 2 + 1];
-        const double Q_parallel_squared = Qx * Qx + Qy * Qy;
-        complex128 total(0.0, 0.0);
+    // Amortize automatic thread launches over atom-domain terms in the four
+    // channels. The complete amplitude for each point stays on one thread.
+    const auto min_points = 1 + 1023 / std::max<py::ssize_t>(1, atoms)
+                                     / std::max<py::ssize_t>(1, domains);
+    for_ctr_points(points, threads, min_points, [&](py::ssize_t begin, py::ssize_t end) {
+        for (py::ssize_t point = begin; point < end; ++point) {
+            const double Qx = Q_data[point * 2];
+            const double Qy = Q_data[point * 2 + 1];
+            const double Q_parallel_squared = Qx * Qx + Qy * Qy;
+            complex128 total(0.0, 0.0);
 
-        for (int channel = 0; channel < 4; ++channel) {
-            complex128 finite_atoms(0.0, 0.0);
-            complex128 bulk_atoms(0.0, 0.0);
-            for (py::ssize_t atom = 0; atom < atoms; ++atom) {
-                const auto medium = static_cast<py::ssize_t>(medium_data[atom]);
-                const auto index = geometry_index(medium, channel, point);
-                const complex128 coefficient = channel_coefficient[index];
-                if (coefficient == complex128(0.0, 0.0)) {
-                    continue;
-                }
-                const complex128 Qz = channel_Qz[index];
-                const auto &cached = *groups[
-                    atom_group[static_cast<std::size_t>(atom)]
-                ].factors[channel];
-                complex128 atomic_factor(
-                    cached[2 * point], cached[2 * point + 1]
-                );
-                atomic_factor *= std::exp(
-                    -(
-                        get2(basis_data, basis_info, atom, 4)
-                        * Q_parallel_squared
-                        + get2(basis_data, basis_info, atom, 5) * Qz * Qz
-                    ) / dw_denominator
-                );
-                atomic_factor *= get2(basis_data, basis_info, atom, 6);
+            for (int channel = 0; channel < 4; ++channel) {
+                complex128 finite_atoms(0.0, 0.0);
+                complex128 bulk_atoms(0.0, 0.0);
+                for (py::ssize_t atom = 0; atom < atoms; ++atom) {
+                    const auto medium = static_cast<py::ssize_t>(medium_data[atom]);
+                    const auto index = geometry_index(medium, channel, point);
+                    const complex128 coefficient = channel_coefficient[index];
+                    if (coefficient == complex128(0.0, 0.0)) {
+                        continue;
+                    }
+                    const complex128 Qz = channel_Qz[index];
+                    const auto &cached = *groups[
+                        atom_group[static_cast<std::size_t>(atom)]
+                    ].factors[channel];
+                    complex128 atomic_factor(
+                        cached[2 * point], cached[2 * point + 1]
+                    );
+                    atomic_factor *= std::exp(
+                        -(
+                            get2(basis_data, basis_info, atom, 4)
+                            * Q_parallel_squared
+                            + get2(basis_data, basis_info, atom, 5) * Qz * Qz
+                        ) / dw_denominator
+                    );
+                    atomic_factor *= get2(basis_data, basis_info, atom, 6);
 
-                complex128 domain_sum(0.0, 0.0);
-                if (apply_empirical_attenuation && medium == media - 1) {
-                    for (py::ssize_t domain = 0; domain < domains; ++domain) {
-                        const auto domain_offset = static_cast<std::size_t>(
-                            atom * domains + domain
-                        );
-                        const auto position_offset = 3 * domain_offset;
-                        domain_sum += attenuated_domain_weights[domain_offset]
-                            * std::exp(
+                    complex128 domain_sum(0.0, 0.0);
+                    if (apply_empirical_attenuation && medium == media - 1) {
+                        for (py::ssize_t domain = 0; domain < domains; ++domain) {
+                            const auto domain_offset = static_cast<std::size_t>(
+                                atom * domains + domain
+                            );
+                            const auto position_offset = 3 * domain_offset;
+                            domain_sum += attenuated_domain_weights[domain_offset]
+                                * std::exp(
+                                    complex128(0.0, 1.0) * (
+                                        Qx * atom_positions[position_offset]
+                                        + Qy * atom_positions[position_offset + 1]
+                                        + Qz * atom_positions[position_offset + 2]
+                                    )
+                                );
+                        }
+                    } else {
+                        for (py::ssize_t domain = 0; domain < domains; ++domain) {
+                            const auto position_offset = static_cast<std::size_t>(
+                                (atom * domains + domain) * 3
+                            );
+                            domain_sum += occupancy_data[domain] * std::exp(
                                 complex128(0.0, 1.0) * (
                                     Qx * atom_positions[position_offset]
                                     + Qy * atom_positions[position_offset + 1]
                                     + Qz * atom_positions[position_offset + 2]
                                 )
                             );
+                        }
                     }
-                } else {
-                    for (py::ssize_t domain = 0; domain < domains; ++domain) {
-                        const auto position_offset = static_cast<std::size_t>(
-                            (atom * domains + domain) * 3
-                        );
-                        domain_sum += occupancy_data[domain] * std::exp(
-                            complex128(0.0, 1.0) * (
-                                Qx * atom_positions[position_offset]
-                                + Qy * atom_positions[position_offset + 1]
-                                + Qz * atom_positions[position_offset + 2]
-                            )
-                        );
-                    }
-                }
-                const complex128 contribution = (
-                    coefficient * atomic_factor * domain_sum
-                );
-                if (semi_infinite && medium == media - 1) {
-                    bulk_atoms += contribution;
-                } else {
-                    finite_atoms += contribution;
-                }
-            }
-            if (semi_infinite) {
-                const py::ssize_t terminal_incident_offset =
-                    (media - 1) * incident_fields + field_i_index_data[point];
-                const py::ssize_t terminal_exit_offset =
-                    (media - 1) * exit_fields + field_f_index_data[point];
-                const complex128 Qz = -(
-                    static_cast<double>(sigma_i[channel])
-                    * kzi_data[terminal_incident_offset]
-                    + static_cast<double>(sigma_f[channel])
-                    * kzf_data[terminal_exit_offset]
-                );
-                const complex128 repeat_phase = (
-                    Qx * c_vector[0] + Qy * c_vector[1] + Qz * c_vector[2]
-                );
-                const complex128 denominator = -complex_expm1(
-                    -complex128(0.0, 1.0) * repeat_phase - attenuation
-                );
-                if (specular_data[point] != 0 && channel == 0) {
-                    const auto terminal_index = geometry_index(
-                        media - 1, channel, point
+                    const complex128 contribution = (
+                        coefficient * atomic_factor * domain_sum
                     );
-                    const complex128 mean_decay = (
-                        complex128(0.0, 1.0) * Qz
-                        + attenuation / c_vector[2]
-                    );
-                    complex128 mean_depth;
-                    if (mean_decay == complex128(0.0, 0.0)) {
-                        mean_depth = c_vector[2];
+                    if (semi_infinite && medium == media - 1) {
+                        bulk_atoms += contribution;
                     } else {
-                        mean_depth = -complex_expm1(
-                            -mean_decay * c_vector[2]
-                        ) / mean_decay;
+                        finite_atoms += contribution;
                     }
-                    const double bulk_top = zrefi_data[media - 1];
-                    const complex128 boundary_phase = std::exp(
-                        complex128(0.0, 1.0) * Qz * bulk_top
-                    );
-                    bulk_atoms -= (
-                        channel_coefficient[terminal_index]
-                        * boundary_phase
-                        * bulk_uc_area
-                        * bulk_scattering_density
-                        * mean_depth
-                    );
                 }
-                if (bulk_atoms != complex128(0.0, 0.0)) {
-                    const double pole_tolerance = 16.0
-                        * std::numeric_limits<double>::epsilon()
-                        * (1.0 + std::abs(repeat_phase));
-                    if (attenuation == 0.0
-                        && std::abs(denominator) <= pole_tolerance) {
-                        throw std::domain_error(
-                            "zero-attenuation semi-infinite bulk has an exact Bragg pole"
+                if (semi_infinite) {
+                    const py::ssize_t terminal_incident_offset =
+                        (media - 1) * incident_fields + field_i_index_data[point];
+                    const py::ssize_t terminal_exit_offset =
+                        (media - 1) * exit_fields + field_f_index_data[point];
+                    const complex128 Qz = -(
+                        static_cast<double>(sigma_i[channel])
+                        * kzi_data[terminal_incident_offset]
+                        + static_cast<double>(sigma_f[channel])
+                        * kzf_data[terminal_exit_offset]
+                    );
+                    const complex128 repeat_phase = (
+                        Qx * c_vector[0] + Qy * c_vector[1] + Qz * c_vector[2]
+                    );
+                    const complex128 denominator = -complex_expm1(
+                        -complex128(0.0, 1.0) * repeat_phase - attenuation
+                    );
+                    if (specular_data[point] != 0 && channel == 0) {
+                        const auto terminal_index = geometry_index(
+                            media - 1, channel, point
+                        );
+                        const complex128 mean_decay = (
+                            complex128(0.0, 1.0) * Qz
+                            + attenuation / c_vector[2]
+                        );
+                        complex128 mean_depth;
+                        if (mean_decay == complex128(0.0, 0.0)) {
+                            mean_depth = c_vector[2];
+                        } else {
+                            mean_depth = -complex_expm1(
+                                -mean_decay * c_vector[2]
+                            ) / mean_decay;
+                        }
+                        const double bulk_top = zrefi_data[media - 1];
+                        const complex128 boundary_phase = std::exp(
+                            complex128(0.0, 1.0) * Qz * bulk_top
+                        );
+                        bulk_atoms -= (
+                            channel_coefficient[terminal_index]
+                            * boundary_phase
+                            * bulk_uc_area
+                            * bulk_scattering_density
+                            * mean_depth
                         );
                     }
-                    bulk_atoms /= denominator;
+                    if (bulk_atoms != complex128(0.0, 0.0)) {
+                        const double pole_tolerance = 16.0
+                            * std::numeric_limits<double>::epsilon()
+                            * (1.0 + std::abs(repeat_phase));
+                        if (attenuation == 0.0
+                            && std::abs(denominator) <= pole_tolerance) {
+                            throw std::domain_error(
+                                "zero-attenuation semi-infinite bulk has an exact Bragg pole"
+                            );
+                        }
+                        bulk_atoms /= denominator;
+                    }
                 }
+                total += finite_atoms + bulk_atoms;
             }
-            total += finite_atoms + bulk_atoms;
+            out[point] = total;
         }
-        out[point] = total;
-    }
+    });
     }
     return result;
 }
@@ -708,6 +715,7 @@ py::tuple unitcell_F_DWBA_records(
     const Array1D &bulk_repeat,
     DWBAFiniteCache *finite_cache = nullptr
 ) {
+    const int threads = resolve_ctr_threads();
     // Keep dense single-channel scans on the branch-free instantiation. The
     // bounded batch cache targets small multi-channel/domain scan blocks.
     if (finite_cache && Q_parallel.ndim() == 2 && Q_parallel.shape(0) <= 128) {
@@ -722,7 +730,7 @@ py::tuple unitcell_F_DWBA_records(
         attenuation, basis, f_factors, finite_positions,
         finite_atom_index, finite_record_index, finite_weight, bulk_positions,
         bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat,
-        finite_cache);
+        threads, finite_cache);
     }
     return unitcell_F_DWBA_records_uncached(
         Q_parallel, is_specular, reference_refractive_indices, field_i_index,
@@ -734,5 +742,5 @@ py::tuple unitcell_F_DWBA_records(
         polarization_f, reference_delta_beta, reference_area, semi_infinite,
         attenuation, basis, f_factors, finite_positions,
         finite_atom_index, finite_record_index, finite_weight, bulk_positions,
-        bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat);
+        bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat, threads);
 }

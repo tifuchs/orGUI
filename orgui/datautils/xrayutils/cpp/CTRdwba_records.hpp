@@ -47,7 +47,8 @@ py::tuple unitcell_F_DWBA_records_uncached(
     const IntArray1D &bulk_atom_index,
     const Array1D &bulk_weight,
     const Array1D &bulk_repeat_coordinate,
-    const Array1D &bulk_repeat
+    const Array1D &bulk_repeat,
+    const int threads
 #if DWBA_REUSE_FINITE
     , DWBAFiniteCache *finite_cache
 #endif
@@ -600,10 +601,6 @@ py::tuple unitcell_F_DWBA_records_uncached(
             register_pair(atom_scattering_state[atom], media - 1);
         }
     }
-    std::vector<complex128> atom_factors(
-        scattering_pairs.size() * 4,
-        complex128(0.0, 0.0)
-    );
 
     // Positions are in Angstrom and Q in inverse Angstrom. Separate the real
     // in-plane phase from the complex normal phase, reusing exact coordinate
@@ -712,14 +709,6 @@ py::tuple unitcell_F_DWBA_records_uncached(
         else pending.reset();
     }
 #endif
-    std::vector<complex128> lateral_phases(lateral_positions.size());
-    std::vector<complex128> normal_phases(normal_positions.size() * 4);
-
-    // Rods commonly repeat Q_parallel for all L points. Retain one set of
-    // lateral sums at a time: scratch memory is independent of scan length.
-    std::array<std::uint64_t, 2> previous_xy{};
-    bool have_lateral = false;
-    std::vector<complex128> lateral_sums(motifs.size());
     DWBAMotifWork work;
 #if DWBA_REUSE_FINITE
     work.finite_cache_hits = reuse_finite ? 1 : 0;
@@ -736,204 +725,245 @@ py::tuple unitcell_F_DWBA_records_uncached(
     if (reuse_finite) work.instances -= static_cast<std::size_t>(finite_instances);
 #endif
 
-    for (py::ssize_t point = 0; point < points; ++point) {
-        const double Qx = Q_data[point * 2];
-        const double Qy = Q_data[point * 2 + 1];
-        const double Q_parallel_squared = Qx * Qx + Qy * Qy;
-        std::array<std::uint64_t, 2> current_xy;
-        std::memcpy(current_xy.data(), Q_data + point * 2, sizeof(current_xy));
-        if (!have_lateral || current_xy != previous_xy) {
-            work.lateral_exponentials += lateral_positions.size();
-            for (std::size_t index = 0; index < lateral_positions.size(); ++index) {
-                const auto &xy = lateral_positions[index];
-                lateral_phases[index] = std::exp(
-                    complex128(0.0, Qx * xy[0] + Qy * xy[1])
-                );
-            }
-            for (std::size_t index = 0; index < motifs.size(); ++index) {
-                complex128 sum(0.0, 0.0);
-                for (const auto &term : motifs[index].terms) {
-                    sum += term.second * lateral_phases[term.first];
-                }
-                lateral_sums[index] = sum;
-            }
-            previous_xy = current_xy;
-            have_lateral = true;
+    const auto compute_lateral = [&](const double *q, std::vector<complex128> &phases,
+                                     std::vector<complex128> &sums) {
+        const double Qx = q[0], Qy = q[1];
+        for (std::size_t index = 0; index < lateral_positions.size(); ++index) {
+            const auto &xy = lateral_positions[index];
+            phases[index] = std::exp(
+                complex128(0.0, Qx * xy[0] + Qy * xy[1])
+            );
         }
-        complex128 numerator(0.0, 0.0);
-        for (int channel = 0; channel < 4; ++channel) {
-#if DWBA_REUSE_FINITE
-            if (reuse_finite) {
-                for (std::size_t group = 0; group < retained->groups.size(); ++group) {
-                    const auto [record, medium] = retained->groups[group];
-                    atomic_out[record * points + point] +=
-                        channel_coefficient[geometry_index(medium, channel, point)]
-                        * retained->values[(point * 4 + channel) * retained->groups.size() + group];
-                }
+        for (std::size_t index = 0; index < motifs.size(); ++index) {
+            complex128 sum(0.0, 0.0);
+            for (const auto &term : motifs[index].terms) {
+                sum += term.second * phases[term.first];
             }
-#endif
-            for (std::size_t index = 0; index < normal_positions.size(); ++index) {
-                const auto &mz = normal_positions[index];
-                const auto geometry = geometry_index(mz.first, channel, point);
-                if (channel_coefficient[geometry] != complex128(0.0, 0.0)) {
-                    ++work.normal_exponentials;
-                    normal_phases[channel * normal_positions.size() + index] =
-                        std::exp(complex128(0.0, 1.0) * channel_Qz[geometry] * mz.second);
-                }
-            }
-            for (
-                std::size_t pair_index = 0;
-                pair_index < scattering_pairs.size();
-                ++pair_index
-            ) {
-                const auto pair = scattering_pairs[pair_index];
-                const auto geometry = geometry_index(pair.medium, channel, point);
-                if (channel_coefficient[geometry] == complex128(0.0, 0.0)) {
-                    atom_factors[static_cast<std::size_t>(channel) * scattering_pairs.size()
-                        + pair_index] = complex128(0.0, 0.0);
-                    continue;
-                }
-                const auto &state = scattering_states[pair.state];
-                const auto &cached = *form_factor_groups[
-                    state.form_factor_group
-                ].factors[static_cast<std::size_t>(pair.medium * 4 + channel)];
-                complex128 factor(cached[2 * point], cached[2 * point + 1]);
-                const complex128 Qz = channel_Qz[geometry];
-                factor *= std::exp(-(
-                    state.parameters[0] * Q_parallel_squared
-                    + state.parameters[1] * Qz * Qz
-                ) / dw_denominator);
-                factor *= state.parameters[2];
-                atom_factors[static_cast<std::size_t>(channel) * scattering_pairs.size()
-                    + pair_index] = factor;
-            }
-            for (std::size_t index = 0; index < motifs.size(); ++index) {
-                const auto &motif = motifs[index];
-                if (motif.record == -1 && channel != 0) {
-                    continue;
-                }
-                const auto geometry = geometry_index(motif.medium, channel, point);
-                const complex128 coefficient = channel_coefficient[geometry];
-                if (coefficient == complex128(0.0, 0.0)) {
-                    continue;
-                }
-                const complex128 value = coefficient
-                    * atom_factors[
-                        static_cast<std::size_t>(channel) * scattering_pairs.size()
-                        + motif.factor
-                    ]
-                    * (lateral_sums[index]
-                       * normal_phases[channel * normal_positions.size() + motif.normal]);
-#if DWBA_REUSE_FINITE
-                if (pending && motif.record > 0) {
-                    const auto factor = atom_factors[
-                        static_cast<std::size_t>(channel) * scattering_pairs.size() + motif.factor];
-                    const auto phase = lateral_sums[index]
-                        * normal_phases[channel * normal_positions.size() + motif.normal];
-                    const complex128 unscaled = factor * phase;
-                    finite_cache_unstable |= !std::isfinite(unscaled.real())
-                        || !std::isfinite(unscaled.imag())
-                        || std::fpclassify(unscaled.real()) == FP_SUBNORMAL
-                        || std::fpclassify(unscaled.imag()) == FP_SUBNORMAL
-                        || (unscaled == complex128(0.0, 0.0)
-                            && factor != complex128(0.0, 0.0) && phase != complex128(0.0, 0.0));
-                    pending->values[(point * 4 + channel) * pending->groups.size() + finite_group[index]] += unscaled;
-                }
-#endif
-                ++work.motif_channels;
-                if (motif.record == -1) {
-                    numerator += value;
-                } else {
-#if DWBA_REUSE_FINITE
-                    if (pending && motif.record > 0) continue;
-#endif
-                    atomic_out[motif.record * points + point] += value;
-                }
-            }
-#if DWBA_REUSE_FINITE
-            if (pending) {
-                for (std::size_t group = 0; group < pending->groups.size(); ++group) {
-                    const auto [record, medium] = pending->groups[group];
-                    atomic_out[record * points + point] +=
-                        channel_coefficient[geometry_index(medium, channel, point)]
-                        * pending->values[(point * 4 + channel) * pending->groups.size() + group];
-                }
-            }
-#endif
+            sums[index] = sum;
         }
-        if (semi_infinite && bulk_instances > 0) {
-            const py::ssize_t medium = media - 1;
-            const int channel = 0;
-            const auto geometry = geometry_index(medium, channel, point);
-            const complex128 Qz = channel_Qz[geometry];
-            if (numerator != complex128(0.0, 0.0)) {
-                const complex128 repeat_phase = Qx * repeat_data[0]
-                    + Qy * repeat_data[1] + Qz * repeat_data[2];
-                const complex128 denominator = -complex_expm1(
-                    -complex128(0.0, 1.0) * repeat_phase - attenuation
-                );
-                const double pole_tolerance = 16.0
-                    * std::numeric_limits<double>::epsilon()
-                    * (1.0 + std::abs(repeat_phase));
-                if (attenuation == 0.0 && std::abs(denominator) <= pole_tolerance) {
-                    throw std::domain_error(
-                        "zero-attenuation semi-infinite bulk has an exact Bragg pole"
-                    );
-                }
-                atomic_out[point] += numerator / denominator;
-            }
-        }
+    };
 
-        if (semi_infinite && specular_data[point] != 0) {
-            for (py::ssize_t record = 0; record < records; ++record) {
-                for (py::ssize_t medium = 1; medium < media; ++medium) {
-                    const auto share_offset = (record * media + medium) * 2;
-                    const complex128 density = (
-                        k0 * k0 / (2.0 * pi * classical_electron_radius)
-                    ) * complex128(
-                        share_data[share_offset], share_data[share_offset + 1]
-                    );
-                    if (density == complex128(0.0, 0.0)) {
+    // Grain for automatic selection reflects the four wave channels and the
+    // phase, form-factor and motif work per point. Explicit thread limits
+    // may still split a short scan.
+    const auto terms_per_channel = std::max<std::size_t>(
+        1, motifs.size() + normal_positions.size() + scattering_pairs.size());
+    const auto min_points = static_cast<py::ssize_t>(1 + 1023 / terms_per_channel);
+    const auto ranges = ctr_point_range_count(points, threads, min_points);
+    const bool common_lateral = ranges > 1 && points > 1
+        && std::memcmp(Q_data, Q_data + 2, (points - 1) * 2 * sizeof(double)) == 0;
+    std::vector<complex128> rod_sums;
+    if (common_lateral) {
+        // All ranges on a rod share the same immutable lateral motif sums.
+        rod_sums.resize(motifs.size());
+        std::vector<complex128> phases(lateral_positions.size());
+        compute_lateral(Q_data, phases, rod_sums);
+        work.lateral_exponentials = lateral_positions.size();
+    }
+
+    std::mutex work_mutex;
+    for_ctr_points(points, threads, min_points, [&](py::ssize_t begin, py::ssize_t end) {
+        std::vector<complex128> atom_factors(scattering_pairs.size() * 4);
+        std::vector<complex128> normal_phases(normal_positions.size() * 4);
+        std::vector<complex128> lateral_phases(common_lateral ? 0 : lateral_positions.size());
+        std::vector<complex128> varying_sums(common_lateral ? 0 : motifs.size());
+        const auto &lateral_sums = common_lateral ? rod_sums : varying_sums;
+        DWBAMotifWork range_work;
+#if DWBA_REUSE_FINITE
+        bool range_unstable = false;
+#endif
+        for (py::ssize_t point = begin; point < end; ++point) {
+            const double *q = Q_data + point * 2;
+            const double Qx = q[0], Qy = q[1];
+            const double Q_parallel_squared = Qx * Qx + Qy * Qy;
+            if (!common_lateral && (point == begin || std::memcmp(q, q - 2, 2 * sizeof(double)) != 0)) {
+                compute_lateral(q, lateral_phases, varying_sums);
+                range_work.lateral_exponentials += lateral_positions.size();
+            }
+            complex128 numerator(0.0, 0.0);
+            for (int channel = 0; channel < 4; ++channel) {
+#if DWBA_REUSE_FINITE
+                if (reuse_finite) {
+                    for (std::size_t group = 0; group < retained->groups.size(); ++group) {
+                        const auto [record, medium] = retained->groups[group];
+                        atomic_out[record * points + point] +=
+                            channel_coefficient[geometry_index(medium, channel, point)]
+                            * retained->values[(point * 4 + channel) * retained->groups.size() + group];
+                    }
+                }
+#endif
+                for (std::size_t index = 0; index < normal_positions.size(); ++index) {
+                    const auto &mz = normal_positions[index];
+                    const auto geometry = geometry_index(mz.first, channel, point);
+                    if (channel_coefficient[geometry] != complex128(0.0, 0.0)) {
+                        ++range_work.normal_exponentials;
+                        normal_phases[channel * normal_positions.size() + index] =
+                            std::exp(complex128(0.0, 1.0) * channel_Qz[geometry] * mz.second);
+                    }
+                }
+                for (
+                    std::size_t pair_index = 0;
+                    pair_index < scattering_pairs.size();
+                    ++pair_index
+                ) {
+                    const auto pair = scattering_pairs[pair_index];
+                    const auto geometry = geometry_index(pair.medium, channel, point);
+                    if (channel_coefficient[geometry] == complex128(0.0, 0.0)) {
+                        atom_factors[static_cast<std::size_t>(channel) * scattering_pairs.size()
+                            + pair_index] = complex128(0.0, 0.0);
                         continue;
                     }
-                    for (int channel = 0; channel < 4; ++channel) {
-                        const auto geometry = geometry_index(medium, channel, point);
-                        const complex128 coefficient = channel_coefficient[geometry];
-                        if (coefficient == complex128(0.0, 0.0)) {
+                    const auto &state = scattering_states[pair.state];
+                    const auto &cached = *form_factor_groups[
+                        state.form_factor_group
+                    ].factors[static_cast<std::size_t>(pair.medium * 4 + channel)];
+                    complex128 factor(cached[2 * point], cached[2 * point + 1]);
+                    const complex128 Qz = channel_Qz[geometry];
+                    factor *= std::exp(-(
+                        state.parameters[0] * Q_parallel_squared
+                        + state.parameters[1] * Qz * Qz
+                    ) / dw_denominator);
+                    factor *= state.parameters[2];
+                    atom_factors[static_cast<std::size_t>(channel) * scattering_pairs.size()
+                        + pair_index] = factor;
+                }
+                for (std::size_t index = 0; index < motifs.size(); ++index) {
+                    const auto &motif = motifs[index];
+                    if (motif.record == -1 && channel != 0) {
+                        continue;
+                    }
+                    const auto geometry = geometry_index(motif.medium, channel, point);
+                    const complex128 coefficient = channel_coefficient[geometry];
+                    if (coefficient == complex128(0.0, 0.0)) {
+                        continue;
+                    }
+                    const complex128 value = coefficient
+                        * atom_factors[
+                            static_cast<std::size_t>(channel) * scattering_pairs.size()
+                            + motif.factor
+                        ]
+                        * (lateral_sums[index]
+                           * normal_phases[channel * normal_positions.size() + motif.normal]);
+#if DWBA_REUSE_FINITE
+                    if (pending && motif.record > 0) {
+                        const auto factor = atom_factors[
+                            static_cast<std::size_t>(channel) * scattering_pairs.size() + motif.factor];
+                        const auto phase = lateral_sums[index]
+                            * normal_phases[channel * normal_positions.size() + motif.normal];
+                        const complex128 unscaled = factor * phase;
+                        range_unstable |= !std::isfinite(unscaled.real())
+                            || !std::isfinite(unscaled.imag())
+                            || std::fpclassify(unscaled.real()) == FP_SUBNORMAL
+                            || std::fpclassify(unscaled.imag()) == FP_SUBNORMAL
+                            || (unscaled == complex128(0.0, 0.0)
+                                && factor != complex128(0.0, 0.0) && phase != complex128(0.0, 0.0));
+                        pending->values[(point * 4 + channel) * pending->groups.size() + finite_group[index]] += unscaled;
+                    }
+#endif
+                    ++range_work.motif_channels;
+                    if (motif.record == -1) {
+                        numerator += value;
+                    } else {
+#if DWBA_REUSE_FINITE
+                        if (pending && motif.record > 0) continue;
+#endif
+                        atomic_out[motif.record * points + point] += value;
+                    }
+                }
+#if DWBA_REUSE_FINITE
+                if (pending) {
+                    for (std::size_t group = 0; group < pending->groups.size(); ++group) {
+                        const auto [record, medium] = pending->groups[group];
+                        atomic_out[record * points + point] +=
+                            channel_coefficient[geometry_index(medium, channel, point)]
+                            * pending->values[(point * 4 + channel) * pending->groups.size() + group];
+                    }
+                }
+#endif
+            }
+            if (semi_infinite && bulk_instances > 0) {
+                const py::ssize_t medium = media - 1;
+                const int channel = 0;
+                const auto geometry = geometry_index(medium, channel, point);
+                const complex128 Qz = channel_Qz[geometry];
+                if (numerator != complex128(0.0, 0.0)) {
+                    const complex128 repeat_phase = Qx * repeat_data[0]
+                        + Qy * repeat_data[1] + Qz * repeat_data[2];
+                    const complex128 denominator = -complex_expm1(
+                        -complex128(0.0, 1.0) * repeat_phase - attenuation
+                    );
+                    const double pole_tolerance = 16.0
+                        * std::numeric_limits<double>::epsilon()
+                        * (1.0 + std::abs(repeat_phase));
+                    if (attenuation == 0.0 && std::abs(denominator) <= pole_tolerance) {
+                        throw std::domain_error(
+                            "zero-attenuation semi-infinite bulk has an exact Bragg pole"
+                        );
+                    }
+                    atomic_out[point] += numerator / denominator;
+                }
+            }
+
+            if (semi_infinite && specular_data[point] != 0) {
+                for (py::ssize_t record = 0; record < records; ++record) {
+                    for (py::ssize_t medium = 1; medium < media; ++medium) {
+                        const auto share_offset = (record * media + medium) * 2;
+                        const complex128 density = (
+                            k0 * k0 / (2.0 * pi * classical_electron_radius)
+                        ) * complex128(
+                            share_data[share_offset], share_data[share_offset + 1]
+                        );
+                        if (density == complex128(0.0, 0.0)) {
                             continue;
                         }
-                        complex128 q = channel_Qz[geometry];
-                        if (record == 0 && attenuation != 0.0) {
-                            q -= complex128(0.0, attenuation / repeat_data[2]);
-                        }
-                        const complex128 iq = complex128(0.0, 1.0) * q;
-                        complex128 phi;
-                        if (medium == media - 1) {
-                            if (iq == complex128(0.0, 0.0)) {
-                                throw std::domain_error(
-                                    "terminal reference integral does not converge"
-                                );
+                        for (int channel = 0; channel < 4; ++channel) {
+                            const auto geometry = geometry_index(medium, channel, point);
+                            const complex128 coefficient = channel_coefficient[geometry];
+                            if (coefficient == complex128(0.0, 0.0)) {
+                                continue;
                             }
-                            const double upper = interface_data[media - 2];
-                            phi = std::exp(iq * upper) / iq;
-                        } else {
-                            const double lower = interface_data[medium];
-                            const double upper = interface_data[medium - 1];
-                            const double thickness = upper - lower;
-                            if (iq == complex128(0.0, 0.0)) {
-                                phi = complex128(thickness, 0.0);
+                            complex128 q = channel_Qz[geometry];
+                            if (record == 0 && attenuation != 0.0) {
+                                q -= complex128(0.0, attenuation / repeat_data[2]);
+                            }
+                            const complex128 iq = complex128(0.0, 1.0) * q;
+                            complex128 phi;
+                            if (medium == media - 1) {
+                                if (iq == complex128(0.0, 0.0)) {
+                                    throw std::domain_error(
+                                        "terminal reference integral does not converge"
+                                    );
+                                }
+                                const double upper = interface_data[media - 2];
+                                phi = std::exp(iq * upper) / iq;
                             } else {
-                                phi = std::exp(iq * lower)
-                                    * complex_expm1(iq * thickness) / iq;
+                                const double lower = interface_data[medium];
+                                const double upper = interface_data[medium - 1];
+                                const double thickness = upper - lower;
+                                if (iq == complex128(0.0, 0.0)) {
+                                    phi = complex128(thickness, 0.0);
+                                } else {
+                                    phi = std::exp(iq * lower)
+                                        * complex_expm1(iq * thickness) / iq;
+                                }
                             }
+                            reference_out[record * points + point] +=
+                                reference_area * density * coefficient * phi;
                         }
-                        reference_out[record * points + point] +=
-                            reference_area * density * coefficient * phi;
                     }
                 }
             }
         }
-    }
+        // Outputs and pending cache entries are disjoint by point. Only the
+        // diagnostics and failure flag need a reduction, once per range.
+        const std::lock_guard<std::mutex> lock(work_mutex);
+        work.lateral_exponentials += range_work.lateral_exponentials;
+        work.normal_exponentials += range_work.normal_exponentials;
+        work.motif_channels += range_work.motif_channels;
+#if DWBA_REUSE_FINITE
+        finite_cache_unstable |= range_unstable;
+#endif
+    });
     dwba_motif_work = work;
     }
 #if DWBA_REUSE_FINITE
@@ -954,7 +984,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
             polarization_f, reference_delta_beta, reference_area, semi_infinite,
             attenuation, basis, f_factors, finite_positions,
             finite_atom_index, finite_record_index, finite_weight, bulk_positions,
-            bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat);
+            bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat, threads);
     }
     if (pending) finite_cache->data = std::move(pending);
 #endif

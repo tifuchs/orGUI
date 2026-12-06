@@ -5,6 +5,12 @@ The CTR calculation API uses canonical structure-factor units throughout:
 every public ``F`` or ``F_uc`` method returns a complex scattering amplitude
 in electrons.
 
+The C++ backend evaluates kinematic bulk and finite-cell structure factors
+on one thread by default. Use ``with ctr_threads(4):`` around a calculation
+or fit to divide its reciprocal-space points among up to four native
+threads. Each point retains the same atom and coherent-domain summation
+order. See :ref:`ctr-native-threads` for the process and environment settings.
+
 For a worked calculation, see :doc:`ctr_film_dissolution`: five stages of
 RuO2 removal from TiO2, with native electron densities and corresponding
 (00L) and (20L) CTRs. The executed notebook includes the plots and checks

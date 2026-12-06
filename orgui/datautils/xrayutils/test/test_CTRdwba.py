@@ -9,7 +9,7 @@ from ..CTRfilm import LegacySurfaceBoundary
 import numpy as np
 import pytest
 
-from .. import CTRcalc, CTRdwba, CTRfilm, CTRplotutil, CTRuc
+from .. import CTRcalc, CTRdwba, CTRfilm, CTRplotutil, CTRuc, ctr_threads
 from ..CTRfilm import PoissonProfile, SkellamProfile
 from ..CTRoptics import HC_KEV_ANGSTROM
 
@@ -1028,8 +1028,8 @@ def test_surface_free_packed_kernel_preserves_the_bulk_kernel(
 ):
     cell = _one_atom_cell()
     crystal = CTRcalc.SXRDCrystal(cell)
-    alpha_i = np.array([0.04, 0.055])
-    alpha_f = np.array([0.04, 0.08])
+    alpha_i = np.linspace(0.04, 0.055, 7)
+    alpha_f = np.linspace(0.04, 0.08, 7)
     h = np.array(
         [_kinematics(cell, ai, af, 0.27)[0] for ai, af in zip(alpha_i, alpha_f)]
     )
@@ -1050,7 +1050,7 @@ def test_surface_free_packed_kernel_preserves_the_bulk_kernel(
     def field_array(value):
         return np.ascontiguousarray(np.asarray(value).reshape(media, -1))
 
-    expected = CTRuc._CTRcalc_cpp.unitcell_F_DWBA_bulk(
+    bulk_args = (
         prepared.Q_parallel,
         prepared.is_specular,
         prepared.reference.n,
@@ -1085,6 +1085,11 @@ def test_surface_free_packed_kernel_preserves_the_bulk_kernel(
         np.ascontiguousarray(domains),
         np.ascontiguousarray(occupancies),
     )
+    with ctr_threads(1):
+        expected = CTRuc._CTRcalc_cpp.unitcell_F_DWBA_bulk(*bulk_args)
+    with ctr_threads(3):
+        threaded = CTRuc._CTRcalc_cpp.unitcell_F_DWBA_bulk(*bulk_args)
+    np.testing.assert_array_equal(threaded, expected)
     np.testing.assert_allclose(actual, expected, rtol=2e-11, atol=3e-13)
 
 
