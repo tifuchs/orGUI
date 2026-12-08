@@ -219,3 +219,48 @@ def test_epstein_fundamental_at_critical_asymptote():
     determinant = np.linalg.det(matrix)
     np.testing.assert_allclose(determinant, determinant[0, 0], atol=1e-12)
     assert abs(determinant[0, 0]) > 0.1
+
+
+@pytest.mark.parametrize("pol", ["s", "p"])
+def test_continuous_skip_only_joins_known_homogeneous_intervals(pol):
+    from .. import slab_skipping
+    from ..CTRcontinuous import solve_continuous_field
+
+    edges = np.array([0.0, 4.0, 9.0, 16.0, 21.0])
+    indices = 1 - 1e-5 * np.array([1.0, 1.0005, 1.0, 1.001]) - 2e-8j
+
+    def solve(cuts, media):
+        def epsilon(z):
+            slot = np.searchsorted(cuts[1:-1], z, side="right")
+            # The smooth interval returns to the same value at both ends.
+            bump = np.where(
+                (z > 9.0) & (z < 16.0), np.sin(np.pi * (z - 9.0) / 7.0) ** 2, 0.0
+            )
+            return (media[slot] - 8e-6 * bump) ** 2
+
+        def constant(left, right):
+            if left == 9.0 and right == 16.0:
+                return None
+            return epsilon((left + right) / 2)
+
+        return solve_continuous_field(
+            epsilon,
+            (0.0, 21.0),
+            1 - 1.8e-5,
+            1.0,
+            10000.0,
+            [0.003, 0.012],
+            pol,
+            interfaces=cuts,
+            constant_permittivity=constant,
+        )
+
+    expected = solve(edges[[0, 2, 3, 4]], indices[[0, 2, 3]])
+    with slab_skipping(1e-3):
+        actual = solve(edges, indices)
+    np.testing.assert_allclose(actual.r_S, expected.r_S, atol=1e-12)
+    z = np.array([2.0, 7.0, 12.0, 18.0])
+    np.testing.assert_allclose(actual.sample(z), expected.sample(z), atol=1e-12)
+    np.testing.assert_allclose(
+        actual.plane_waves(z), expected.plane_waves(z), atol=1e-12
+    )

@@ -1283,19 +1283,84 @@ void solve_optical_angles(py::ssize_t points, py::ssize_t media,
     for_ctr_points(points, threads, grain, solve_range);
 }
 
+// Empty means that every medium is retained. Native ordering is ambient first.
+std::vector<py::ssize_t> retained_media(const complex128 *n, py::ssize_t media,
+                                        double slab_skip_rtol) {
+    if (!std::isfinite(slab_skip_rtol) || slab_skip_rtol < 0.0) {
+        throw py::value_error("slab_skip_rtol must be finite and nonnegative");
+    }
+    // Walk upwards from the substrate. Compare to the retained medium so a
+    // sequence of individually small changes cannot erase a resolved gradient.
+    // Both half-spaces and the outer reference planes stay fixed.
+    auto matches = [slab_skip_rtol](complex128 candidate, complex128 retained) {
+        if (candidate == retained) return true;
+        if (slab_skip_rtol == 0.0) return false;
+        return std::abs(candidate.real() - retained.real()) <=
+                   slab_skip_rtol * std::abs(1.0 - retained.real()) &&
+               std::abs(candidate.imag() - retained.imag()) <=
+                   slab_skip_rtol * std::abs(retained.imag());
+    };
+    if (media < 4 || std::adjacent_find(n + 1, n + media - 1, matches) == n + media - 1) {
+        return {};
+    }
+    std::vector<py::ssize_t> keep{media - 1, media - 2};
+    for (py::ssize_t i = media - 3; i >= 1; --i) {
+        if (!matches(n[i], n[keep.back()])) keep.push_back(i);
+    }
+    keep.push_back(0);
+    std::reverse(keep.begin(), keep.end());
+    return keep;
+}
+
+ComplexArray1D effective_refractive_indices(const ComplexArray1D &indices, double rtol) {
+    require_shape(indices.request(), 1, "refractive_indices");
+    const auto keep = retained_media(indices.data(), indices.size(), rtol);
+    if (keep.empty()) return indices;
+    ComplexArray1D effective(indices.size());
+    auto *out = effective.mutable_data();
+    py::ssize_t first = 0;
+    for (auto last : keep) {
+        std::fill(out + first, out + last + 1, indices.data()[last]);
+        first = last + 1;
+    }
+    return effective;
+}
+
+struct OpticalRunStack {
+    const complex128 *n;
+    const double *edges;
+    py::ssize_t media;
+    std::vector<py::ssize_t> keep;
+    std::vector<complex128> indices;
+    std::vector<double> interfaces;
+
+    OpticalRunStack(const ComplexArray1D &input_n, const Array1D &input_edges, double rtol)
+        : n(input_n.data()), edges(input_edges.data()), media(input_n.size()),
+          keep(retained_media(n, media, rtol)) {
+        if (keep.empty()) return;
+        for (auto i : keep) {
+            indices.push_back(n[i]);
+            if (i < media - 1) interfaces.push_back(edges[i]);
+        }
+        n = indices.data();
+        edges = interfaces.data();
+        media = static_cast<py::ssize_t>(keep.size());
+    }
+};
+
 py::array_t<complex128> solve_layered_reflection(
     const ComplexArray1D &refractive_indices,
     const Array1D &z_interfaces,
     const double k0,
     const Array1D &alpha,
     const std::string &polarization,
-    std::optional<int> threads
+    std::optional<int> threads,
+    double slab_skip_rtol
 ) {
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
-    const auto media = refractive_indices.shape(0);
+    const OpticalRunStack stack(refractive_indices, z_interfaces, slab_skip_rtol);
+    const auto media = stack.media;
     const auto points = alpha.shape(0);
-    const auto *n = refractive_indices.data();
-    const auto *interfaces = z_interfaces.data();
     const auto *angles = alpha.data();
     const bool p_polarized = polarization == "p";
     py::array_t<complex128> reflection(points);
@@ -1304,7 +1369,7 @@ py::array_t<complex128> solve_layered_reflection(
         std::vector<complex128> layer_kz(media);
         for (py::ssize_t point = begin; point < end; ++point) {
             complex128 field, derivative;
-            r[point] = surface_reflection(n, interfaces, media, k0, angles[point],
+            r[point] = surface_reflection(stack.n, stack.edges, media, k0, angles[point],
                                           p_polarized, layer_kz.data(), field, derivative);
         }
     });
@@ -1317,7 +1382,8 @@ py::tuple solve_layered_electric_field(
     const double k0,
     const Array1D &alpha,
     const std::string &polarization,
-    std::optional<int> threads
+    std::optional<int> threads,
+    double slab_skip_rtol
 ) {
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
     const auto media = refractive_indices.shape(0);
@@ -1331,7 +1397,11 @@ py::tuple solve_layered_electric_field(
     auto transmission = py::array_t<complex128>(points);
     auto z_reference = py::array_t<double>(media);
 
-    const auto *n_data = refractive_indices.data();
+    const OpticalRunStack stack(refractive_indices, z_interfaces, slab_skip_rtol);
+    const ComplexArray1D effective = slab_skip_rtol > 0.0 && !stack.keep.empty()
+        ? effective_refractive_indices(refractive_indices, slab_skip_rtol)
+        : refractive_indices;
+    const auto *n_data = effective.data();
     const auto *interface_data = z_interfaces.data();
     const auto *alpha_data = alpha.data();
     auto *kz_data = static_cast<complex128 *>(kz.request().ptr);
@@ -1355,9 +1425,16 @@ py::tuple solve_layered_electric_field(
         for (py::ssize_t point = begin; point < end; ++point) {
             complex128 field_top, derivative_top;
             reflection_data[point] = surface_reflection(
-                n_data, interface_data, media, k0, alpha_data[point], p_polarized,
+                stack.n, stack.edges, stack.media, k0, alpha_data[point], p_polarized,
                 layer_kz.data(), field_top, derivative_top
             );
+            // DWBA needs waves referenced to each original interface. Expand
+            // the run wavevectors in place before the forward field pass.
+            for (py::ssize_t j = stack.media - 1; !stack.keep.empty() && j >= 1; --j) {
+                const auto wave = layer_kz[j];
+                std::fill(layer_kz.begin() + stack.keep[j - 1] + 1,
+                          layer_kz.begin() + stack.keep[j] + 1, wave);
+            }
             const complex128 terminal_kz = layer_kz.back();
             field_reference[0] = field_top;
             derivative_reference[0] = derivative_top;
@@ -1581,10 +1658,13 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
     module.def("solve_layered_reflection", &solve_layered_reflection,
                py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
                py::arg("alpha"), py::arg("polarization"), py::arg("threads") = py::none(),
+               py::arg("slab_skip_rtol") = 0.0,
                "Return complex specular amplitudes at glancing angles in radians.");
+    module.def("effective_refractive_indices", &effective_refractive_indices);
     module.def("solve_layered_electric_field", &solve_layered_electric_field,
                py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
-               py::arg("alpha"), py::arg("polarization"), py::arg("threads") = py::none());
+               py::arg("alpha"), py::arg("polarization"), py::arg("threads") = py::none(),
+               py::arg("slab_skip_rtol") = 0.0);
     module.def("sample_layered_electric_field", &sample_layered_electric_field);
     module.def(
         "homogeneous_bulk_optical_constants",

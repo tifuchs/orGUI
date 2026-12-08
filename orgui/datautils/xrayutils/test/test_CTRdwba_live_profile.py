@@ -195,6 +195,7 @@ def test_frozen_validation_detects_changed_smooth_water_convention():
     with pytest.raises(ValueError, match="frozen optical edits"):
         frozen.validate_dwba(crystal, rods)
 
+
 @pytest.mark.parametrize("solver", ["slab", "native"])
 def test_wet_terrace_states_inherit_water_solver_and_slab_size(solver):
     from ..CTRoptics import LayeredElectricField
@@ -212,3 +213,44 @@ def test_wet_terrace_states_inherit_water_solver_and_slab_size(solver):
         assert isinstance(flat.wavefield(0.019), LayeredElectricField) == (
             solver == "slab"
         )
+
+
+@pytest.mark.parametrize("pol", ["s", "p"])
+def test_skip_context_changes_dwba_fields_and_restores_cached_predictions(pol):
+    from .. import slab_skipping
+
+    crystal = _wet_flat(0, 3, "step_erf")
+    owner = crystal.dwba.profile
+    owner.augment_film("film", extension=7, extension_roughness=2)
+    alpha = np.array([0.003, 0.007, 0.014])
+    fit = owner.freeze()
+
+    def solve(h):
+        return crystal.dwba.evaluate_from_glancing(
+            h, 0, alpha, alpha, polarization_i=pol, polarization_f=pol
+        )
+
+    exact = solve(0)
+    exact_off = solve(1)
+    with slab_skipping(1e-3):
+        merged = solve(0)
+        merged_off = solve(1)
+        assert (
+            merged.prepared.reference.fingerprint
+            != exact.prepared.reference.fingerprint
+        )
+        assert_allclose(
+            abs(merged.unperturbed_amplitude) ** 2,
+            fit.reflectivity(alpha, pol),
+            rtol=1e-10,
+            atol=2e-13,
+        )
+        assert_allclose(merged_off.reflectivity, exact_off.reflectivity, rtol=0.01)
+        with slab_skipping(0):
+            assert_allclose(
+                fit.reflectivity(alpha, pol),
+                abs(exact.unperturbed_amplitude) ** 2,
+                rtol=1e-10,
+                atol=2e-13,
+            )
+    assert_allclose(solve(0).reflectivity, exact.reflectivity, atol=0, rtol=0)

@@ -31,6 +31,7 @@ __email__ = "tfuchs@cornell.edu"
 __all__ = [
     "get_default_slab_size",
     "set_default_slab_size",
+    "slab_skipping",
     "ctr_threads",
     "get_ctr_threads",
     "set_default_ctr_threads",
@@ -49,7 +50,7 @@ __all__ = [
 import importlib
 from warnings import warn
 
-from ._CTRslabs import get_default_slab_size, set_default_slab_size
+from ._CTRslabs import get_default_slab_size, set_default_slab_size, slab_skipping
 from ._CTRthreads import ctr_threads, get_ctr_threads, set_default_ctr_threads
 
 deprecated_names = {"id31_tools_5": "id31_tools"}

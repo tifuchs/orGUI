@@ -1,5 +1,7 @@
 """Shared optical slab resolution in angstroms."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 
 import numpy as np
@@ -9,6 +11,33 @@ _MEAN_WEIGHTS = _WEIGHTS / 2
 
 _DEFAULT_SLAB_SIZE = 0.25
 _default_slab_size = _DEFAULT_SLAB_SIZE
+
+
+_skip_rtol = ContextVar("ctr_slab_skip_rtol", default=0.0)
+
+
+def _slab_rtol(value=None):
+    if value is None:
+        return _skip_rtol.get()
+    value = float(value)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("slab_skip_rtol must be finite and nonnegative")
+    return value
+
+
+@contextmanager
+def slab_skipping(rtol):
+    """Set the relative slab-merging tolerance for XRR and DWBA in this context.
+
+    Compare delta and beta separately against the last retained finite slab.
+    Zero (the default) merges identical indices only. The tolerance controls
+    optical contrast, not the error in the calculated scattering amplitude.
+    """
+    token = _skip_rtol.set(_slab_rtol(rtol))
+    try:
+        yield
+    finally:
+        _skip_rtol.reset(token)
 
 
 def _width(value):

@@ -12,7 +12,13 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.special import expit, loggamma
 
-from .CTRoptics import StratifiedProfile, solve_electric_field
+from .CTRoptics import (
+    StratifiedProfile,
+    _effective_indices,
+    _field_from_inputs,
+    _layered_solver_inputs,
+)
+from ._CTRslabs import _slab_rtol
 from ._CTRwater import _excess, _factors, _parameters
 from ._CTRwater_dwba import _scale
 
@@ -109,8 +115,11 @@ contrast. sigma is the RMS width of the tanh derivative, in Angstrom.
 
 def _interface_fields(values, boundaries, widths, energy, angles, polarization):
     """Compose physical interface S matrices; never subdivide the profile."""
-    field = solve_electric_field(values, energy, angles, polarization,
-                                 boundaries=boundaries)
+    n, edges, k0, alpha, shape = _layered_solver_inputs(
+        values, energy, angles, polarization, boundaries
+    )
+    n = _effective_indices(n, _slab_rtol(), widths)
+    field = _field_from_inputs(n, edges, k0, alpha, shape, polarization)
     if not np.any(widths):
         return field
     if polarization != "s":
@@ -118,13 +127,18 @@ def _interface_fields(values, boundaries, widths, energy, angles, polarization):
             "Analytic tanh interfaces support s polarization only; use sharp "
             "for analytic p DWBA or explicitly select erf for numerical validation."
         )
-    k = field.kz
+    # Keep tanh interfaces and the original ambient and substrate planes.
+    interfaces = (n[:-1] != n[1:]) | (widths[::-1] != 0)
+    interfaces[[0, -1]] = True
+    starts = np.r_[0, np.flatnonzero(interfaces) + 1]
+    k = field.kz[starts]
+    distances = field.z_reference[starts[:-1]] - field.z_interfaces[interfaces]
     count = len(k)-1
     r = np.empty_like(k[:-1])
     t = np.empty_like(r)
     rr = np.empty_like(r)
     tt = np.empty_like(r)
-    for j, sigma in enumerate(widths[::-1]):
+    for j, sigma in enumerate(widths[::-1][interfaces]):
         if sigma:
             r[j], t[j] = _epstein_coefficients(k[j], k[j+1], sigma)
             rr[j], tt[j] = _epstein_coefficients(k[j+1], k[j], sigma)
@@ -140,13 +154,21 @@ def _interface_fields(values, boundaries, widths, energy, angles, polarization):
     for j in range(count-1, -1, -1):
         denominator[j] = 1-rr[j]*load[j+1]
         reflected = r[j] + tt[j]*load[j+1]*t[j]/denominator[j]
-        distance = field.z_reference[j] - field.z_interfaces[j]
+        distance = distances[j]
         load[j] = reflected*np.exp(2j*k[j]*distance)
     plus = np.ones_like(k)
     for j in range(count):
-        distance = field.z_reference[j] - field.z_interfaces[j]
+        distance = distances[j]
         plus[j+1] = plus[j]*np.exp(1j*k[j]*distance)*t[j]/denominator[j]
     minus = plus*load
+    if len(starts) < len(n):
+        # Translate both travelling waves to the requested per-slab origins.
+        group = np.cumsum(np.r_[False, interfaces])
+        depth = field.z_reference[starts[group]] - field.z_reference
+        depth = depth.reshape((len(n),) + (1,) * len(field.angle_shape))
+        k = field.kz
+        plus = plus[group] * np.exp(1j * k * depth)
+        minus = minus[group] * np.exp(-1j * k * depth)
     po = np.divide(plus, k, out=np.zeros_like(k), where=k != 0)
     mo = np.divide(minus, k, out=np.zeros_like(k), where=k != 0)
     if np.any(k[1:-1] == 0):
@@ -176,6 +198,8 @@ class _AnalyticWaterReference:
     widths: np.ndarray
     shares: np.ndarray
     fingerprint: bytes
+
+    uses_slab_solver = True
 
     def solve(self, angles, polarization):
         """Return constant-medium fields with analytic interface amplitudes."""

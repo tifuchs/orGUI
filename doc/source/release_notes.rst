@@ -9,6 +9,8 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- XRR and DWBA merge optically identical slabs during propagation. Use ``slab_skipping(rtol)`` to fit with a relative tolerance on both delta and beta.
+
 - Legacy surface terminations recover missing optical planes from matching film atoms, correcting artificial density gaps in XRR and DWBA profiles.
 - XRR and DWBA now conserve each material's areal density when partially coupled epitaxial lattices place their planes at different depths. Their optical predictions approach full strain coupling continuously.
 - Smooth water defaults to slab propagation in XRR and DWBA. ``set_default_slab_size`` sets the shared resolution in angstrom (initially 0.25), and ``crystal.dwba.profile.slab_size`` overrides it per crystal. Select ``water_solver="native"`` for the original analytic or numerical water reference. ``StratifiedProfile.from_function`` also accepts user-defined depth-dependent optical constants.

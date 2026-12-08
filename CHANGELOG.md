@@ -7,6 +7,9 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- XRR and DWBA merge optically identical slabs during propagation. Use
+  `slab_skipping(rtol)` to fit with a relative tolerance on both delta and beta.
+
 - Legacy surface terminations recover missing optical planes from matching
   film atoms, correcting artificial density gaps in XRR and DWBA profiles.
 - XRR and DWBA now conserve each material's areal density when partially

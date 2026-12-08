@@ -483,7 +483,8 @@ class SurfaceHeightDWBA:
 
     def _shared_states(self, common, states):
         native = self._model.coherent_model.dwba
-        if "shared" not in self._scope:
+        key = ("shared", common.reference.slab_skip_rtol)
+        if key not in self._scope:
             profile = common.reference.profile
             if common.reference.continuous is not None or any(
                 p.continuous is not None for _, _, p in states
@@ -497,8 +498,8 @@ class SurfaceHeightDWBA:
             reference = native._reference(grid)
             atomic = _regrid_model(common._atomic_model, profile, centers)
             models = [_regrid_model(m, p, centers) for _, m, p in states]
-            self._scope["shared"] = reference, atomic, models
-        reference, atomic, models = self._scope["shared"]
+            self._scope[key] = reference, atomic, models
+        reference, atomic, models = self._scope[key]
         shared = native._prepare_explicit(
             _geometry(common), reference, atomic,
             common.polarization_i, common.polarization_f, 1e-7, 1e-8)

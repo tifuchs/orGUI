@@ -11,6 +11,7 @@ from scipy.integrate import solve_ivp
 from scipy.special import expit, loggamma
 
 from .CTRoptics import HC_KEV_ANGSTROM
+from ._CTRslabs import _slab_rtol
 
 
 def _kappa(epsilon, parallel, k0):
@@ -127,6 +128,37 @@ def _hyp2f1_value_derivative(a, b, c, x):
     return value, derivative
 
 
+def _homogeneous_runs(edges, constant_permittivity, rtol):
+    """Join only intervals whose permittivity the caller knows is constant."""
+    ends = [edges[0]]
+    constants = []
+    approximated = []
+    retained = None
+    for left, right in zip(edges[:-1], edges[1:]):
+        eps = constant_permittivity(left, right)
+        n = None if eps is None else np.sqrt(complex(eps))
+        if (
+            retained is not None
+            and n is not None
+            and (
+                eps == constants[-1]
+                or (
+                    rtol > 0
+                    and abs(n.real - retained.real) <= rtol * abs(1.0 - retained.real)
+                    and abs(n.imag - retained.imag) <= rtol * abs(retained.imag)
+                )
+            )
+        ):
+            ends[-1] = right
+            approximated[-1] |= eps != constants[-1]
+        else:
+            ends.append(right)
+            constants.append(eps)
+            approximated.append(False)
+            retained = n
+    return np.asarray(ends), constants, np.asarray(approximated)
+
+
 def solve_continuous_field(
     epsilon,
     bounds,
@@ -141,6 +173,7 @@ def solve_continuous_field(
     atol=2e-12,
     interfaces=(),
     constant_permittivity=None,
+    slab_skip_rtol=None,
     _segment_propagator=None,
 ):
     """Solve Maxwell's planar s or p field for a supplied dielectric profile.
@@ -157,6 +190,9 @@ def solve_continuous_field(
     :param callable constant_permittivity: Optional callback ``(left, right)``
         returning a constant epsilon for a known homogeneous interval, or None.
         Homogeneous intervals propagate analytically, including p admittance.
+    :param slab_skip_rtol: Override the relative index tolerance for joining
+        adjacent intervals identified as homogeneous by the callback. Smooth
+        intervals retain the integration tolerances rtol and atol.
     :returns: ContinuousElectricField with dense field evaluation.
     """
     angles = np.atleast_1d(np.asarray(alpha, float))
@@ -213,14 +249,18 @@ def solve_continuous_field(
             upper,
         ]
     )
+    skip_rtol = _slab_rtol(slab_skip_rtol)
+    constants = [None] * (len(edges) - 1)
+    approximated = None
+    if constant_permittivity is not None:
+        edges, constants, changed = _homogeneous_runs(
+            edges, constant_permittivity, skip_rtol
+        )
+        if np.any(changed):
+            approximated = np.asarray(constants, dtype=complex), changed
     solutions = []
     state = initial
-    for left, right in zip(edges[:-1], edges[1:]):
-        constant = (
-            constant_permittivity(left, right)
-            if constant_permittivity is not None
-            else None
-        )
+    for left, right, constant in zip(edges[:-1], edges[1:], constants):
         if constant is not None:
 
             def propagate(z, origin=left, y=state.copy(), eps=complex(constant)):
@@ -310,6 +350,11 @@ def solve_continuous_field(
             eps = np.broadcast_to(epsilon(flat), flat.shape).astype(complex).copy()
         except (TypeError, ValueError):
             eps = np.array([epsilon(v) for v in flat], complex)
+        if approximated is not None:
+            effective, changed = approximated
+            region = np.searchsorted(edges[1:-1], flat, side="right")
+            use = changed[region] & (flat >= lower) & (flat <= upper)
+            eps[use] = effective[region[use]]
         eps[flat < lower] = n_substrate**2
         eps[flat > upper] = n_ambient**2
         return eps

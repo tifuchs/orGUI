@@ -13,7 +13,7 @@ from . import CTRoptics
 from ._CTRoptical_liquid import LiquidDisplacement, attached_water_growth
 from ._CTRoptical_modifiers import FilmGain, Layer, OpticalModifierParameters
 from ._CTRoptical_snapshot import freeze_model
-from ._CTRslabs import _width, get_default_slab_size
+from ._CTRslabs import _slab_rtol, _width, get_default_slab_size, slab_skipping
 
 
 @dataclass(frozen=True)
@@ -242,7 +242,10 @@ class OpticalProfileModel(OpticalModifierParameters):
 
     has_coherent_amplitude = False
 
-    def __init__(self, snapshot, *, slice_width=None):
+    def __init__(self, snapshot, *, slice_width=None, slab_skip_rtol=None):
+        self._slab_skip_rtol = (
+            None if slab_skip_rtol is None else _slab_rtol(slab_skip_rtol)
+        )
         self.snapshot = snapshot
         self._use_native_baseline = False
         self.domain_id = None
@@ -273,9 +276,11 @@ class OpticalProfileModel(OpticalModifierParameters):
         slab_size=None,
         slice_width=None,
         water_slice_width=None,
+        slab_skip_rtol=None,
     ):
         """Snapshot the fitted ensemble, with solid and water slice widths in Å.
 
+        A positive slab_skip_rtol permits approximate slab merging in XRR.
         Tanh water smooths the liquid profile and preserves a sharp crystal
         interface. At a coincident solid/liquid onset the native analytic
         DWBA interface can instead smooth their combined jump.
@@ -299,7 +304,7 @@ class OpticalProfileModel(OpticalModifierParameters):
             freeze_model(
                 model, domain_id=domain_id, water_slice_width=water_slice_width
             ),
-            slice_width=slice_width,
+            slice_width=slice_width, slab_skip_rtol=slab_skip_rtol,
         )
         optical._use_native_baseline = owner.dwba.profile.water_solver == "native"
         optical.domain_id = copy.deepcopy(domain_id)
@@ -553,13 +558,14 @@ class OpticalProfileModel(OpticalModifierParameters):
         ident = id(profile)
         if ident not in self._stack_keys:
             self._stack_keys[ident] = _identity(profile)
-        key = self._stack_keys[ident], angle_key, pol
+        rtol = _slab_rtol(self._slab_skip_rtol)
+        key = self._stack_keys[ident], angle_key, pol, rtol
         if key not in self._amplitudes:
             # Bound memory for ad-hoc scans over arbitrarily many angle grids.
             if len(self._amplitudes) >= max(64, 8 * len(self._stack_keys)):
                 self._amplitudes.clear()
             self._amplitudes[key] = profile.reflection_amplitude(
-                self.energy_eV, angles, pol)
+                self.energy_eV, angles, pol, slab_skip_rtol=rtol)
         return self._amplitudes[key]
 
     def reflectivity(self, alpha, polarization="s"):
@@ -597,7 +603,8 @@ class OpticalProfileModel(OpticalModifierParameters):
         """Compare the edited reference against an independent full DWBA evaluation."""
         from ._CTRoptical_validation import validate_dwba
 
-        return validate_dwba(self, source, *args, **kwargs)
+        with slab_skipping(_slab_rtol(self._slab_skip_rtol)):
+            return validate_dwba(self, source, *args, **kwargs)
 
 
 class CrystalOpticalProfile(OpticalModifierParameters):
@@ -674,12 +681,16 @@ class CrystalOpticalProfile(OpticalModifierParameters):
         self._crystal._optical_water_slice_width = value
         self._crystal._optical_profile_enabled = True
 
-    def freeze(self, source=None, *, domain_id=None):
+    def freeze(self, source=None, *, domain_id=None, slab_skip_rtol=None):
         """Freeze the crystalline and liquid reference at the current energy.
 
         The evaluator reads the owning crystal's optical modifiers. Re-freeze
         after changing structural inputs. A height ensemble can be supplied
         as the source to retain its optical field and intensity mixing policy.
+
+        :param slab_skip_rtol: Relative tolerance on both delta and beta for
+            slab reflection. Zero merges identical neighbors only. For example,
+            1e-3 allows a 0.1% change from the retained slab in each component.
         """
         source = self._source if source is None else source
         if getattr(source, "coherent_model", source) is not self._crystal:
@@ -687,7 +698,7 @@ class CrystalOpticalProfile(OpticalModifierParameters):
         evaluator = OpticalProfileModel(
             freeze_model(source, domain_id=domain_id,
                          water_slice_width=self.water_slice_width),
-            slice_width=self.slice_width,
+            slice_width=self.slice_width, slab_skip_rtol=slab_skip_rtol,
         )
         evaluator.modifiers = self.modifiers
         evaluator._crystal_profile = True

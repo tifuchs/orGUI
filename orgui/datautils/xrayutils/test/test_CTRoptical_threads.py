@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from .. import CTRoptics as optics
-from .. import ctr_threads
+from .. import ctr_threads, slab_skipping
 
 
 @pytest.mark.parametrize("polarization", ["s", "p"])
@@ -47,7 +47,7 @@ def test_thread_limit_is_nested_and_restored(monkeypatch):
     solve = optics._CTRcalc_cpp.solve_layered_reflection
 
     def record(*args):
-        calls.append(args[-1])
+        calls.append(args[5])
         return solve(*args)
 
     monkeypatch.setattr(optics._CTRcalc_cpp, "solve_layered_reflection", record)
@@ -61,3 +61,92 @@ def test_thread_limit_is_nested_and_restored(monkeypatch):
     assert calls == [8, 3, 1]
     with pytest.raises(ValueError), ctr_threads(-1):
         pytest.fail("Invalid thread count accepted")
+
+
+@pytest.mark.parametrize("pol", ["s", "p"])
+@pytest.mark.parametrize(
+    "rtol,keep",
+    [
+        (0.0, [0, 1, 3, 4, 5, 6, 8]),
+        (1e-3, [0, 1, 4, 5, 6, 8]),
+    ],
+)
+def test_slab_skipping_respects_contrast_and_boundary_phase(pol, rtol, keep):
+    # Substrate first. The smooth ramp exceeds tolerance after two small
+    # increments. Row 5 changes only absorption, row 6 has a sharp interface.
+    delta = 1e-5 * np.array([1.8, 1, 1, 1.0006, 1.0012, 1.0012, 0, 0, 0])
+    beta = 1e-7 * np.array([1, 1, 1, 1, 1, 2, 0, 0, 0])
+    edges = np.array([-2.0, 1.0, 4.0, 8.0, 16.0, 31.0, 56.0, 74.0])
+    z = np.r_[edges[0] - 1, 0.5 * (edges[1:] + edges[:-1]), edges[-1] + 1]
+    profile = optics.StratifiedProfile(np.column_stack([z, delta, beta]), edges)
+    angles = np.array([0.012, 0.002, 0.0045])
+    actual = profile.reflection_amplitude(10000.0, angles, pol, slab_skip_rtol=rtol)
+    # Independent full-field solver on the stack obtained by hand. Keep the
+    # phase across both vacuum slabs, even though they match the ambient.
+    compact = optics.solve_electric_field(
+        profile.values[keep],
+        10000.0,
+        angles,
+        pol,
+        boundaries=edges[np.array(keep[1:]) - 1],
+    )
+    with slab_skipping(rtol):
+        field = optics.solve_electric_field(
+            profile.values, 10000.0, angles, pol, boundaries=edges
+        )
+    assert len(field.n) == len(profile.values)
+    np.testing.assert_array_equal(field.z_interfaces, edges[::-1])
+    depths = np.sort(np.r_[z, edges, edges - 1e-7])
+    np.testing.assert_allclose(
+        optics.sample_electric_field(field, depths),
+        optics.sample_electric_field(compact, depths),
+        atol=2e-12,
+        rtol=2e-12,
+    )
+    np.testing.assert_allclose(field.t_S, compact.t_S, atol=2e-12, rtol=2e-12)
+    np.testing.assert_allclose(field.r_S, actual, atol=1e-13, rtol=1e-12)
+    np.testing.assert_allclose(actual, compact.r_S, atol=1e-13, rtol=1e-12)
+    full = optics.solve_electric_field(
+        profile.values, 10000.0, angles, pol, boundaries=edges
+    )
+    if rtol == 0:
+        np.testing.assert_allclose(actual, full.r_S, atol=1e-13, rtol=1e-12)
+    else:
+        assert np.max(abs(actual - full.r_S)) > 1e-7
+
+
+def test_slab_skipping_keeps_both_sides_of_a_smooth_tanh_interface():
+    from .._CTRwater_analytic import _interface_fields
+
+    edges = np.array([-5.0, 0.0, 8.0, 19.0, 27.0, 36.0])
+    widths = np.array([0.0, 0.0, 0.0, 1.3, 0.0, 0.0])
+    z = np.r_[edges[0] - 1.0, (edges[1:] + edges[:-1]) / 2, edges[-1] + 1.0]
+    values = np.column_stack(
+        (
+            z,
+            1e-5 * np.array([1.8, 1, 1.0006, 1.0012, 1.00125, 1.0013, 0]),
+            1e-8 * np.array([4, 1, 1, 1, 1, 1, 0]),
+        )
+    )
+    angles = np.array([0.003, 0.007, 0.018])
+    rows = [0, 1, 3, 4, 5, 6]
+    faces = np.array(rows[1:]) - 1
+    expected = _interface_fields(
+        values[rows], edges[faces], widths[faces], 10000.0, angles, "s"
+    )
+    with slab_skipping(1e-3):
+        actual = _interface_fields(values, edges, widths, 10000.0, angles, "s")
+    np.testing.assert_allclose(actual.r_S, expected.r_S, rtol=1e-11, atol=1e-13)
+    depths = np.r_[edges, z]
+    np.testing.assert_allclose(
+        optics.sample_electric_field(actual, depths),
+        optics.sample_electric_field(expected, depths),
+        rtol=1e-11,
+        atol=1e-13,
+    )
+
+
+@pytest.mark.parametrize("rtol", [-1.0, np.nan, np.inf])
+def test_invalid_slab_skipping(rtol):
+    with pytest.raises(ValueError, match="finite and nonnegative"), slab_skipping(rtol):
+        pytest.fail("Invalid tolerance accepted")

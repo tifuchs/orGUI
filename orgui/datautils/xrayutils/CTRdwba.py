@@ -8,10 +8,12 @@ import hashlib
 
 import numpy as np
 
+from ._CTRslabs import _slab_rtol, slab_skipping
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
 from .CTRfilm import EpitaxyInterface, Film, RoughSurface, _FrozenMaterial
 from .CTRoptics import (
     HC_KEV_ANGSTROM,
+    _effective_indices,
     LayeredElectricField,
     StratifiedProfile,
     _internal_plane_geometry,
@@ -507,6 +509,7 @@ class PreparedOpticalReference:
     k0: float
     fingerprint: bytes
     continuous: object = None
+    slab_skip_rtol: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1625,8 +1628,12 @@ class DWBAState:
         boundaries = _readonly_array(profile.boundaries, np.float64)
         energy_eV = float(self._crystal.uc_bulk._E)
         energy_bytes = np.asarray([energy_eV], dtype=np.float64)
+        slab_solver = profile.continuous is None or getattr(
+            profile.continuous, "uses_slab_solver", False
+        )
+        rtol = _slab_rtol()
         simplification = np.asarray(
-            [_OPTICAL_DELTA_TOLERANCE, _OPTICAL_BETA_TOLERANCE],
+            [_OPTICAL_DELTA_TOLERANCE, _OPTICAL_BETA_TOLERANCE, rtol],
             dtype=np.float64,
         )
         fingerprint = _hash_arrays(values, boundaries, energy_bytes, simplification)
@@ -1639,12 +1646,13 @@ class DWBAState:
             return cached
         self._cache_counters["reference_misses"] += 1
         wavelength = HC_KEV_ANGSTROM / (energy_eV * 1e-3)
+        n = np.ascontiguousarray((1.0 - values[:, 1] - 1j * values[:, 2])[::-1])
+        if slab_solver:
+            n = _effective_indices(n, rtol, getattr(profile.continuous, "widths", None))
         reference = PreparedOpticalReference(
             profile=StratifiedProfile(values, boundaries),
-            n=_readonly_array(
-                (1.0 - values[:, 1] - 1j * values[:, 2])[::-1],
-                np.complex128,
-            ),
+            n=_readonly_array(n, np.complex128),
+            slab_skip_rtol=rtol,
             energy_eV=energy_eV,
             k0=2.0 * np.pi / wavelength,
             fingerprint=fingerprint,
@@ -1730,9 +1738,10 @@ class DWBAState:
             key = (reference.fingerprint, polarization, unique.tobytes())
             if key not in self._field_cache:
                 self._cache_counters["field_misses"] += len(unique)
-                self._field_cache[key] = reference.continuous.solve(
-                    unique, polarization
-                )
+                with slab_skipping(reference.slab_skip_rtol):
+                    self._field_cache[key] = reference.continuous.solve(
+                        unique, polarization
+                    )
                 while len(self._field_cache) > self._field_cache_capacity:
                     self._field_cache.popitem(last=False)
             else:
@@ -1767,6 +1776,7 @@ class DWBAState:
                 np.asarray(missing_values),
                 polarization,
                 boundaries=reference.profile.boundaries,
+                slab_skip_rtol=reference.slab_skip_rtol,
             )
             if not np.array_equal(solved.n, reference.n):
                 raise RuntimeError("The solved field does not use its frozen n0.")

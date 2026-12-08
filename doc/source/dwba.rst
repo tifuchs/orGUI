@@ -1010,6 +1010,26 @@ extension uses an occupied-thickness criterion.
    profile.water_solver = "native"   # continuous Maxwell solve for erf water
    profile.water_solver = "slab"     # Parratt on the cell-averaged water profile
 
+XRR and DWBA combine adjacent finite slabs with identical refractive index
+during propagation. The optical profile and its atomic depth coordinates retain
+their original resolution. For an approximate fit, set a relative tolerance
+on both delta and beta in the calculation context. Each candidate slab is
+compared with the last retained medium going upwards from the substrate.
+
+.. code-block:: python
+
+   from orgui.datautils.xrayutils import slab_skipping
+
+   with slab_skipping(1e-3):  # 0.1% relative optical contrast
+       R = crystal.specular_reflectivity(alpha)
+       ctr = crystal.dwba.evaluate(h, k, l)
+
+The tolerance applies to local optical constants. Compare against
+``slab_skipping(0)`` to measure its effect on a fitted intensity. DWBA returns
+the fields at every original interface. Analytic tanh propagation preserves
+both sides of a smooth interface. The continuous Maxwell solver combines
+only intervals identified as homogeneous and integrates the varying profile.
+
 The native solver follows the water model's ``optical_reference``: numerical
 Maxwell propagation for finite-width erf, analytic s-polarized interfaces for
 finite-width tanh, and sharp Fresnel interfaces for sharp water. In native mode

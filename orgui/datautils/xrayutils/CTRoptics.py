@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
+from ._CTRslabs import _slab_rtol, slab_skipping
 from ._CTRthreads import get_ctr_threads
 
 
@@ -131,14 +132,23 @@ class StratifiedProfile:
         centers = np.r_[edges[0] - 1., edges[:-1] + np.diff(edges) / 2, edges[-1] + 1.]
         return cls(np.column_stack((centers, media)), edges)
 
-    def reflection_amplitude(self, energy_eV, alpha, polarization="s"):
-        """Evaluate the optical reflection amplitude at glancing angles in radians."""
+    def reflection_amplitude(
+        self, energy_eV, alpha, polarization="s", *, slab_skip_rtol=None
+    ):
+        """Evaluate the optical reflection amplitude at glancing angles in radians.
+
+        :param slab_skip_rtol: Relative tolerance on both delta and beta when
+            merging adjacent finite slabs for reflection. Zero merges identical
+            media. Continuous solvers apply it only to homogeneous intervals.
+        """
         if self.continuous is not None:
             angles = np.asarray(alpha, dtype=float)
-            field = self.continuous.solve(angles.reshape(-1), polarization)
+            with slab_skipping(_slab_rtol(slab_skip_rtol)):
+                field = self.continuous.solve(angles.reshape(-1), polarization)
             return np.asarray(field.r_S).reshape(angles.shape)
         return _specular_reflection(
-            self.values, energy_eV, alpha, polarization, boundaries=self.boundaries)
+            self.values, energy_eV, alpha, polarization, boundaries=self.boundaries,
+            slab_skip_rtol=slab_skip_rtol)
 
 
 def optical_profile(unit_cell, include_coherent_domains=True):
@@ -745,7 +755,7 @@ def _layered_solver_inputs(profile, energy_eV, alpha, polarization, boundaries):
 
 
 def solve_electric_field(
-    profile, energy_eV, alpha, polarization="s", boundaries=None
+    profile, energy_eV, alpha, polarization="s", boundaries=None, *, slab_skip_rtol=None
 ):
     """Solve the layered electric field with Renaud signed wavevectors.
 
@@ -776,10 +786,32 @@ def solve_electric_field(
     :returns:
         Immutable per-medium electric-field amplitudes.
     :rtype: LayeredElectricField
+    :param slab_skip_rtol: Override the current relative slab-merging tolerance.
+        Fields are returned at every original interface, using the effective index.
     """
     n, z_interfaces, k0, angles, angle_shape = _layered_solver_inputs(
         profile, energy_eV, alpha, polarization, boundaries
     )
+    n = _effective_indices(n, _slab_rtol(slab_skip_rtol))
+    return _field_from_inputs(n, z_interfaces, k0, angles, angle_shape, polarization)
+
+
+def _effective_indices(n, rtol, widths=None):
+    """Keep both media of each finite-width analytic interface fixed."""
+    if not rtol:
+        return n
+    if widths is None or not np.any(widths):
+        return _CTRcalc_cpp.effective_refractive_indices(n, rtol)
+    cuts = np.flatnonzero(widths[::-1]) + 1
+    return np.concatenate(
+        [
+            _CTRcalc_cpp.effective_refractive_indices(part, rtol)
+            for part in np.split(n, cuts)
+        ]
+    )
+
+
+def _field_from_inputs(n, z_interfaces, k0, angles, angle_shape, polarization):
     result = _CTRcalc_cpp.solve_layered_electric_field(
         n, z_interfaces, k0, angles, polarization, get_ctr_threads()
     )
@@ -869,14 +901,15 @@ def sample_electric_field(field, z):
 
 
 def _specular_reflection(
-    profile, energy_eV, alpha, polarization, boundaries=None
+    profile, energy_eV, alpha, polarization, boundaries=None, *, slab_skip_rtol=None
 ):
     """Return complex surface reflection at glancing angles in radians."""
     n, z_interfaces, k0, angles, shape = _layered_solver_inputs(
         profile, energy_eV, alpha, polarization, boundaries
     )
     reflection = _CTRcalc_cpp.solve_layered_reflection(
-        n, z_interfaces, k0, angles, polarization, get_ctr_threads()
+        n, z_interfaces, k0, angles, polarization, get_ctr_threads(),
+        _slab_rtol(slab_skip_rtol),
     )
     if not shape:
         return complex(reflection[0])

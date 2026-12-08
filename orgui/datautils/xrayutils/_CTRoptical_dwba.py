@@ -30,6 +30,8 @@ def _at(profile, centers):
 class _SlabErfReference(_WaterReference):
     """Retain erf material metadata while propagating on the shared XRR slabs."""
 
+    uses_slab_solver = True
+
     def solve(self, angles, polarization):
         """Return the waves on the rendered density profile at angles in radians."""
         return solve_electric_field(
