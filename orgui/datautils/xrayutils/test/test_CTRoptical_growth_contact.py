@@ -1,5 +1,7 @@
 """Regression oracles for attaching added solid to rough, terminated films."""
 
+from functools import cache
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
@@ -7,30 +9,9 @@ from scipy.special import ndtr
 
 from ..CTRdistributions import PoissonProfile
 from ..CTRopticalfit import OpticalProfileModel
-from ..CTRutil import generate_surface_termination_cells
-from ._poisson_oracle import layered_cell, poisson_crystal
-from .test_CTRwater import _water
+from ._finite_optical_models import _stack
 
-
-def _stack(profile, width, termination, wet=False):
-    # Alternating C and O planes, 3 Å apart. For the four-plane terminations,
-    # edit only the outer plane of the C-ending variant.
-    bank = None
-    if termination != "primitive":
-        cell = layered_cell(2, "film")
-        bank = generate_surface_termination_cells(
-            cell.supercell((1, 1, 2)), cell.layer_cycle
-        )
-        occupancy = {"four-plane": 1.0, "half-top": 0.5, "vacant-top": 0.0}[termination]
-        end = bank[0.0]
-        outer = end.basis[:, 3] == end.basis[:, 3].max()
-        assert outer.sum() == 1
-        end.basis[outer, 6] = end.basis_0[outer, 6] = occupancy
-    crystal, surface = poisson_crystal(profile, w_base=width, termination_cells=bank)
-    if wet:
-        surface.attach_water(_water("step_sharp"))
-    crystal.setEnergy(10000.0)
-    return crystal
+FILM_LAYERS = 16
 
 
 @pytest.fixture(
@@ -56,30 +37,37 @@ def surface_law(request):
 
 
 @pytest.fixture(scope="module")
-def reference_fronts(surface_law, termination):
-    lower, upper = surface_law.support()
-    changes = np.arange(lower + 1, upper + 2)
-    probabilities = surface_law.probability(changes)
-    changes, probabilities = (
-        changes[probabilities > 0],
-        probabilities[probabilities > 0],
-    )
-    # Independently assemble a sharp dry crystal for each possible termination.
-    # A vacant top plane can leave explicit zero-density rows above the solid.
-    tops = []
-    for change in changes:
-        flat = _stack(PoissonProfile(0, offset=int(change)), 16, termination)
+def reference_fronts(termination):
+    """Solve each deterministic dry termination independently of the rough model."""
+
+    @cache
+    def front(change):
+        flat = _stack(PoissonProfile(0, offset=change), FILM_LAYERS, termination)
+        # Isolate the film. The last surviving plane can overlap the substrate.
+        flat.uc_bulk.basis[:, 6] = flat.uc_bulk.basis_0[:, 6] = 0
         profile = flat.stratified_optical_profile()
-        tolerance = 32 * np.finfo(float).eps * np.max(np.abs(profile.delta))
-        last = np.flatnonzero(profile.delta[:-1] > tolerance)[-1]
-        tops.append(profile.boundaries[last])
-    return np.asarray(tops), probabilities / probabilities.sum()
+        last = np.flatnonzero(profile.delta[:-1] > 1e-16)[-1]
+        return profile.boundaries[last]
+
+    return front
 
 
 @pytest.fixture(scope="module", params=[False, True], ids=["dry", "attached-water"])
 def frozen(surface_law, termination, request):
-    crystal = _stack(surface_law, 16, termination, wet=request.param)
-    return OpticalProfileModel.from_model(crystal).snapshot
+    crystal = _stack(surface_law, FILM_LAYERS, termination, wet=request.param)
+    snapshot = OpticalProfileModel.from_model(crystal).snapshot
+    states = snapshot.groups[0].states
+    heights = np.array([s.state_id for s in states])
+    weights = np.array([s.probability for s in states])
+    # These fixtures use a signed Poisson change and a fractional offset in [0, 1).
+    mean = surface_law.mean_change + surface_law.offset
+    variance = abs(surface_law.mean_change) + surface_law.offset * (
+        1 - surface_law.offset
+    )
+    assert_allclose(weights.sum(), 1.0, atol=1e-12, rtol=0)
+    assert_allclose(weights @ heights, mean, atol=1e-8, rtol=0)
+    assert_allclose(weights @ (heights - mean) ** 2, variance, atol=1e-7, rtol=0)
+    return snapshot
 
 
 def _positive_mean(mu, sigma):
@@ -104,11 +92,8 @@ def test_added_profile_matches_independent_terraces(
     frozen, reference_fronts, kind, mu, sigma
 ):
     model = OpticalProfileModel(frozen)
-    (state,) = frozen.groups[0].states
-    film = state.films["film"]
-    tops, weights = reference_fronts
-    assert_allclose(film.growth_heights, tops, rtol=0, atol=1e-10)
-    assert_allclose(film.growth_weights, weights, rtol=0, atol=1e-12)
+    states = frozen.groups[0].states
+    material_density = states[0].films["film"].material_density
     if kind == "growth":
         # Choose the underlying normal, then pass the physical mean and rms
         # of its nonnegative thickness to the public fitting API.
@@ -116,7 +101,7 @@ def test_added_profile_matches_independent_terraces(
         second = mu * mean + sigma**2 * ndtr(mu / sigma) if sigma else mean**2
         rms = np.sqrt(max(0.0, second - mean**2))
         model.augment_film("film", extension=mean, extension_roughness=rms)
-        density = film.material_density
+        density = material_density
     else:
         mean, density = 2.5, 0.15
         model.add_layer(
@@ -130,36 +115,50 @@ def test_added_profile_matches_independent_terraces(
             volume_fraction=0.4,
         )
 
-    (rendered,) = model.state_profiles()
-    edges = rendered.total.boundaries
-    dz = edges[:, None] - tops
-    if kind == "growth":
-        # Integral from the edge to z of P(thickness > z-edge).
-        lengths = mean - _positive_mean(mu - np.maximum(dz, 0.0), sigma)
-    else:
-        # Expected overlap with a box whose two edges have a common Gaussian shift.
-        lengths = _positive_mean(dz - mu, sigma) - _positive_mean(dz - mu - mean, sigma)
-    expected = density * (lengths @ weights)
-    actual = np.r_[0.0, np.cumsum(rendered.extra_rho[1:-1] * np.diff(edges))]
-    assert_allclose(actual, expected - expected[0], rtol=1e-8, atol=1e-10)
-    assert model.added_areal_density() == pytest.approx(density * mean, rel=1e-8)
-    if state.water is not None:
-        water = state.water
-        onset = water.placement_heights + water.local_edges[0]
+    for state, rendered in zip(states, model.state_profiles(), strict=True):
+        if state.state_id == -FILM_LAYERS:
+            # The film is exhausted at this height. An edit anchored to it adds nothing.
+            assert_allclose(rendered.extra_rho, 0.0)
+            assert_allclose(rendered.water_delta_rho, 0.0)
+            continue
+        top = reference_fronts(state.state_id)
+        assert_allclose(state.films["film"].growth_heights, [top], atol=1e-10, rtol=0)
+        assert_allclose(state.films["film"].growth_weights, [1.0])
+        edges = rendered.total.boundaries
+        dz = edges - top
         if kind == "growth":
-            above_water = np.maximum(edges[:, None] - onset, 0.0)
-            excluded = mean - _positive_mean(mu - above_water, sigma)
+            lengths = mean - _positive_mean(mu - np.maximum(dz, 0.0), sigma)
         else:
-            # A cap excludes 40% of its volume only where water is present.
-            wet_start = onset - tops - mu
-            below = _positive_mean(wet_start, sigma) - _positive_mean(
-                wet_start - mean, sigma
+            lengths = _positive_mean(dz - mu, sigma) - _positive_mean(
+                dz - mu - mean, sigma
             )
-            excluded = 0.4 * np.maximum(lengths - below, 0.0)
-        expected_water = -water.bulk_rho * (excluded @ weights)
-        actual_water = np.r_[
-            0.0, np.cumsum(rendered.water_delta_rho[1:-1] * np.diff(edges))
-        ]
-        assert_allclose(
-            actual_water, expected_water - expected_water[0], rtol=1e-8, atol=1e-10
-        )
+        actual = np.r_[0.0, np.cumsum(rendered.extra_rho[1:-1] * np.diff(edges))]
+        assert_allclose(actual, density * (lengths - lengths[0]), rtol=1e-8, atol=1e-10)
+        if state.water is not None:
+            water = state.water
+            (onset,) = water.placement_heights + water.local_edges[0]
+            if kind == "growth":
+                excluded = mean - _positive_mean(
+                    mu - np.maximum(edges - onset, 0.0), sigma
+                )
+            else:
+                start = onset - top - mu
+                below = _positive_mean(start, sigma) - _positive_mean(
+                    start - mean, sigma
+                )
+                excluded = 0.4 * np.maximum(lengths - below, 0.0)
+            actual_water = np.r_[
+                0.0, np.cumsum(rendered.water_delta_rho[1:-1] * np.diff(edges))
+            ]
+            assert_allclose(
+                actual_water,
+                -water.bulk_rho * (excluded - excluded[0]),
+                rtol=1e-8,
+                atol=1e-10,
+            )
+    surviving = sum(
+        state.probability for state in states if state.state_id > -FILM_LAYERS
+    )
+    assert model.added_areal_density() == pytest.approx(
+        density * mean * surviving, rel=1e-8
+    )

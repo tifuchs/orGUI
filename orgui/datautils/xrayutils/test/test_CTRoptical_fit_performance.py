@@ -9,7 +9,7 @@ import pytest
 from .. import CTRcalc, CTRdwba, CTRopt, CTRopticalfit, CTRoptics, CTRplotutil
 from .. import _CTRsurface_states
 from ..CTRincoherent import SurfaceHeightDomains
-from .test_CTRincoherent_dwba import _model as _height_model
+from ._finite_optical_models import height_model, finite_ruo2
 from .test_CTRopt_dwba import _crystal, _ctr
 
 
@@ -82,12 +82,7 @@ def _observe_work(monkeypatch):
 @pytest.mark.parametrize("reference", ["layered", "tanh", "erf"])
 def test_attached_water_trials_reuse_frozen_optics(reference, monkeypatch):
     """Changing wet-film extension uses one batched slab solve per s-polarized rod."""
-    from pathlib import Path
-
-    root = Path(CTRcalc.__file__).resolve().parents[3]
-    source = CTRcalc.SXRDCrystal.fromFile(
-        root / f"examples/CTR/RuO2_TiO2_water_{reference}.xtal"
-    )
+    source = finite_ruo2(reference)
     model = CTRopticalfit.OpticalProfileModel.from_model(source)
     growth = model.augment_film("RuO2", extension=1.0, extension_roughness=0.5)
     growth.addFitParameter("extension", limits=(0.0, 10.0))
@@ -119,7 +114,7 @@ def test_no_atomistic_work_and_bounded_solves_per_proposal(
     if policy == "domains":
         source = crystal = _orientation_domains(state_count)
     else:
-        source = _height_model(policy=policy)
+        source = height_model(policy=policy)
         crystal = source.coherent_model
     model = CTRopticalfit.OpticalProfileModel.from_model(source)
     assert sum(len(g.states) for g in model.snapshot.groups) == state_count

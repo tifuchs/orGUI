@@ -112,7 +112,7 @@ Master sources for these contracts are `_CTRdomains._DomainPlan.select`, `CTRdwb
 
 ## Performance regression tests
 
-Use the shipped `examples/CTR/RuO2_TiO2_Poisson_etching.xtal` and `doc/source/_static/ctr_ruo2_tio2_00l.ctr` for a representative workflow. Record the accepted `L` endpoints and point count once established. Include a synthetic three-medium film to isolate numerical correctness and a finer angle grid to expose scaling. Add 1-, 4-, and 8-state cases using the fixtures/patterns in `benchmarks/benchmark_ctr_domain_components.py`, including orientations sharing optical stacks and terraces with genuinely different thicknesses. Record active domain/height counts and unique optical stacks separately. Keep identical model, grid, modifiers, polarization, resolution, slab accuracy, and proposals in paired comparisons.
+Use the dry finite film obtained by detaching the water from `examples/CTR/RuO2_TiO2_finite_film_water.xtal` and `doc/source/_static/ctr_ruo2_tio2_00l.ctr` for a representative workflow. Record the accepted `L` endpoints and point count once established. Include a synthetic three-medium film to isolate numerical correctness and a finer angle grid to expose scaling. Add 1-, 4-, and 8-state cases using the fixtures/patterns in `benchmarks/benchmark_ctr_domain_components.py`, including orientations sharing optical stacks and terraces with genuinely different thicknesses. Record active domain/height counts and unique optical stacks separately. Keep identical model, grid, modifiers, polarization, resolution, slab accuracy, and proposals in paired comparisons.
 
 | Proposed test | How to run it | Pass condition |
 |---|---|---|

@@ -5,7 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from ..CTRdistributions import PoissonProfile
-from .test_CTRoptical_growth_contact import _stack
+from ._finite_optical_models import _stack
 from .test_CTRoptical_validation import _measurement
 from .test_CTRwet_orientation_dwba import _wet_flat, _wet_wrapper
 

@@ -19,7 +19,8 @@ from .._CTRoptical_snapshot import (
     OpticalState,
 )
 from .test_CTRdissolution import _flat
-from ._poisson_oracle import flat_height_crystal, height_states, poisson_crystal
+from ._poisson_oracle import flat_height_crystal, height_states
+from ._finite_optical_models import _stack
 
 
 def _snapshot(coverage=0.6, shift=0.0):
@@ -84,8 +85,7 @@ def test_added_material_touches_last_occupied_slab(edit):
 
 def test_rough_film_grows_from_each_terraces_own_optical_edge():
     profile = PoissonProfile(0, offset=0.25)
-    crystal, _ = poisson_crystal(profile)
-    crystal.setEnergy(10000.)
+    crystal = _stack(profile, 4, "primitive")
     model = OpticalProfileModel.from_model(crystal)
     heights, probabilities = height_states(profile)
     edges = []
@@ -94,12 +94,14 @@ def test_rough_film_grows_from_each_terraces_own_optical_edge():
         flat.setEnergy(10000.)
         edges.append(flat.stratified_optical_profile().boundaries[-1])
     assert len(edges) == 2
-    film = model.snapshot.groups[0].states[0].films["film"]
-    assert_allclose(film.growth_heights, edges)
+    states = model.snapshot.groups[0].states
+    assert_allclose([s.films["film"].growth_heights.item() for s in states], edges)
+    assert_allclose([s.probability for s in states], probabilities)
+    density = states[0].films["film"].material_density
     model.augment_film("film", extension=0.5)
     for edge, probability in zip(edges, probabilities):
         rho = model.added_electron_density([edge - 0.01, edge + 0.01])[1]
-        assert_allclose(rho, [0., film.material_density * probability])
+        assert_allclose(rho, [0., density * probability])
 
 
 @pytest.mark.parametrize("t,sigma", [(8.0, 0.0), (8.0, 2.0), (0.02, 3.0), (10.0, 0.01)])

@@ -5,7 +5,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from .. import CTRcalc, CTRopt, CTRopticalfit, CTRplotutil, CTRuc
-from .test_CTRincoherent_dwba import _model as _height_model
+from ._finite_optical_models import height_model
 from .test_CTRopt_dwba import _crystal, _ctr
 
 
@@ -101,7 +101,7 @@ def test_failed_refreeze_recovers_previous_trial(monkeypatch):
 
 @pytest.mark.parametrize("policy", ["shared", "state_specific"])
 def test_wrapped_fit_preserves_terrace_policy(policy):
-    source = _height_model(policy=policy)
+    source = height_model(policy=policy)
     crystal = source.coherent_model
     gain = crystal.dwba.profile.augment_film("film", density_gain=0.1)
     gain.addFitParameter("density_gain", limits=(0.0, 0.4))

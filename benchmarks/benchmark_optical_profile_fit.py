@@ -27,8 +27,9 @@ def _fixture(args):
     rod.scan_geometry = CTRplotutil.CTRScanGeometry("eq")
     if args.states == 1:
         source = CTRcalc.SXRDCrystal.fromFile(
-            str(root / "examples/CTR/RuO2_TiO2_Poisson_etching.xtal")
+            str(root / "examples/CTR/RuO2_TiO2_finite_film_water.xtal")
         )
+        source["RuO2surface"].attach_water(None)
         return source, rods, "RuO2"
 
     from orgui.datautils.xrayutils.test.test_CTRoptical_fit_performance import (
@@ -38,9 +39,9 @@ def _fixture(args):
     if args.ensemble == "domains":
         return _orientation_domains(args.states), rods, "film"
 
-    from orgui.datautils.xrayutils.test.test_CTRincoherent_dwba import _model
+    from orgui.datautils.xrayutils.test._finite_optical_models import height_model
 
-    source = _model(policy="state_specific")
+    source = height_model(policy="state_specific")
     # Keep two distinct physical terrace heights in each in-plane orientation.
     n = args.states // 2
     angles = np.arange(n) * (2 * np.pi / n)
@@ -481,9 +482,13 @@ def main():
         machine=platform.node(),
         host=platform.platform(),
         cpu=platform.processor(),
-        workload="RuO2/TiO2 reference"
+        workload="finite-film RuO2/TiO2"
         if args.states == 1
-        else "synthetic " + args.ensemble,
+        else (
+            "synthetic finite-film terraces"
+            if args.ensemble == "terraces"
+            else "synthetic domains"
+        ),
         slice_width=args.slice_width,
         threads=args.threads,
         pairs=runs,

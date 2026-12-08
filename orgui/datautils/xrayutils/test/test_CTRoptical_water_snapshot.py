@@ -6,12 +6,10 @@ import numpy as np
 import pytest
 
 from ..CTRcalc import SXRDCrystal
-from ..CTRdistributions import PoissonProfile
-from ..CTRfilm import Film, LegacySurfaceBoundary, PoissonSurface
+from ._finite_optical_models import finite_ruo2
 from ..CTRcontinuous import solve_continuous_field
 from ..CTRopticalfit import OpticalProfileModel
 from ..CTRoptics import solve_electric_field
-from ..CTRutil import generate_surface_termination_cells
 from .._CTRoptical_snapshot import freeze_model
 from .test_CTRfinite_terrace_water import _wet_model
 from .test_CTRwet_orientation_dwba import _wet_flat, _wet_wrapper
@@ -24,20 +22,13 @@ def _example(kind):
 
 @pytest.mark.parametrize("wet", [False, True])
 def test_ruo2_extension_contacts_the_reference_film(wet):
-    source = _example("erf")
-    cell = source["RuO2"].unitcell
-    bank = generate_surface_termination_cells(
-        cell.supercell((1, 1, 2)), cell.layer_cycle)
-    surface = PoissonSurface(bank, name="surface", profile=PoissonProfile(0),
-                             boundary=LegacySurfaceBoundary())
-    crystal = SXRDCrystal(source.uc_bulk, Film(cell, width_layers=17, name="RuO2"),
-                          surface, stacking=np.array([1, 2]))
-    crystal.setEnergy(20000)
+    crystal = finite_ruo2()
+    surface = crystal["RuO2surface"]
+    water = surface.water
+    surface.attach_water(None)
     edge = crystal.stratified_optical_profile().boundaries[-1]
     assert edge == pytest.approx(54.0012)
     if wet:
-        water = source["RuO2surface"].water
-        source["RuO2surface"].attach_water(None)
         surface.attach_water(water)
     model = OpticalProfileModel.from_model(crystal)
     state = model.snapshot.groups[0].states[0]
@@ -53,7 +44,7 @@ def test_ruo2_extension_contacts_the_reference_film(wet):
 
 @pytest.mark.parametrize("kind", ["layered", "erf", "tanh"])
 def test_attached_liquid_has_separate_solid_inventory_and_column_placements(kind):
-    source = _example(kind)
+    source = finite_ruo2(kind)
     snapshot = freeze_model(source)
     state = snapshot.groups[0].states[0]
     liquid = state.water
@@ -212,7 +203,7 @@ def test_partial_water_coverage_is_separate_from_conditional_column(kind):
 
 
 def test_separate_liquid_domain_translation_preserves_water_terrace_identity():
-    crystal = _example("tanh")
+    crystal = finite_ruo2("tanh")
     base = freeze_model(crystal).groups[0].states[0]
     local_shift = np.array([0.0, 0.0, 0.2])
     motif = np.column_stack((np.eye(3), local_shift))

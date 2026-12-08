@@ -8,7 +8,7 @@ from numpy.testing import assert_allclose
 
 from ..CTRcalc import SXRDCrystal
 from ..CTRdistributions import RecenteredSkellamProfile
-from ..CTRfilm import Film, LegacySurfaceBoundary, SkellamSurface
+from ..CTRfilm import Film, SkellamSurface
 from ..CTRopt import CTROptAngleCorrection, CTROptimizer
 from ..CTRplotutil import CTR, CTRCollection
 from ..CTRresolution import GaussianResolution
@@ -53,9 +53,7 @@ def _plain_amplitudes(turn, hkl=_HKL):
 def _wrapper(kappa):
     cell = _material(0)
     film = Film(cell, width_layers=6, name="film")
-    surface = SkellamSurface(
-        copy.deepcopy(cell), boundary=LegacySurfaceBoundary(), name="surface"
-    )
+    surface = SkellamSurface(copy.deepcopy(cell), name="surface")
     crystal = _stack([film, surface])
     # Cartesian active rotations and zero translation in reference fractions.
     placements = [

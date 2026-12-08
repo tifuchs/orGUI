@@ -9,7 +9,7 @@ from numpy.testing import assert_allclose
 
 from ..CTRcalc import SXRDCrystal
 from .test_CTRdissolution import _flat
-from .test_CTRoptical_water_snapshot import _example
+from ._finite_optical_models import finite_ruo2
 
 
 def _edited():
@@ -109,16 +109,16 @@ def test_reject_malformed_optical_record(field, value):
 
 @pytest.mark.parametrize("setting", ["slice_width", "water_slice_width"])
 def test_inspection_is_passive_and_explicit_default_width_round_trips(setting):
-    crystal = _example("tanh")
+    crystal = finite_ruo2("tanh")
     angles = np.array([0.005, 0.013, 0.08])
     before = crystal.specular_reflectivity(angles)
-    legacy = crystal.toStr()
-    assert '"optical_profile"' not in legacy
-    restored = SXRDCrystal.fromStr(legacy)
+    original = crystal.toStr()
+    assert '"optical_profile"' not in original
+    restored = SXRDCrystal.fromStr(original)
     assert not getattr(restored, "_optical_profile_enabled", False)
     profile = crystal.dwba.profile
     width = getattr(profile, setting)
-    assert crystal.toStr() == legacy
+    assert crystal.toStr() == original
     assert_allclose(crystal.specular_reflectivity(angles), before, atol=0, rtol=0)
     setattr(profile, setting, width)
     activated = SXRDCrystal.fromStr(crystal.toStr())
