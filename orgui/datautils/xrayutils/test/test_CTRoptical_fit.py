@@ -9,6 +9,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from scipy.special import ndtr
 
 from .. import CTRoptics
+from ..CTRdistributions import PoissonProfile
 from ..CTRopticalfit import OpticalProfileModel
 from .._CTRoptical_modifiers import _Growth, _growth_shape
 from .._CTRoptical_snapshot import (
@@ -18,6 +19,7 @@ from .._CTRoptical_snapshot import (
     OpticalState,
 )
 from .test_CTRdissolution import _flat
+from ._poisson_oracle import flat_height_crystal, height_states, poisson_crystal
 
 
 def _snapshot(coverage=0.6, shift=0.0):
@@ -59,6 +61,45 @@ def test_frozen_no_edits_matches_crystal_and_is_independent():
     xtal.setEnergy(9000.0)
     assert_array_equal(model.reflectivity(angles), original)
     assert model.added_areal_density() == 0.0
+
+
+@pytest.mark.parametrize(
+    "edit", ["extension", "rough extension", "film cap", "surface cap"])
+def test_added_material_touches_last_occupied_slab(edit):
+    crystal = _flat(3)
+    model = OpticalProfileModel.from_model(crystal)
+    # Independent solid/ambient interface from the unedited optical solver.
+    edge = crystal.stratified_optical_profile().boundaries[-1]
+    if edit.endswith("cap"):
+        anchor = "surface" if edit == "surface cap" else ("flat", "top")
+        model.add_layer("cap", anchor=anchor, material="flat", thickness=4.,
+                        electron_density=.1, roughness=0.)
+    else:
+        model.augment_film("flat", extension=4.,
+                           extension_roughness=1. if edit == "rough extension" else 0.)
+    below, above = model.added_electron_density([edge - 1e-5, edge + 1e-5])[1]
+    assert below == 0.
+    assert above > 0.
+
+
+def test_rough_film_grows_from_each_terraces_own_optical_edge():
+    profile = PoissonProfile(0, offset=0.25)
+    crystal, _ = poisson_crystal(profile)
+    crystal.setEnergy(10000.)
+    model = OpticalProfileModel.from_model(crystal)
+    heights, probabilities = height_states(profile)
+    edges = []
+    for h in heights:
+        flat = flat_height_crystal(h)
+        flat.setEnergy(10000.)
+        edges.append(flat.stratified_optical_profile().boundaries[-1])
+    assert len(edges) == 2
+    film = model.snapshot.groups[0].states[0].films["film"]
+    assert_allclose(film.growth_heights, edges)
+    model.augment_film("film", extension=0.5)
+    for edge, probability in zip(edges, probabilities):
+        rho = model.added_electron_density([edge - 0.01, edge + 0.01])[1]
+        assert_allclose(rho, [0., film.material_density * probability])
 
 
 @pytest.mark.parametrize("t,sigma", [(8.0, 0.0), (8.0, 2.0), (0.02, 3.0), (10.0, 0.01)])

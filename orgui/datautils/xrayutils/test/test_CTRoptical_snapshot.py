@@ -51,7 +51,7 @@ def test_freeze_bulk_and_asymmetric_film_on_physical_boundaries():
             # A three-layer film contains the first structural layer twice.
             count = sum(expected) + sum(expected[cell.basis[:, 7] == cell.layers[0]])
             assert film.rho[1:-1] @ thickness == pytest.approx(count / cell.uc_area)
-            assert_allclose([film.bottom, film.top], [0, 9])
+            assert_allclose([film.bottom, film.top], [0, 7.5])
             assert_allclose(film.growth_weights, [1.0])
             digest = snap.source_fingerprint
             crystal["flat"].unitcell.basis[:, 1] += 0.12
@@ -95,7 +95,7 @@ def test_freeze_height_distribution_preserves_film_exhaustion(policy):
     assert_allclose([empty.probability, occupied.probability], [0.65, 0.35])
     assert np.all(empty.films["film"].rho == 0.0)
     assert empty.films["film"].growth_weights.size == 0
-    assert_allclose(occupied.films["film"].growth_heights, [3.0])
+    assert_allclose(occupied.films["film"].growth_heights, [1.5])
     assert_allclose(occupied.films["film"].growth_weights, [1.0])
 
 

@@ -12,7 +12,7 @@ from .CTRcalc import SXRDCrystal
 from .CTRdwba import _hash_record_geometry
 from .CTRfilm import Film, RoughSurface
 from .CTRincoherent import SurfaceHeightDomains
-from .CTRoptics import HC_KEV_ANGSTROM, StratifiedProfile
+from .CTRoptics import HC_KEV_ANGSTROM, StratifiedProfile, _optical_profile
 from .CTRuc import WaterModel
 from .CTRutil import atomic_number, special_numbers
 from ._CTRincoherent_dwba import _flat_crystal
@@ -259,17 +259,33 @@ def _material_sources(parent):
     return result, surfaces
 
 
-def _film(parent, film, weight, surface, state, captured):
-    records, atomic, profile, _ = captured
-    cell = film.unitcell
-    count, forward = _composition(cell)
-    if count <= 0:
-        raise ValueError(f"Film {film.name!r} has no defined material composition")
-    material_optics = forward / count
-    shift = parent._selected_placements.get(film.name)
+def _terrace_optical_tops(surface):
+    """Upper edge of each populated termination's outer optical plane, in Å."""
+    candidates = surface._profile_candidates()
+    layers = candidates.layer_numbers[candidates.exposed_probability > 0]
+    tops = []
+    for layer in layers:
+        geometry = surface._layer_domain_geometry(int(layer))
+        cell = copy.copy(geometry.surface_uc)
+        cell.coherentDomainMatrix = [
+            surface._with_below_translation(geometry.surface_matrix, cell)]
+        cell.coherentDomainOccupancy = [1.]
+        planes = _optical_profile(cell, thickness=True)
+        occupied = planes[np.any(planes[:, 1:3] != 0., axis=1)]
+        if len(occupied):
+            top = np.max(occupied[:, 0] + occupied[:, 3] / 2)
+        else:
+            # Empty termination planes expose the material below the cell.
+            top = np.min(planes[:, 0] - planes[:, 3] / 2)
+        tops.append(top)
+    return np.asarray(tops)
+
+
+def _normal_placement(parent, component, cell):
+    shift = parent._selected_placements.get(component.name)
     dz = 0.0 if shift is None else parent.dwba._lab_shift(shift[1])[2]
     rotation = np.eye(3) if shift is None else shift[0]
-    domains = parent.domains[parent.getUcIndex(film.name)]
+    domains = parent.domains[parent.getUcIndex(component.name)]
     transforms = [
         parent.dwba._live_position_transform(cell, matrix @ rotation)[2, 2]
         for matrix, occupancy in domains
@@ -280,6 +296,18 @@ def _film(parent, film, weight, surface, state, captured):
         raise NotImplementedError(
             "An optical film anchor requires a common normal stretch"
         )
+    return stretch, dz
+
+
+def _film(parent, film, weight, surface, state, captured):
+    records, atomic, profile, _ = captured
+    cell = film.unitcell
+    count, forward = _composition(cell)
+    if count <= 0:
+        raise ValueError(f"Film {film.name!r} has no defined material composition")
+    material_optics = forward / count
+    stretch, dz = _normal_placement(parent, film, cell)
+    domains = parent.domains[parent.getUcIndex(film.name)]
     material_density = count / (
         cell.volume * cell.coherentDomainMatrix[0][2, 2] * stretch
     )
@@ -323,21 +351,34 @@ def _film(parent, film, weight, surface, state, captured):
             f"Signed reference shares could not resolve a physical film {film.name!r}"
         )
     physical[abs(physical[:, 2]) < tolerance] = 0.0
+    occupied = np.flatnonzero(physical[1:-1, 2] > 0) + 1
+    # The cell stacking height can lie half a plane above the frozen film.
+    # Isolate the solid's share: wet profiles continue into the ambient liquid.
+    optical_top = float(profile.boundaries[occupied[-1]]) if len(occupied) else None
     if state.front is not None and surface is not None:
         exposed = film.name in state.front.exposed_owners
         front = float(state.front.front_height_A * stretch + dz)
-        top = front if exposed else min(front, top)
-        heights, weights = [top], [weight if exposed else 0.0]
+        top = optical_top if optical_top is not None else min(front, top)
+        heights, weights = [top], [weight if exposed and len(occupied) else 0.0]
     elif surface is not None:
         selected_surface = state.crystal[surface.name]
         heights, probabilities, _ = selected_surface.terrace_distribution()
-        heights = heights * stretch + dz
+        surface_stretch, surface_dz = _normal_placement(parent, surface, cell)
+        heights = heights * surface_stretch + surface_dz
         # Growth follows the existing selected film. Terraces etched through
         # the film expose the underlying component and have no growth share.
         weights = probabilities * weight * (heights > bottom)
+        if len(heights) == 1 and optical_top is not None:
+            heights = np.array([optical_top])
+        elif len(heights) > 1:
+            optical_tops = _terrace_optical_tops(selected_surface)
+            heights = optical_tops * surface_stretch + surface_dz
+        if optical_top is None:
+            weights = np.zeros_like(weights)
         top = float(np.dot(heights, probabilities))
     else:
-        heights, weights = [top], [weight if top > bottom else 0.0]
+        top = optical_top if optical_top is not None else top
+        heights, weights = [top], [weight if len(occupied) else 0.0]
     weights = np.asarray(weights)
     if weight < 0 or np.any(weights < 0):
         raise ValueError(f"Film {film.name!r} has negative material coverage")
@@ -372,33 +413,29 @@ def _attached_water(data, surfaces, films):
     return replace(water, attached_film=owner, growth_placements=placements)
 
 
-def _surface_height(group, state, films, surfaces):
+def _surface_height(group, state, films, surfaces, captured):
     if state.front is not None:
-        # An outer cap follows its native mean registration (and its own pose)
-        # while the realized finite front can recede underneath it.
-        top = float(state.front.front_height_A)
-        plan = group.height_plan
-        pose = group.parent._selected_placements.get(plan.surface.name)
-        if pose is not None:
-            top += group.parent.dwba._lab_shift(pose[1])[2]
         overlayers = [
             component
-            for component, _, _ in plan._overlayers
+            for component, _, _ in group.height_plan._overlayers
             if not isinstance(component, WaterModel)
         ]
         if any(part.name not in films for part in overlayers):
             return None
-        return max([top, *(films[part.name].top for part in overlayers)])
-    if not group.parent.uc_surface_list:
-        return 0.0
-    if len(surfaces) == 1:
+    elif len(surfaces) == 1:
         return films[next(iter(surfaces))].top
-    solids = [c for c in group.parent.uc_surface_list if not isinstance(c, WaterModel)]
-    if not solids:
-        return 0.0
-    if all(isinstance(c, Film) for c in solids):
-        return max(film.top for film in films.values())
-    return None
+    elif any(not isinstance(c, (Film, WaterModel))
+             for c in group.parent.uc_surface_list):
+        return None
+    # A blanket cap follows the outermost solid, including exposed substrate
+    # or an overlayer. Molecular water can extend beyond that boundary.
+    _, _, profile, water = captured
+    solid = profile.values[:-1, 1:]
+    if water is not None:
+        solid = solid - water.delta_beta[:-1]
+    tolerance = 32 * np.finfo(float).eps * np.max(abs(solid), axis=0)
+    occupied = np.flatnonzero(np.any(abs(solid) > tolerance, axis=1))
+    return float(profile.boundaries[occupied[-1]]) if len(occupied) else None
 
 
 def freeze_model(model, *, domain_id=None, water_slice_width=0.25):
@@ -476,7 +513,7 @@ def freeze_model(model, *, domain_id=None, water_slice_width=0.25):
                     profile,
                     films,
                     float(profile.boundaries[-1]),
-                    _surface_height(group, state, films, surfaces),
+                    _surface_height(group, state, films, surfaces, data),
                     water,
                 )
             )

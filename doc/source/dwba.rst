@@ -975,7 +975,9 @@ discretized depth-density model even after refining the grid.
 
 Densifying a film at fixed thickness preserves its water profile. Extending
 a film that owns terrace-following water translates the liquid column above
-each growing terrace, including its offset from the solid. Growth into a
+each growing terrace, including its offset from the solid. If a vacant
+termination plane leaves two terraces at the same solid height, each retains
+its own water onset and area fraction during growth or cap addition. Growth into a
 separately placed liquid excludes water in the newly occupied volume. A cap
 can specify ``volume_fraction`` between 0 and 1. For a named material its
 default derives from the cap electron density and the frozen material's full
@@ -994,6 +996,8 @@ material="RuO2", offset=0., thickness=8., electron_density=.25,
 roughness=2.)`` and register its free parameters with ``addFitParameter``.
 Thickness, offset and interface widths are in angstrom, electron density in
 electrons per cubic angstrom. The common Gaussian width smooths both edges
-and preserves the layer inventory. Film extension uses a nonnegative local
-growth thickness. Densification scales the frozen contribution of the
-selected film only.
+and preserves the layer inventory. Film extension starts at the upper
+optical boundary of the occupied film on each growing terrace. A film-top
+cap uses the same boundary plus its requested offset. The water placement
+keeps its native separation from this solid edge as the film grows.
+Densification scales the frozen contribution of the selected film only.

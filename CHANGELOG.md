@@ -14,6 +14,8 @@ Other user-visible changes:
   optical predictions approach full strain coupling continuously.
 - Specular XRR fits can start from a frozen CTR optical profile, add a smooth
   layer or extend and densify a film, and compare the optical fit with DWBA.
+  Film extension and zero-offset film-top caps meet the last occupied optical
+  slab, including for films with attached water.
   Pure XRR fits evaluate only the surface reflection amplitude for each stack.
   The native kinematic structure factors, layered DWBA scattering, and
   XRR and DWBA slab solvers run serially by default. Use

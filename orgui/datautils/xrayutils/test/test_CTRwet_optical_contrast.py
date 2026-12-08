@@ -215,9 +215,9 @@ def test_attached_motion_changes_the_local_molecular_contrast(roughness):
             shifts = [extension]
         moved = []
         for shift in shifts:
-            # Cap is registered to the frozen solid top; in local molecular
-            # coordinates its exclusion window changes on every growing column.
-            left = state.surface_z + offset - water.reference_position - shift
+            # The single 3 Å film plane is centered at zero in this domain.
+            # Its cap exclusion window moves relative to the water column.
+            left = 1.5 + offset - water.reference_position - shift
             excluded = coverage * _amplitude(
                 prep, water, shift, (left, left + thickness)
             )

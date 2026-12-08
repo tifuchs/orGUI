@@ -280,8 +280,7 @@ def _molecular_edit(model, state, native, prepared, mask_edges=None):
         excluded_weights.append(weight)
         quadratures.append(masked.quadrature(edges - height, 1 - remaining))
 
-    for top, column in liquid.columns.items():
-        i = state.water.placement_index(top)
+    for (top, i), column in liquid.columns.items():
         fraction = column.weight / record.component_weight
         residual[i] -= fraction
         shifts, probabilities = distributions.get(

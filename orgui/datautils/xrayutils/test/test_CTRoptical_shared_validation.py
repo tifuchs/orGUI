@@ -64,9 +64,13 @@ def test_terrace_local_cap_matches_common_field_derivative(pol):
     qz = rod.l * np.linalg.norm(crystal.uc_bulk.B_mat[:, 2])
     k0 = 2 * np.pi * 10.0 / 12.398419843320026
     angles = np.arcsin(qz / (2 * k0))
+    # The single film plane is centered at z=0 and spans 3 Å. Other
+    # substrate contributions on this fixture's grid extend above it.
+    cap_bottom = physical[1].boundaries[np.argmin(abs(physical[1].z))]
+    cap_top = cap_bottom + 7.0
     edges = np.unique(
         np.concatenate(
-            [mean.boundaries, *[p.boundaries for p in physical], [3.0, 10.0]]
+            [mean.boundaries, *[p.boundaries for p in physical], [cap_bottom, cap_top]]
         )
     )
     z = np.r_[edges[0] - 1, (edges[1:] + edges[:-1]) / 2, edges[-1] + 1]
@@ -85,7 +89,7 @@ def test_terrace_local_cap_matches_common_field_derivative(pol):
             amplitude(common + step * direction) - amplitude(common - step * direction)
         ) / (2 * step)
 
-    film_cap = ((z > 3.0) & (z < 10.0))[:, None] * cap
+    film_cap = ((z > cap_bottom) & (z < cap_top))[:, None] * cap
     common = values(mean) + probabilities[1] * film_cap
     r0 = amplitude(common)
     coherent = abs(r0) ** 2

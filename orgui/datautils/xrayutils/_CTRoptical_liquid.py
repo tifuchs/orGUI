@@ -147,17 +147,18 @@ class LiquidDisplacement:
         self.columns = {}
         self.masks = []
 
-        def column(top, weight):
-            if top not in self.columns:
-                edges, optics, rho = water.column(top)
-                area = _wet_area(water, top, weight)
+        def column(top, index, weight):
+            key = (top, index)
+            if key not in self.columns:
+                edges, optics, rho = water.column_at(index)
+                area = _wet_area(water, index, weight)
                 values = np.column_stack([optics, rho])
                 if water.reference_kind != "sharp":
                     edges, values = _baseline_column(
                         edges, values, state.profile.boundaries
                     )
-                self.columns[top] = _Column(area, edges, values)
-            return self.columns[top]
+                self.columns[key] = _Column(area, edges, values)
+            return self.columns[key]
 
         for mod in modifiers:
             if isinstance(mod, FilmGain):
@@ -166,11 +167,11 @@ class LiquidDisplacement:
                     continue
                 film = state.films[mod.name]
                 mask = []
-                # Combine repeated heights before tagging a physical column.
-                for top, weight in _terraces(film):
-                    if mod.name == water.attached_film:
-                        column(top, weight).growth = mean, width
-                    else:
+                if mod.name == water.attached_film:
+                    for top, index, weight in _attached_terraces(water, film):
+                        column(top, index, weight).growth = mean, width
+                else:
+                    for top, weight in zip(film.growth_heights, film.growth_weights):
                         mask.append((_Growth(top, mean, width), weight))
                 if mask:
                     self.masks.append(mask)
@@ -185,12 +186,11 @@ class LiquidDisplacement:
                 occupied = list(mod.occupied(state))
                 if local:
                     film = state.films[mod.anchor[0]]
-                    weights = dict(_terraces(film))
-                    seen = set()
-                    for shape, _, top in occupied:
-                        if top not in seen:
-                            column(top, weights[top]).masks.append([(shape, fraction)])
-                            seen.add(top)
+                    terraces = _attached_terraces(water, film)
+                    for (shape, _, _), (top, index, weight) in zip(
+                        occupied, terraces, strict=True
+                    ):
+                        column(top, index, weight).masks.append([(shape, fraction)])
                 else:
                     mask.extend((shape, fraction * area) for shape, area, _ in occupied)
                     if mask:
@@ -218,21 +218,24 @@ class LiquidDisplacement:
         return change
 
 
-def _terraces(film):
-    """Yield each distinct physical growth top once with its footprint weight."""
-    areas = {}
-    for height, weight in zip(film.growth_heights, film.growth_weights):
+def _attached_terraces(water, film):
+    """Keep the native liquid placement of each terrace, even at equal solid tops."""
+    terraces = zip(film.growth_heights, film.growth_weights, strict=True)
+    for slot, (height, weight) in enumerate(terraces):
         if weight:
-            areas[height] = areas.get(height, 0.0) + weight
-    return areas.items()
+            index = (
+                film.terrace_indices[slot]
+                if film.terrace_indices
+                else water.placement_index(height)
+            )
+            yield height, index, weight
 
 
-def _wet_area(water, top, solid_area):
+def _wet_area(water, index, solid_area):
     """Only the joint footprint of attached water and this terrace moves."""
     if not water.bulk_rho:
         return 0.0
-    i = water.placement_index(top)
-    liquid_area = water.probabilities[i] * (water.rho[-1] / water.bulk_rho)
+    liquid_area = water.probabilities[index] * (water.rho[-1] / water.bulk_rho)
     return min(solid_area, liquid_area)
 
 
@@ -245,8 +248,9 @@ def attached_water_growth(state, modifiers, bins=64):
             _, mean, width = mod.basis
             if mean:
                 heights, masses = _Growth(0.0, mean, width).quadrature(bins)
+                terraces = _attached_terraces(state.water, state.films[mod.name])
                 return tuple(
-                    (z, _wet_area(state.water, z, w), heights, masses)
-                    for z, w in _terraces(state.films[mod.name])
+                    (z, _wet_area(state.water, i, w), heights, masses)
+                    for z, i, w in terraces
                 )
     return ()

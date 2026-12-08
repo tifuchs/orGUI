@@ -6,9 +6,12 @@ import numpy as np
 import pytest
 
 from ..CTRcalc import SXRDCrystal
+from ..CTRdistributions import PoissonProfile
+from ..CTRfilm import Film, LegacySurfaceBoundary, PoissonSurface
 from ..CTRcontinuous import solve_continuous_field
 from ..CTRopticalfit import OpticalProfileModel
 from ..CTRoptics import solve_electric_field
+from ..CTRutil import generate_surface_termination_cells
 from .._CTRoptical_snapshot import freeze_model
 from .test_CTRfinite_terrace_water import _wet_model
 from .test_CTRwet_orientation_dwba import _wet_flat, _wet_wrapper
@@ -17,6 +20,35 @@ from .test_CTRwet_orientation_dwba import _wet_flat, _wet_wrapper
 def _example(kind):
     root = Path(__file__).resolve().parents[4]
     return SXRDCrystal.fromFile(root / f"examples/CTR/RuO2_TiO2_water_{kind}.xtal")
+
+
+@pytest.mark.parametrize("wet", [False, True])
+def test_ruo2_extension_contacts_the_reference_film(wet):
+    source = _example("erf")
+    cell = source["RuO2"].unitcell
+    bank = generate_surface_termination_cells(
+        cell.supercell((1, 1, 2)), cell.layer_cycle)
+    surface = PoissonSurface(bank, name="surface", profile=PoissonProfile(0),
+                             boundary=LegacySurfaceBoundary())
+    crystal = SXRDCrystal(source.uc_bulk, Film(cell, width_layers=17, name="RuO2"),
+                          surface, stacking=np.array([1, 2]))
+    crystal.setEnergy(20000)
+    edge = crystal.stratified_optical_profile().boundaries[-1]
+    assert edge == pytest.approx(54.0012)
+    if wet:
+        water = source["RuO2surface"].water
+        source["RuO2surface"].attach_water(None)
+        surface.attach_water(water)
+    model = OpticalProfileModel.from_model(crystal)
+    state = model.snapshot.groups[0].states[0]
+    film = state.films["RuO2"]
+    model.augment_film("RuO2", extension=6.)
+    z = np.array([edge - 0.001, edge + 0.001, edge + 5.999, edge + 6.001])
+    np.testing.assert_allclose(model.added_electron_density(z)[1],
+                               [0., film.material_density, film.material_density, 0.])
+    assert model.added_areal_density() == pytest.approx(6 * film.material_density)
+    if wet:
+        assert state.water.placement_heights == pytest.approx([55.6376])
 
 
 @pytest.mark.parametrize("kind", ["layered", "erf", "tanh"])
@@ -35,7 +67,10 @@ def test_attached_liquid_has_separate_solid_inventory_and_column_placements(kind
     # Register the water that belongs to each surviving growth front. A
     # stopped terrace with no RuO2 may still carry water but cannot grow it.
     index = [liquid.placement_index(h) for h in film.growth_heights]
-    np.testing.assert_allclose(liquid.placement_heights[index], film.growth_heights)
+    # The native water origins sit half a RuO2 optical plane above the solid.
+    np.testing.assert_array_equal(index, film.terrace_indices)
+    np.testing.assert_allclose(liquid.placement_heights[index] - film.growth_heights,
+                               3.2728 / 2)
     for height in film.growth_heights:
         edges, optical, density = liquid.column(height)
         assert np.all(np.diff(edges) > 0)
@@ -151,15 +186,15 @@ def test_attached_water_is_registered_for_each_translated_height_and_orientation
         for state in group.states:
             film, water = state.films["film"], state.water
             assert water.attached_film == "film"
-            assert water.placement_heights == pytest.approx([state.surface_z])
             assert water.rho[-1] == pytest.approx(water.bulk_rho)
             if state.state_id == -6:
                 assert len(film.growth_weights) == 0
             else:
                 assert film.growth_weights == pytest.approx([1])
-                assert film.growth_heights == pytest.approx([state.surface_z])
                 edges, _, _ = water.column(film.growth_heights[0])
-                assert edges - water.local_edges == pytest.approx(state.surface_z)
+                origin = water.placement_heights[0]
+                assert origin - film.growth_heights[0] == pytest.approx(1.5)
+                assert edges - water.local_edges == pytest.approx(origin)
 
 
 @pytest.mark.parametrize("kind", ["step_sharp", "step_tanh", "step_erf"])
@@ -192,7 +227,8 @@ def test_separate_liquid_domain_translation_preserves_water_terrace_identity():
     for top in moved.films["RuO2"].growth_heights:
         old, new = base.water.placement_index(top), moved.water.placement_index(top)
         assert old == new
-        assert moved.water.placement_heights[new] == pytest.approx(top + dz)
+        assert moved.water.placement_heights[new] == pytest.approx(
+            base.water.placement_heights[old] + dz)
         edges, _, _ = moved.water.column(top)
         assert edges - base.water.column(top)[0] == pytest.approx(dz)
 

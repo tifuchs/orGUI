@@ -50,9 +50,14 @@ class FrozenWater:
         """Return the native water placement index for a solid top at height (Å)."""
         if len(self.placement_heights) == 1:
             return 0
-        for top, index in self.growth_placements:
-            if np.isclose(height, top, rtol=1e-10, atol=1e-8):
-                return index
+        indices = {
+            index for top, index in self.growth_placements
+            if np.isclose(height, top, rtol=1e-10, atol=1e-8)
+        }
+        if len(indices) > 1:
+            raise ValueError(f"No unique water placement for film height {height:g} Å")
+        if indices:
+            return indices.pop()
         matches = np.flatnonzero(
             np.isclose(height, self.placement_heights, rtol=1e-10, atol=1e-8)
         )
@@ -62,7 +67,10 @@ class FrozenWater:
 
     def column(self, height):
         """Return absolute interfaces (Å), delta/beta, and true e/Å³ for one terrace."""
-        placement = self.placement_index(height)
+        return self.column_at(self.placement_index(height))
+
+    def column_at(self, placement):
+        """Return the liquid interfaces and material for a native placement index."""
         return (
             self.local_edges + self.placement_heights[placement],
             self.local_values[:, :2],
