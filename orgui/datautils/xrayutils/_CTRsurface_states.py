@@ -43,6 +43,7 @@ class _MaterialRecord:
     upper_A: float
     interval: tuple
     optical_bookkeeping: bool = False
+    optical_anchor_shift: float = 0.
 
 
 @dataclass(frozen=True)
@@ -264,7 +265,7 @@ class _SurfaceStatePlan:
                 combined[key] = _MaterialRecord(
                     old.owner, old.role, old.cell, old.matrix,
                     old.weight+record.weight, old.lower_A, old.upper_A,
-                    old.interval)
+                    old.interval, old.optical_bookkeeping, old.optical_anchor_shift)
             else:
                 combined[key] = record
         removable = list(combined.values())
@@ -423,8 +424,10 @@ class _SurfaceStatePlan:
             mat.flags.writeable = False
             marked = getattr(cell, "_optical_bookkeeping_domains", ())
             bookkeeping = bool(marked[j]) if j < len(marked) else False
+            shifts = getattr(cell, "_optical_anchor_shift", None)
             yield _MaterialRecord(actual_owner, role, cell, mat, float(weight),
-                                 float(low), float(high), interval, bookkeeping)
+                                 float(low), float(high), interval, bookkeeping,
+                                 shifts[j] if shifts is not None else 0.)
 
     def _complete_motif(self, height, depth):
         """Check material, not the arbitrary Film/interface component boundary.
@@ -519,12 +522,16 @@ class _SurfaceStatePlan:
                 cell.coherentDomainMatrix = []
                 cell.coherentDomainOccupancy = []
                 cell._optical_bookkeeping_domains = []
+                if getattr(record.cell, "_optical_anchor_shift", None) is not None:
+                    cell._optical_anchor_shift = []
                 groups[key] = cell
                 components.setdefault(group, []).append(cell)
             cell = groups[key]
             cell.coherentDomainMatrix.append(record.matrix)
             cell.coherentDomainOccupancy.append(record.weight)
             cell._optical_bookkeeping_domains.append(record.optical_bookkeeping)
+            if getattr(cell, "_optical_anchor_shift", None) is not None:
+                cell._optical_anchor_shift.append(record.optical_anchor_shift)
         source = self.source
         cells = [_FrozenMaterial(parts, name, source.reference_area)
                  for name, parts in components.items()]
@@ -784,7 +791,8 @@ class _SurfaceStatePlan:
                         *self._extra_records(int(index))]
             records.extend(_MaterialRecord(
                 r.owner, r.role, r.cell, r.matrix, r.weight*probability,
-                r.lower_A, r.upper_A, r.interval, r.optical_bookkeeping)
+                r.lower_A, r.upper_A, r.interval, r.optical_bookkeeping,
+                r.optical_anchor_shift)
                            for r in selected)
         water = None
         if self.surface.water is not None:

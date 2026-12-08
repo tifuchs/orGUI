@@ -7,6 +7,11 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Legacy surface terminations recover missing optical planes from matching
+  film atoms, correcting artificial density gaps in XRR and DWBA profiles.
+- XRR and DWBA now conserve each material's areal density when partially
+  coupled epitaxial lattices place their planes at different depths. Their
+  optical predictions approach full strain coupling continuously.
 - Specular XRR fits can start from a frozen CTR optical profile, add a smooth
   layer or extend and densify a film, and compare the optical fit with DWBA.
   Pure XRR fits evaluate only the surface reflection amplitude for each stack.

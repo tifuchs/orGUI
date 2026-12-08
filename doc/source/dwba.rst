@@ -922,8 +922,8 @@ crystalline reference. The integrated excess is available in electrons per
 square angstrom through ``fit.model.added_areal_density()``.
 
 For the shipped RuO2/TiO2 Poisson model and the 00L example data, the
-first measured point at L = 0.015 gives optical R = 0.99227 and full
-DWBA R = 1.02038 at the stored model settings. The example budget therefore
+first measured point at L = 0.015 gives optical R = 0.99266 and full
+DWBA R = 0.99275 with the recovered termination planes. The example budget therefore
 accepts no interval starting at that point. Apply the check to the actual
 CTR fit, uncertainty and measured range for the sample.
 

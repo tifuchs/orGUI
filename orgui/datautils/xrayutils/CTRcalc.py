@@ -1879,6 +1879,20 @@ class SXRDCrystal(_IncCrystal):
             rho += uc.zDensity_G(z, h, k) * w
         return rho
 
+    def _has_separate_optical_planes(self):
+        for component in self.uc_surface_list:
+            if isinstance(component, EpitaxyInterface):
+                if (np.any(component._basis_created != component.basis)
+                        or component._repeat_state_changed()):
+                    component.createInterfaceCells()
+                component._ensure_optical_bookkeeping()
+        return any(
+            getattr(component, "_separate_optical_planes", False)
+            or any(getattr(cell, "_optical_anchor_shift", None) is not None
+                   for cell in getattr(component, "cells", ()))
+            for component in self.uc_surface_list
+        )
+
     def optical_profile(self):
         """Return the combined homogeneous optical profile of this crystal.
 
@@ -1902,7 +1916,13 @@ class SXRDCrystal(_IncCrystal):
             return self.dwba._atomic_model_snapshot()[2].values.copy()
         if self.enable_uc_stacking or self._stack_policy is not None:
             self.apply_stacking()
-        profiles = [self.uc_bulk.optical_profile_asbulk()]
+        internal_planes = any(
+            len(cell.crystallinity_layers) > len(cell.layers)
+            for component in self.uc_surface_list
+            for cell in ([component] if isinstance(component, UnitCell) else
+                         getattr(component, "termination_cells", {}).values()))
+        shared_grid = internal_planes or self._has_separate_optical_planes()
+        profiles = [] if shared_grid else [self.uc_bulk.optical_profile_asbulk()]
         water_components = []
         for component, weight in zip(self.uc_surface_list, self.weights):
             if not hasattr(component, "optical_profile"):
@@ -1912,26 +1932,24 @@ class SXRDCrystal(_IncCrystal):
             if isinstance(component, WaterModel):
                 water_components.append((component, weight))
             else:
-                profile = component.optical_profile().copy()
-                profile[:, 1:] *= weight
-                profiles.append(profile)
+                if not shared_grid:
+                    profile = component.optical_profile().copy()
+                    profile[:, 1:] *= weight
+                    profiles.append(profile)
                 if (
                     isinstance(component, RoughSurface)
                     and component.water is not None
                 ):
                     water_components.append((component._sync_water(), weight))
-        internal_planes = any(
-            len(cell.crystallinity_layers) > len(cell.layers)
-            for component in self.uc_surface_list
-            for cell in ([component] if isinstance(component, UnitCell) else
-                         getattr(component, "termination_cells", {}).values()))
-        if internal_planes:
-            # Use the same conservative internal-plane assembly as DWBA.
-            structural_profile = self.dwba._atomic_model_snapshot(
-                raw_structure=True)[:-1]
+        if shared_grid:
+            # Preserve the common slab grid and its physical ambient boundary.
+            raw = self.dwba._atomic_model_snapshot(
+                raw_structure=True, already_stacked=True)
+            structural_profile = raw[:-1]
+            dz = raw[-1, 0] - raw[-2, 0]
         else:
             structural_profile = combine_profiles(*profiles)
-        dz = top_layer_spacing(structural_profile)
+            dz = top_layer_spacing(structural_profile)
         if not water_components:
             vacuum = np.array(
                 [[structural_profile[-1, 0] + dz, 0.0, 0.0]], dtype=np.float64

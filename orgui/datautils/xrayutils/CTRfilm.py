@@ -33,6 +33,7 @@ import numpy as np
 from .. import util
 import re
 import json
+import warnings
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 # random.seed(45)
@@ -973,10 +974,15 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
                 if marked is not None:
                     copied._optical_bookkeeping_domains = [marked[index]]
                 result.append(copied)
+            shifts = getattr(cell, "_optical_anchor_shift", None)
+            if shifts is not None:
+                result[-1]._optical_anchor_shift = shifts[index:index + 1]
         return result
 
     def _ensure_optical_bookkeeping(self):
         """Reconstruct generated-slot provenance for older saved interfaces."""
+        if self.top_layers and not hasattr(self.top_layers[0], "_optical_anchor_shift"):
+            self.createInterfaceCells()
         for cell in self.bottom_layers:
             if hasattr(cell, "_optical_bookkeeping_domains"):
                 continue
@@ -1774,6 +1780,7 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
             # layer boundaries in Angstrom, not atomic positions or occupancy
             # thresholds. Exclude appended sharp-reference subtraction domains.
             bounds = list(self._replacement_bounds)
+            plane_origins = []
             for layers, parent, spacings in (
                 (self.top_layers, self.uc_top, top_layer_space),
                 (self.bottom_layers, self.uc_bottom, bottom_layer_space),
@@ -1786,8 +1793,29 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
                                  + matrices[:, 2, 2, None]
                                  * np.array([start, start + spacing])) * parent.a[2]
                     bounds.extend((float(endpoints.min()), float(endpoints.max())))
+                    plane_origins.append(endpoints[:, 0])
             self._support_bounds = min(bounds), max(bounds)
             self._create_reference_layers(*self._replacement_bounds)
+            # One optical grid point per structural index. Translate each
+            # material's physical slab back from this occupancy-weighted
+            # origin during optical assembly. Atomic coordinates stay intact.
+            self._separate_optical_planes = False
+            pairs = zip(self.top_layers, self.bottom_layers)
+            for i, (upper, lower) in enumerate(pairs):
+                dz = plane_origins[n_layers + i] - plane_origins[i]
+                # Suppress coordinate roundoff in Å for coincident planes.
+                # The omitted translation and its integrated correction both
+                # tend to zero at registration.
+                dz[np.abs(dz) < 1e-12] = 0.
+                active = np.any(dz)
+                self._separate_optical_planes |= bool(active)
+                upper._optical_anchor_shift = (
+                    probability_bottom[:, i] * dz if active else None
+                )
+                lower._optical_anchor_shift = (
+                    np.r_[-probability_top[:, i] * dz, np.zeros_like(dz)]
+                    if active else None
+                )
             self._end_layer_number = self.layer_order[-1]
 
             self._basis_created = np.copy(self.basis)
@@ -2751,6 +2779,43 @@ def _boundary_from_metadata(metadata):
     return FiniteFilmBoundary(**metadata)
 
 
+def _recover_termination_planes(cell, reference):
+    """Recover omitted native-file plane metadata from an unambiguous film motif."""
+    if not getattr(cell, "_missing_termination_planes", False):
+        return
+    geometry = getattr(reference, "_optical_plane_geometry", {})
+    if len(geometry) <= 1:
+        return
+
+    # The legacy atom table stores fractional coordinates to five decimals.
+    # Wrap only in-plane translations: distinct depths in a finite slab matter.
+    # Keep the fitted atom rows, occupancies, and displacement parameters.
+    positions = reference.basis[:, 1:4]
+    species = np.asarray(reference.names)
+    rows = []
+    for name, position in zip(cell.names, cell.basis[:, 1:4]):
+        delta = positions - position
+        delta[:, :2] -= np.rint(delta[:, :2])
+        matches = np.flatnonzero(
+            (species == name) & (np.abs(delta) <= 1.01e-5).all(axis=1)
+        )
+        if len(matches) != 1:
+            break
+        rows.append(matches[0])
+    if len(rows) == len(cell.basis) == len(reference.basis) == len(set(rows)):
+        cell._crystallinity_atom_layers = reference._crystallinity_labels()[rows]
+        cell._optical_plane_geometry = geometry.copy()
+        cell._missing_termination_planes = False
+    else:
+        warnings.warn(
+            f"Legacy termination {cell.name!r} has no internal plane metadata "
+            "and its atoms do not uniquely match the film motif. The optical "
+            "profile uses a single termination plane. Supply explicit plane "
+            "assignments for a reconstructed multilayer termination.",
+            UserWarning, stacklevel=3,
+        )
+
+
 class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
     """Shared Film replacement and termination assembly for height profiles.
 
@@ -3209,19 +3274,6 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
         self._layer_ucs_base = [
             self.termination_cells[float(layer)] for layer in film_layer_ids
         ]
-        self._termination_views = {}
-        for layer, cell in self.termination_cells.items():
-            view = cell.split_in_layers()[float(layer)]
-            _carry_motif(cell, (view,), film_geometry=True)
-            if tagged_terminations is not None:
-                rows = tagged_terminations[layer].basis[:, 4].astype(np.intp)
-                offsets = view.basis[:, 1:4] - source.basis[rows, 1:4]
-                view = _rebase_termination(view, offsets)
-            view.name = cell.name
-            view.layerpos = dict(cell.layerpos)
-            view.layer_behavior = "select"
-            view._start_layer = float(layer)
-            self._termination_views[layer] = view
         # Keyed by structural layer rather than by `id()` of the termination
         # view: object identities do not survive `copy.deepcopy` (which
         # `CTROptimizer.__init__` performs once per fit) or pickling, so an
@@ -3238,6 +3290,7 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             for layer, cell in self.termination_cells.items()
         }
         self._film_termination_ucs = {}
+        self._termination_views = {}
         for layer, surface_uc in self.termination_cells.items():
             atom_layers = set(np.asarray(surface_uc.basis[:, 7], dtype=float))
             if atom_layers != {float(layer)}:
@@ -3277,6 +3330,18 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
                 film_layer_ids,
             )
             reference_uc = film_terminations[layer]
+            _recover_termination_planes(surface_uc, reference_uc)
+            view = surface_uc.split_in_layers()[float(layer)]
+            _carry_motif(surface_uc, (view,), film_geometry=True)
+            if tagged_terminations is not None:
+                rows = tagged_terminations[layer].basis[:, 4].astype(np.intp)
+                offsets = view.basis[:, 1:4] - source.basis[rows, 1:4]
+                view = _rebase_termination(view, offsets)
+            view.name = surface_uc.name
+            view.layerpos = dict(surface_uc.layerpos)
+            view.layer_behavior = "select"
+            view._start_layer = float(layer)
+            self._termination_views[layer] = view
             _carry_motif(reference_uc, (reference_uc,), film_geometry=True)
             reference_uc._crystallinity_source = film_uc
             reference_uc._layer_crystallinity = {}
@@ -4308,6 +4373,10 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
                     )
                 layer = float(header[1])
                 cell.name = header[2]
+                if not (hasattr(cell, "_crystallinity_atom_layers")
+                        or hasattr(cell, "_optical_plane_geometry")
+                        or cell.layer_crystallinity):
+                    cell._missing_termination_planes = True
                 cells[layer] = cell
             else:
                 cell.name = " ".join(header[1:])

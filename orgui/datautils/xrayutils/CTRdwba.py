@@ -373,6 +373,24 @@ def _hash_record_geometry(records, *, include_identity=True):
     return digest.digest()
 
 
+def _project_plane_intervals(boundaries, centers, widths, values):
+    """Average the summed finite plane densities on target slabs, all lengths in Å."""
+    # Sweep the entry and exit of each source interval. The integral at the
+    # target boundaries gives exact overlap, including coincident signed planes.
+    edges = np.r_[centers - widths / 2, centers + widths / 2]
+    order = np.argsort(edges, kind="stable")
+    edges = edges[order]
+    levels = np.cumsum(np.concatenate((values, -values))[order], axis=0)
+    increments = np.diff(edges)[:, None] * levels[:-1]
+    area = np.vstack((np.zeros(2), np.cumsum(increments, axis=0)))
+    rows = np.searchsorted(edges, boundaries, side="right") - 1
+    rows = np.clip(rows, 0, len(edges) - 1)
+    cumulative = area[rows] + levels[rows] * (boundaries - edges[rows])[:, None]
+    cumulative[boundaries <= edges[0]] = 0.
+    cumulative[boundaries >= edges[-1]] = area[-1]
+    return np.diff(cumulative, axis=0) / np.diff(boundaries)[:, None]
+
+
 def _combine_tagged(values, shares, z_tolerance=0.6, density_count=None):
     values = np.asarray(values, dtype=np.float64)
     shares = np.asarray(shares, dtype=np.float64)
@@ -1103,6 +1121,10 @@ class DWBAState:
             return cell
         matrices, weights = cell._scattering_domains()
         selected = copy.copy(cell)
+        shifts = getattr(cell, "_optical_anchor_shift", None)
+        if shifts is not None and len(cell.coherentDomainMatrix):
+            selected._optical_anchor_shift = np.repeat(
+                shifts, len(matrices) // len(cell.coherentDomainMatrix))
         if hasattr(cell, "_optical_bookkeeping_domains") and len(
             cell.coherentDomainMatrix
         ):
@@ -1128,12 +1150,12 @@ class DWBAState:
             * getattr(water, "_dwba_domain_scale", 1.0)
         )
 
-    def _live_records(self):
+    def _live_records(self, *, already_stacked=False):
         if self._crystal._has_height_boundary():
             average = self._crystal._surface_state_plan()._average()
             return self._surface_records(average.dwba._live_records())
         self._require_available()
-        if (self._crystal.enable_uc_stacking
+        if not already_stacked and (self._crystal.enable_uc_stacking
                 or self._crystal._stack_policy is not None):
             self._crystal.apply_stacking()
         bulk = self._crystal.uc_bulk
@@ -1271,15 +1293,29 @@ class DWBAState:
             cache[key] = value
         return value
 
-    def _tagged_component_profile(self, component, records, layout, density_count):
+    def _tagged_component_profile(self, component, records, layout, density_count,
+                                  plane_intervals):
         values = []
         shares = []
         for global_index, record in records:
             if isinstance(record.cell, WaterModel):
                 continue
-            profile = self._cell_profile(record.cell)
+            shifts = getattr(record.cell, "_optical_anchor_shift", None)
+            slots = [(slot, layer) for slot, (owner, layer) in enumerate(layout)
+                     if owner == global_index]
+            thickness = None
+            if shifts is not None or (slots and slots[-1][0] >= density_count):
+                thickness = self._cell_profile(record.cell, kind="thickness")
+            if thickness is not None and type(record.cell) is UnitCell and (
+                    "optical_profile" not in record.cell.__dict__):
+                profile = thickness[:, :3]
+            else:
+                profile = self._cell_profile(record.cell)
             if not len(profile):
                 continue
+            if shifts is not None:
+                shifts = _without_empty_bookkeeping(record.cell, np.asarray(shifts))
+                shifts = np.tile(shifts, len(profile) // len(shifts))
             for outer_matrix, outer_occupancy in record.outer_domains:
                 if not np.isfinite(outer_occupancy):
                     raise ValueError(
@@ -1298,16 +1334,30 @@ class DWBAState:
                 transformed[:, 0] *= normal_stretch
                 transformed[:, 0] += record.shift_A[2]
                 transformed[:, 1:] *= scale
+                if shifts is not None:
+                    actual_z = transformed[:, 0].copy()
+                    transformed[:, 0] += normal_stretch * shifts
                 tagged = np.zeros((len(layout), len(profile), 2), dtype=np.float64)
-                slots = [(slot, layer) for slot, (owner, layer) in enumerate(layout)
-                         if owner == global_index]
+                if thickness is not None:
+                    widths = thickness[:, 3] * normal_stretch
                 for slot, layer in slots:
                     partial = (profile if len(slots) == 1 else
                                self._cell_profile(record.cell, layer=layer))
                     tagged[slot] = partial[:, 1:] * scale
+                    if shifts is not None and slot < density_count:
+                        moved = (shifts != 0) & np.any(tagged[slot] != 0, axis=1)
+                        if np.any(moved):
+                            # Move only this material from the shared grid
+                            # point back to its physical interval. Equal and
+                            # opposite boxes preserve its areal inventory.
+                            contribution = tagged[slot, moved]
+                            plane_intervals.append((
+                                slot, np.r_[actual_z[moved], transformed[moved, 0]],
+                                np.tile(widths[moved], 2),
+                                np.concatenate((contribution, -contribution)),
+                            ))
                     if slot >= density_count:
-                        widths = self._cell_profile(record.cell, kind="thickness")[:, 3]
-                        tagged[slot] *= widths[:, None] * normal_stretch
+                        tagged[slot] *= widths[:, None]
                 values.append(transformed)
                 shares.append(tagged)
         if not values:
@@ -1357,7 +1407,7 @@ class DWBAState:
             )
         return tuple(result)
 
-    def _atomic_model_snapshot(self, *, raw_structure=False):
+    def _atomic_model_snapshot(self, *, raw_structure=False, already_stacked=False):
         if not raw_structure and self._batch_depth and self._batch_snapshot is not None:
             if self._crystal._stack_policy is not None:
                 # Batches prohibit model mutation, but must not let a cached
@@ -1389,7 +1439,7 @@ class DWBAState:
             if self._batch_depth:
                 self._batch_snapshot = snapshot
             return snapshot
-        records = self._live_records()
+        records = self._live_records(already_stacked=already_stacked)
         record_count = len(records)
         layout = _layer_reference_layout(records)
         slot_count = len(layout)
@@ -1401,6 +1451,7 @@ class DWBAState:
                         and not isinstance(records[index].cell, WaterModel)
                         and len(records[index].cell.crystallinity_layers)
                         > len(records[index].cell.layers)]
+        plane_intervals = []
         assembly_layout = layout + tuple(layout[slot] for slot in conservative)
         assembly_count = len(assembly_layout)
         bulk_slots = [(slot, layer) for slot, (owner, layer) in enumerate(layout)
@@ -1445,7 +1496,7 @@ class DWBAState:
                     if record.component_index == component_index
                 ]
                 values, tagged = self._tagged_component_profile(
-                    component, selected, assembly_layout, slot_count
+                    component, selected, assembly_layout, slot_count, plane_intervals
                 )
                 if len(values):
                     component_values.append(values)
@@ -1460,6 +1511,23 @@ class DWBAState:
                 if len(structural) > 1
                 else self._crystal.uc_bulk.volume / self._crystal.uc_bulk.uc_area
             )
+            if plane_intervals:
+                # Bound both ends of every translated box, including in
+                # truncated surface states. Preserve the substrate half-space.
+                low = min(np.min(z - w / 2) for _, z, w, _ in plane_intervals)
+                high = max(np.max(z + w / 2) for _, z, w, _ in plane_intervals)
+                top = structural[-1, 0] + dz / 2
+                if high > top + 1e-12:
+                    # A zero-density finite slab preserves the original surface.
+                    structural = np.vstack((structural, [top + dz / 2, 0., 0.]))
+                    shares = np.pad(shares, ((0, 0), (0, 1), (0, 0)))
+                    dz = max(dz, 2 * (high - structural[-1, 0]))
+                if len(structural) > 1 and low < np.mean(structural[:2, 0]):
+                    substrate = structural[0].copy()
+                    substrate[0] = min(2 * low - substrate[0],
+                                       2 * substrate[0] - structural[1, 0])
+                    structural = np.vstack((substrate, structural))
+                    shares = np.concatenate((shares[:, :1], shares), axis=1)
             vacuum = np.array(
                 [[structural[-1, 0] + dz, 0.0, 0.0]], dtype=np.float64
             )
@@ -1474,6 +1542,12 @@ class DWBAState:
                 shares = shares[:slot_count].copy()
                 for extra, slot in enumerate(conservative):
                     shares[slot, 1:-1] = inventories[extra, 1:-1] / widths[:, None]
+                structural[:, 1:] = shares.sum(axis=0)
+            if plane_intervals:
+                edges = profile_boundaries(structural)
+                for slot, centers, widths, values in plane_intervals:
+                    shares[slot, 1:-1] += _project_plane_intervals(
+                        edges, centers, widths, values)
                 structural[:, 1:] = shares.sum(axis=0)
             if raw_structure:
                 return structural

@@ -589,13 +589,28 @@ that inventory. The same construction supplies the crystal optical profile and
 the frozen DWBA group shares. Consequently, replacing ordered material by its
 planar reference conserves the group's electron content.
 
+At an epitaxial interface, incomplete strain coupling can place the two
+materials at different depths for the same structural layer. XRR and DWBA
+use their occupancy-weighted mean depth as the shared optical plane. Each
+material's contribution is translated from that plane to its physical depth
+by integrating the difference between two slabs of equal strained thickness
+in Angstrom. This redistribution conserves the plane's areal contribution
+and tends to zero as the two lattices register. The registered profile is
+therefore recovered continuously at full coupling. Atomic CTR calculations
+use the original material coordinates.
+
 Native ``.xtal`` and ``.xpr`` files store ``optical_plane:`` records containing
 the order-group ID, fractional origin and fractional thickness. Older saved
 terminations with surviving ``crystallinity_layers:`` labels recover internal
 origins from the groups' mean atomic z coordinates. If the original structural
 origins differed from those means, regenerate the termination bank from its
-source cell. Models that lost both the internal labels and the optical metadata
-also require regeneration. Earlier DWBA fits using collapsed multi-plane
+source cell. For legacy terminations missing both kinds of metadata, orGUI
+recovers the plane assignments if each saved atom matches a unique site of
+the underlying film termination by species and fractional coordinates.
+Occupancies and fitted displacement parameters remain those of the saved
+termination. An ambiguous or reconstructed multilayer termination needs explicit
+plane assignments; orGUI warns when it retains the single-plane fallback.
+Earlier DWBA fits using collapsed multi-plane
 references need reevaluation; their fitted crystallinity values cannot be
 assumed to represent mass-conserving conversion fractions. The atomic kinematic
 structure-factor convention is unchanged by this optical correction.
