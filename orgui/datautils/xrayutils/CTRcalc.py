@@ -60,7 +60,6 @@ from .CTRfilm import (
     SkellamSurface,
 )
 from .CTRoptics import (
-    _specular_reflection,
     add_structural_to_sampled_profile,
     combine_profiles,
     homogeneous_bulk_profile,
@@ -475,6 +474,11 @@ class SXRDCrystal(_IncCrystal):
         for uc in self.uc_surface_list:
             d["unitcells"][uc.name] = uc.parametersToDict()
         d["unitcells"]["bulk"] = self.uc_bulk.parametersToDict()
+        if modifiers := getattr(self, "_optical_modifiers", None):
+            d["optical_modifiers"] = {
+                name: modifier.parametersToDict()
+                for name, modifier in modifiers.items()
+            }
         return d
 
     def clearParameters(self):
@@ -487,6 +491,8 @@ class SXRDCrystal(_IncCrystal):
         for uc in self.uc_surface_list:
             uc.clearParameters()
         self.uc_bulk.clearParameters()
+        for modifier in getattr(self, "_optical_modifiers", {}).values():
+            modifier.clearParameters()
 
     def parametersFromDict(self, d, override_values=True):
         if "inc_domain_keys" in d:
@@ -515,6 +521,13 @@ class SXRDCrystal(_IncCrystal):
 
         for uc in d["unitcells"]:
             self[uc].parametersFromDict(d["unitcells"][uc], override_values)
+        if "optical_modifiers" in d:
+            modifiers = getattr(self, "_optical_modifiers", {})
+            if modifiers.keys() != d["optical_modifiers"].keys():
+                raise ValueError("Optical fit settings refer to different modifiers")
+            for name, values in d["optical_modifiers"].items():
+                modifiers[name].parametersFromDict(values, override_values)
+                modifiers[name]._validate(modifiers[name].basis)
         self.fit_metadata_cache = None
         for par in self.parameters["domain"]:
             i = int(par.indices[0])
@@ -1458,6 +1471,8 @@ class SXRDCrystal(_IncCrystal):
         ]
         names += self.__uc_fitparnames()
         names = list(np.array(names)[self.fit_metadata_cache["par_mask"]])
+        if getattr(self, "_optical_modifiers", None):
+            names.extend(self._live_optical_profile().fitparnames)
         return names
 
     @property
@@ -1486,6 +1501,8 @@ class SXRDCrystal(_IncCrystal):
         for uc in self.uc_surface_list:
             priorlist += uc.priors
         priorlist = list(np.array(priorlist)[self.fit_metadata_cache["par_mask"]])
+        if getattr(self, "_optical_modifiers", None):
+            priorlist.extend(self._live_optical_profile().priors)
         return priorlist
 
     def parameter_list(self):
@@ -1500,6 +1517,8 @@ class SXRDCrystal(_IncCrystal):
         for uc in self.uc_surface_list:
             l += uc.parameter_list()  # noqa: E741
         l = list(np.array(l)[self.fit_metadata_cache["par_mask"]])  # noqa: E741
+        if getattr(self, "_optical_modifiers", None):
+            l.extend(self._live_optical_profile().parameter_list())  # noqa: E741
         return l
 
     def getInitialParameters(self, force_recalculate=False):
@@ -1622,11 +1641,17 @@ class SXRDCrystal(_IncCrystal):
         lower = np.array(lower)[uc_par_mask]
         higher = np.array(higher)[uc_par_mask]
 
-        return (
+        structural = (
             np.concatenate((x0_coupled, x0)),
             np.concatenate((lower_coupled, lower)),
             np.concatenate((higher_coupled, higher)),
         )
+        self.fit_metadata_cache["structural_count"] = len(structural[0])
+        if getattr(self, "_optical_modifiers", None):
+            profile = self._live_optical_profile()
+            optical = profile.getStartParamAndLimits(force_recalculate)
+            return tuple(np.concatenate(pair) for pair in zip(structural, optical))
+        return structural
 
     """
     def _readFitparValues(self):
@@ -1655,6 +1680,12 @@ class SXRDCrystal(_IncCrystal):
         if self.fit_metadata_cache is None:
             self.getStartParamAndLimits()  # will generate metadata, if not yet done so.
         x = np.asarray(x)
+        optical = None
+        if getattr(self, "_optical_modifiers", None):
+            optical = self._live_optical_profile()
+            end = self.fit_metadata_cache["structural_count"]
+            blocks = optical._validated_parameter_blocks(x[end:])
+            x = x[:end]
         changed = []
         for owner, cell, axis, index in self.fit_metadata_cache.get("lattice", ()):
             value = x[index]
@@ -1701,6 +1732,8 @@ class SXRDCrystal(_IncCrystal):
                 par.value = float(fractions[par.indices[0]])
         if changed:
             self._refresh_lattice_geometry(changed)
+        if optical is not None:
+            optical._apply_parameter_blocks(blocks)
 
     def setLimits(self, lim):
         """fit bounds.
@@ -1711,6 +1744,10 @@ class SXRDCrystal(_IncCrystal):
         if self.fit_metadata_cache is None:
             self.getStartParamAndLimits()  # will generate metadata, if not yet done so.
         lim = np.asarray(lim)
+        if getattr(self, "_optical_modifiers", None):
+            end = self.fit_metadata_cache["structural_count"]
+            self._live_optical_profile().setLimits(lim[end:])
+            lim = lim[:end]
         x_r = lim[
             self.fit_metadata_cache["par_idx_sortarray"]
         ]  # reorder limits, including coupled absolute Wyckoff parameters
@@ -1752,10 +1789,16 @@ class SXRDCrystal(_IncCrystal):
                     par.error = None
             self.werrors = None
             self._werrors_parvalues = None
+            if getattr(self, "_optical_modifiers", None):
+                self._live_optical_profile().setFitErrors(None)
             return
         if self.fit_metadata_cache is None:
             self.getStartParamAndLimits()  # will generate metadata, if not yet done so.
         errors = np.asarray(errors)
+        if getattr(self, "_optical_modifiers", None):
+            end = self.fit_metadata_cache["structural_count"]
+            self._live_optical_profile().setFitErrors(errors[end:])
+            errors = errors[:end]
         errors_r = errors[
             self.fit_metadata_cache["par_idx_sortarray"]
         ]  # reorder fitpars
@@ -1837,6 +1880,8 @@ class SXRDCrystal(_IncCrystal):
 
         err = np.concatenate((err0_coupled, err0))[self.fit_metadata_cache["par_mask"]]
 
+        if getattr(self, "_optical_modifiers", None):
+            return np.concatenate((err, self._live_optical_profile().getFitErrors()))
         return err
 
     def setEnergy(self, E):
@@ -1879,6 +1924,45 @@ class SXRDCrystal(_IncCrystal):
             rho += uc.zDensity_G(z, h, k) * w
         return rho
 
+    def _uses_optical_profile(self):
+        if getattr(self, "_optical_modifiers", None):
+            return True
+        if getattr(self, "_optical_water_solver", "slab") == "native":
+            return False
+        return (
+            getattr(self, "_optical_profile_enabled", False) or self._has_smooth_water()
+        )
+
+    def _has_smooth_water(self):
+        """Whether the crystal has a liquid interface of nonzero optical width."""
+        for component in self.uc_surface_list:
+            water = (
+                component
+                if isinstance(component, WaterModel)
+                else getattr(component, "water", None)
+            )
+            if (
+                water is not None
+                and water.optical_reference != "sharp"
+                and water.basis[2]
+            ):
+                return True
+        return False
+
+    def _uses_fitted_optical_stack(self):
+        """Whether a calculation needs film inventories or multiple optical states."""
+        return (
+            bool(getattr(self, "_optical_modifiers", None)) or self._has_inc_domains()
+        )
+
+    def _live_optical_profile(self):
+        from .CTRopticalfit import CrystalOpticalProfile
+
+        state = self.dwba
+        if getattr(state, "_profile_view", None) is None:
+            state._profile_view = CrystalOpticalProfile(self)
+        return state._profile_view
+
     def _has_separate_optical_planes(self):
         for component in self.uc_surface_list:
             if isinstance(component, EpitaxyInterface):
@@ -1897,8 +1981,8 @@ class SXRDCrystal(_IncCrystal):
         """Return the combined homogeneous optical profile of this crystal.
 
         Crystal surface weights are applied directly to ``delta`` and ``beta``.
-        Water is sampled on the top atomistic layer grid. Without water, one
-        vacuum row is appended one top-layer spacing above the highest atomic
+        Smooth water uses the configured propagation reference. Without water,
+        one vacuum row is appended one top-layer spacing above the highest atomic
         layer.
 
         Bounded surfaces return samples of their averaged material on the
@@ -1912,6 +1996,8 @@ class SXRDCrystal(_IncCrystal):
         :raises NotImplementedError:
             If a component does not expose an atomistic optical profile.
         """
+        if self._uses_optical_profile() or self._has_smooth_water():
+            return self.stratified_optical_profile().values.copy()
         if self._has_height_boundary():
             return self.dwba._atomic_model_snapshot()[2].values.copy()
         if self.enable_uc_stacking or self._stack_policy is not None:
@@ -1983,7 +2069,7 @@ class SXRDCrystal(_IncCrystal):
             Simplified ``(N, 3)`` optical profile.
         :rtype: numpy.ndarray
         """
-        if self._has_height_boundary():
+        if self._uses_optical_profile() or self._has_height_boundary():
             return self.stratified_optical_profile(
                 delta_tolerance, beta_tolerance).values
         return simplify_profile(
@@ -1995,7 +2081,10 @@ class SXRDCrystal(_IncCrystal):
     ):
         """Return optical media and their physical interface positions.
 
-        Profile z coordinates are centers of homogeneous media. Interfaces
+        At the default tolerances this returns the DWBA optical reference.
+        A continuous water model also carries its native interface convention.
+        After configuring optical edits, the crystal's slab widths control
+        the solver grid. Profile z coordinates are centers of media. Interfaces
         are centered between adjacent samples before optional simplification;
         merged media retain those original outer boundaries.
 
@@ -2009,6 +2098,12 @@ class SXRDCrystal(_IncCrystal):
             Layer-center optical constants and substrate-to-ambient edges.
         :rtype: CTRoptics.StratifiedProfile
         """
+        if self._uses_fitted_optical_stack():
+            return self._live_optical_profile().stratified_optical_profile()
+        if self._uses_optical_profile() or self._has_smooth_water():
+            return self._live_optical_profile()._native_reference()
+        if delta_tolerance == 1e-9 and beta_tolerance in (None, 1e-9):
+            return self._live_optical_profile()._native_reference()
         if self._has_height_boundary():
             from .CTRoptics import _stratify_at_boundaries
             profile = self.dwba._atomic_model_snapshot()[2]
@@ -2021,7 +2116,7 @@ class SXRDCrystal(_IncCrystal):
     def _optical_reference_profile(
         self, delta_tolerance=1e-9, beta_tolerance=None
     ):
-        if not self.uc_surface_list:
+        if not self.uc_surface_list and not self._uses_optical_profile():
             return homogeneous_bulk_profile(self.uc_bulk)
         return self.stratified_optical_profile(
             delta_tolerance, beta_tolerance
@@ -2053,13 +2148,16 @@ class SXRDCrystal(_IncCrystal):
             Optional beta simplification tolerance. Defaults to the delta
             tolerance when simplification is requested.
         :returns:
-            Layer amplitudes and normal wavevectors. Use
+            Layer amplitudes and normal wavevectors, or a continuous field
+            with a depth sampler for a native numerical water reference. Use
             :func:`CTRoptics.sample_electric_field` to sample ``E(z)``.
         :rtype: CTRoptics.LayeredElectricField
         """
         profile = self._optical_reference_profile(
             delta_tolerance, beta_tolerance
         )
+        if profile.continuous is not None:
+            return profile.continuous.solve(alpha, polarization)
         return solve_electric_field(
             profile.values,
             self.uc_bulk._E,
@@ -2093,6 +2191,9 @@ class SXRDCrystal(_IncCrystal):
             Reflectivity with the same scalar/array shape as ``alpha``.
         :rtype: float or numpy.ndarray
         """
+        if self._uses_fitted_optical_stack():
+            return self._live_optical_profile()._evaluator().reflectivity(
+                alpha, polarization)
         if polarization not in {"s", "p", "unpolarized"}:
             raise ValueError(
                 "polarization must be 's', 'p', or 'unpolarized'."
@@ -2105,13 +2206,7 @@ class SXRDCrystal(_IncCrystal):
         )
 
         def reflectivity(pol):
-            reflection = _specular_reflection(
-                profile.values,
-                self.uc_bulk._E,
-                angles,
-                pol,
-                boundaries=profile.boundaries,
-            )
+            reflection = profile.reflection_amplitude(self.uc_bulk._E, angles, pol)
             return np.abs(reflection) ** 2
 
         if polarization == "unpolarized":
@@ -2166,6 +2261,23 @@ class SXRDCrystal(_IncCrystal):
             "wrapper": wrapper_config,
             "occupancies": [[list(k), p] for k, p in self._inc_table.items()],
         }
+        modifiers = getattr(self, "_optical_modifiers", {})
+        size = getattr(self, "_optical_slab_size", None)
+        solver = getattr(self, "_optical_water_solver", "slab")
+        overrides = {name: getattr(self, "_optical_" + name)
+                     for name in ("slice_width", "water_slice_width")
+                     if hasattr(self, "_optical_" + name)}
+        enabled = getattr(self, "_optical_profile_enabled", False)
+        if enabled or modifiers or overrides or solver != "slab" or size is not None:
+            from ._CTRoptical_modifiers import _modifier_to_config
+
+            metadata["optical_profile"] = {
+                "enabled": enabled,
+                **({"slab_size": size} if size is not None else {}),
+                "water_solver": solver,
+                **overrides,
+                "modifiers": [_modifier_to_config(mod) for mod in modifiers.values()],
+            }
         s += "// CTRModel " + json.dumps(metadata, default=_json_default) + "\n"
         if self._stack_policy is not None:
             self.apply_stacking()
@@ -2321,6 +2433,28 @@ class SXRDCrystal(_IncCrystal):
             xtal.apply_stacking()
         if xtal._has_height_boundary():
             xtal._surface_state_plan()._snapshot()
+        if "optical_profile" in metadata:
+            from ._CTRoptical_modifiers import _modifier_from_config
+
+            optical = metadata["optical_profile"]
+            profile = xtal.dwba.profile
+            if "slab_size" in optical:
+                profile.slab_size = optical["slab_size"]
+            for key in ("slice_width", "water_slice_width"):
+                if key in optical:
+                    setattr(profile, key, optical[key])
+            profile.water_solver = optical.get("water_solver", "slab")
+            if not isinstance(optical["enabled"], bool):
+                raise ValueError("Optical profile activation must be true or false")
+            xtal._optical_profile_enabled = optical["enabled"]
+            xtal._optical_modifiers = {}
+            for entry in optical["modifiers"]:
+                mod = _modifier_from_config(entry)
+                if not isinstance(mod.name, str) or not mod.name.strip():
+                    raise ValueError("Optical modifiers need a nonempty name")
+                if mod.name in xtal._optical_modifiers:
+                    raise ValueError(f"Duplicate optical modifier {mod.name!r}")
+                xtal._optical_modifiers[mod.name] = mod
         if forward_model and metadata.get("wrapper") is not None:
             from .CTRincoherent import create_incoherent_model_from_config
 

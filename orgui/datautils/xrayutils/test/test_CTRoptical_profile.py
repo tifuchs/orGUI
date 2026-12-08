@@ -280,8 +280,13 @@ class TestUnitCellOpticalProfile(unittest.TestCase):
 
         crystal_profile = crystal.optical_profile()
         np.testing.assert_allclose(crystal_profile[-1, 1:], expected[:2], rtol=5e-5)
-        water_region = crystal_profile[crystal_profile[:, 0] >= profile[0, 0]]
-        np.testing.assert_allclose(np.diff(water_region[:, 0]), dz)
+        grid = crystal.stratified_optical_profile()
+        np.testing.assert_array_equal(grid.values, crystal_profile)
+        water_edges = grid.boundaries[grid.boundaries >= water.reference_position]
+        self.assertGreater(len(water_edges), 2)
+        self.assertLessEqual(
+            np.max(np.diff(water_edges)), crystal.dwba.profile.slab_size + 1e-12
+        )
 
         film.basis[0] = 4.0
         crystal.apply_stacking()
@@ -624,3 +629,42 @@ class TestLayeredWavefield(unittest.TestCase):
             angles, delta_tolerance=1e-9
         )
         np.testing.assert_allclose(reduced, exact, rtol=1e-13, atol=1e-15)
+
+def test_custom_slab_profile_preserves_jumps_cell_means_and_reflectivity():
+    from .. import get_default_slab_size, set_default_slab_size
+
+    interfaces = [-2., -0.37, 1.2, 4.]
+    def optical(z):
+        return np.column_stack((1.e-6 * (z**2 + (z < -0.37)), np.full_like(z, 2.e-8)))
+
+    previous = get_default_slab_size()
+    try:
+        set_default_slab_size(0.4)
+        grid = CTRoptics.StratifiedProfile.from_function(
+            optical, interfaces, substrate=(2e-5, 1e-7), ambient=(0., 0.)
+        )
+    finally:
+        set_default_slab_size(previous)
+    assert np.all(np.isin(interfaces, grid.boundaries))
+    assert np.max(np.diff(grid.boundaries)) <= 0.4 + 1e-14
+    a, b = grid.boundaries[:-1], grid.boundaries[1:]
+    exact = 1.e-6 * ((a*a + a*b + b*b)/3 + (b <= -0.37))
+    np.testing.assert_allclose(grid.delta[1:-1], exact, rtol=2e-14)
+    np.testing.assert_allclose(grid.beta[1:-1], 2.e-8)
+    angles = np.array([0.003, 0.018])
+    def constant(z):
+        return np.tile([4e-6, 2e-8], (len(z), 1))
+    def stack(size):
+        return CTRoptics.StratifiedProfile.from_function(
+            constant,
+            [0.0, 12.0],
+            substrate=(2e-5, 1e-7),
+            ambient=(0.0, 0.0),
+            slab_size=size,
+        )
+
+    np.testing.assert_allclose(
+        stack(0.33).reflection_amplitude(10000.0, angles),
+        stack(12.0).reflection_amplitude(10000.0, angles),
+        rtol=1e-11,
+    )

@@ -87,6 +87,59 @@ class StratifiedProfile:
         """Return layer beta values."""
         return self.values[:, 2]
 
+    @classmethod
+    def from_function(cls, optical_constants, interfaces, *, substrate, ambient,
+                      slab_size=None):
+        """Build a Parratt stack from a depth-dependent optical profile.
+
+        ``interfaces`` lists physical depths in Angstrom, including both bounds
+        of the finite region and any sharp jumps. ``optical_constants(z)``
+        returns one (delta, beta) pair per depth, as an (N, 2) array at the
+        solver energy. Substrate and ambient are semi-infinite (delta, beta)
+        pairs. Finite slabs use eight-point Gaussian cell averages.
+        """
+        from ._CTRslabs import (
+            _slab_edges,
+            _slab_quadrature,
+            _width,
+            get_default_slab_size,
+        )
+
+        size = get_default_slab_size() if slab_size is None else _width(slab_size)
+        edges = _slab_edges(interfaces, size)
+        samples, weights = _slab_quadrature(edges)
+        media = np.empty((len(edges) + 1, 2))
+        for row, halfspace in ((0, substrate), (-1, ambient)):
+            if np.shape(halfspace) != (2,):
+                raise ValueError(
+                    "substrate and ambient must each be a (delta, beta) pair"
+                )
+            media[row] = halfspace
+        if samples.size:
+            optical = np.asarray(optical_constants(samples.ravel()), dtype=float)
+            if optical.shape != (samples.size, 2):
+                raise ValueError("optical_constants must return an (N, 2) array")
+            if not np.all(np.isfinite(optical)) or np.any(optical[:, 1] < 0):
+                raise ValueError(
+                    "optical constants must be finite with nonnegative beta"
+                )
+            media[1:-1] = np.einsum(
+                "ijk,j->ik", optical.reshape(*samples.shape, 2), weights
+            )
+        if not np.all(np.isfinite(media)) or np.any(media[:, 1] < 0):
+            raise ValueError("optical constants must be finite with nonnegative beta")
+        centers = np.r_[edges[0] - 1., edges[:-1] + np.diff(edges) / 2, edges[-1] + 1.]
+        return cls(np.column_stack((centers, media)), edges)
+
+    def reflection_amplitude(self, energy_eV, alpha, polarization="s"):
+        """Evaluate the optical reflection amplitude at glancing angles in radians."""
+        if self.continuous is not None:
+            angles = np.asarray(alpha, dtype=float)
+            field = self.continuous.solve(angles.reshape(-1), polarization)
+            return np.asarray(field.r_S).reshape(angles.shape)
+        return _specular_reflection(
+            self.values, energy_eV, alpha, polarization, boundaries=self.boundaries)
+
 
 def optical_profile(unit_cell, include_coherent_domains=True):
     """Return homogeneous optical constants for every layer and domain.

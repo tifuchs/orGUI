@@ -546,6 +546,13 @@ class _SurfaceStatePlan:
             reference_uc=source.reference_uc,
             reference_rotation=source.reference_rotation, atten=source.atten)
         crystal.enable_uc_stacking = False
+        # Materialized states inherit solver choices; anchored edits are
+        # rendered by the parent against the original film identities.
+        for option in ("_optical_water_solver", "_optical_slab_size",
+                       "_optical_slice_width", "_optical_water_slice_width",
+                       "_optical_profile_enabled"):
+            if hasattr(source, option):
+                setattr(crystal, option, getattr(source, option))
         crystal.weights = np.r_[np.ones(count),
                                 [weight for _, weight, _ in self._overlayers]]
         crystal.weights_0 = crystal.weights.copy()

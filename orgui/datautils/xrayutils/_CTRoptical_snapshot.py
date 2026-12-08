@@ -48,6 +48,7 @@ class OpticalState:
     phase_origin: float
     surface_z: float | None = None
     water: FrozenWater | None = None
+    native_profile: StratifiedProfile | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class OpticalGroup:
     incoherent_fraction: float
     common: StratifiedProfile
     states: tuple
+    native_profile: StratifiedProfile | None = None
 
 
 @dataclass(frozen=True)
@@ -199,6 +201,7 @@ def _capture(crystal, digest, water_slice_width):
                     [c.getLayerCrystallinity(i) for i in c.crystallinity_layers]
                 ).tobytes()
             )
+    native_profile = profile
     model, profile, frozen_water = freeze_water(
         records, model, profile, water_slice_width
     )
@@ -207,6 +210,7 @@ def _capture(crystal, digest, water_slice_width):
         model,
         StratifiedProfile(_array(profile.values), _array(profile.boundaries)),
         frozen_water,
+        native_profile,
     )
 
 
@@ -300,7 +304,7 @@ def _normal_placement(parent, component, cell):
 
 
 def _film(parent, film, weight, surface, state, captured):
-    records, atomic, profile, _ = captured
+    records, atomic, profile, _, _ = captured
     cell = film.unitcell
     count, forward = _composition(cell)
     if count <= 0:
@@ -429,7 +433,7 @@ def _surface_height(group, state, films, surfaces, captured):
         return None
     # A blanket cap follows the outermost solid, including exposed substrate
     # or an overlayer. Molecular water can extend beyond that boundary.
-    _, _, profile, water = captured
+    _, _, profile, water, _ = captured
     solid = profile.values[:-1, 1:]
     if water is not None:
         solid = solid - water.delta_beta[:-1]
@@ -438,13 +442,15 @@ def _surface_height(group, state, films, surfaces, captured):
     return float(profile.boundaries[occupied[-1]]) if len(occupied) else None
 
 
-def freeze_model(model, *, domain_id=None, water_slice_width=0.25):
+def freeze_model(model, *, domain_id=None, water_slice_width=None):
     """Capture immutable, substrate-to-ambient optical arrays at the source energy."""
-    if not np.isfinite(water_slice_width) or water_slice_width <= 0:
-        raise ValueError("water_slice_width must be positive and finite (Å)")
     source = model.coherent_model if isinstance(model, SurfaceHeightDomains) else model
     if not isinstance(source, SXRDCrystal):
         raise TypeError(f"Optical fitting does not support {type(model).__name__}")
+    if water_slice_width is None:
+        water_slice_width = source.dwba.profile.water_slice_width
+    if not np.isfinite(water_slice_width) or water_slice_width <= 0:
+        raise ValueError("water_slice_width must be positive and finite (Å)")
     energy = float(source.uc_bulk._E)
     reference_001 = (
         source.dwba.orientation @ source.uc_bulk.B_mat @ source.uc_bulk.refHKLTransform
@@ -515,6 +521,7 @@ def freeze_model(model, *, domain_id=None, water_slice_width=0.25):
                     float(profile.boundaries[-1]),
                     _surface_height(group, state, films, surfaces, data),
                     water,
+                    data[4],
                 )
             )
         groups.append(
@@ -525,6 +532,7 @@ def freeze_model(model, *, domain_id=None, water_slice_width=0.25):
                 group.incoherent_fraction,
                 common[2],
                 tuple(states),
+                common[4],
             )
         )
     return OpticalSnapshot(

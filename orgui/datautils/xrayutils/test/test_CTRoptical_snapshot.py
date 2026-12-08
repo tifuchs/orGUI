@@ -7,12 +7,10 @@ import pytest
 from numpy.testing import assert_allclose
 
 from ..CTRdistributions import RecenteredSkellamProfile
-from ..CTRopticalfit import OpticalProfileModel
 from ..CTRoptics import solve_electric_field
 from ..CTRutil import atomic_number
 from .._CTRincoherent_dwba import _regrid_model
-from .._CTRoptical_snapshot import _source_groups, _with_frozen_water, freeze_model
-from .._CTRoptical_validation import _full_channel
+from .._CTRoptical_snapshot import _with_frozen_water, freeze_model
 from ._surface_boundary_helpers import _bounded_model
 from .test_CTRdissolution import _crystal, _flat
 from .test_CTRwet_orientation_dwba import _wet_flat
@@ -136,16 +134,16 @@ def test_full_edited_wet_dwba_matches_independently_densified_film(gain):
         crystal["film"].unitcell.crystallinity = 0.0
         crystal["film"].createLayers()
     oracle.weights[oracle.getUcIndex("film")] *= 1 + gain
-    fitted = OpticalProfileModel.from_model(source)
-    fitted.augment_film("film", density_gain=gain)
-    groups = tuple(zip(_source_groups(source), fitted._rendered_groups(), strict=True))
+    source.dwba.profile.augment_film("film", density_gain=gain)
     angles = np.array([0.002, 0.005, 0.011, 0.02])
     for pol in ("s", "p"):
         native = oracle.dwba.evaluate_from_glancing(
             0, 0, angles, angles, polarization_i=pol, polarization_f=pol
         )
         assert_allclose(
-            _full_channel(groups, angles, pol),
+            source.dwba.evaluate_from_glancing(
+                0, 0, angles, angles, polarization_i=pol, polarization_f=pol
+            ).reflectivity,
             native.reflectivity,
             rtol=2e-11,
             atol=1e-15,

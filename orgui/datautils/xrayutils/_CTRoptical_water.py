@@ -13,6 +13,7 @@ import numpy as np
 from scipy.special import expit, ndtr
 
 from .CTRoptics import StratifiedProfile
+from ._CTRslabs import _slab_edges, _slab_quadrature
 from ._CTRincoherent_dwba import _regrid_model
 from ._CTRwater import _excess, _integration_breaks, _parameters, _step_density_function
 from ._CTRwater_analytic import _AnalyticWaterReference
@@ -117,18 +118,16 @@ def _column(water, kind, bulk, step):
     edges = _merge_edges(
         np.array([lo, hi]),
         np.r_[
-            np.linspace(lo, hi, max(2, int(np.ceil((hi - lo) / step)) + 1)), features
+            _slab_edges([lo, hi], step), features
         ],
     )
-    nodes, quadrature = np.polynomial.legendre.leggauss(8)
-    mids, half = (edges[:-1] + edges[1:]) / 2, np.diff(edges) / 2
-    z = mids[:, None] + half[:, None] * nodes
+    z, weights = _slab_quadrature(edges)
     if kind == "tanh":
         fill = expit(np.pi * (z - onset) / (np.sqrt(3) * sigma))
-        values = (fill @ (quadrature / 2))[:, None] * bulk
+        values = (fill @ weights)[:, None] * bulk
     else:
         density = _step_density_function(local)(z)
-        optical = _scale(local._E) * (density @ (quadrature / 2))
+        optical = _scale(local._E) * (density @ weights)
         fraction = ndtr((z - z0) / sigma) if sigma else (z > z0)
         gamma, offset = _excess(local, sigma, adsorption)
         rho = bulk[2] * fraction
@@ -139,7 +138,7 @@ def _column(water, kind, bulk, step):
                 / (sigma * np.sqrt(2 * np.pi))
                 * np.exp(-0.5 * ((z - z0 - offset) / sigma) ** 2)
             )
-        mean_rho = rho @ (quadrature / 2)
+        mean_rho = rho @ weights
         if gamma and not sigma:
             # Integrated zero-width adsorption sheet in its containing slab.
             i = np.searchsorted(edges, z0 + offset, side="right") - 1
@@ -175,7 +174,7 @@ def freeze_water(records, model, profile, step):
         # Preserve native solid jumps and use a common fine grid for terraces.
         lo = local_edges[0] + heights.min()
         hi = local_edges[-1] + heights.max()
-        candidates = np.linspace(lo, hi, max(2, int(np.ceil((hi - lo) / step)) + 1))
+        candidates = _slab_edges([lo, hi], step)
         # Include local narrow features. Multiple translated copies of a regular
         # fine grid would create tiny artificial cells on overlapping terraces.
         features = [heights + water.reference_position - water.pos_absolute]

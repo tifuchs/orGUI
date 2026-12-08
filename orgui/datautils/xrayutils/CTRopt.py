@@ -144,7 +144,7 @@ class _NamedConstraint:
 
 
 class CTROptimizer:
-    def __init__(self, xtal, CTRs, *, scale_policy=None):
+    def __init__(self, xtal, CTRs, *, scale_policy=None, calculation=None):
         """Fit one forward model against a CTR collection.
 
         :param xtal:
@@ -155,6 +155,11 @@ class CTROptimizer:
             Measured CTRs.
         :param scale_policy:
             Optional initial scale policy mapping.
+        :param calculation:
+            Select ``"xrr"`` to fit optical specular reflectivity on the copied
+            crystal. Optical-only trials reuse its frozen structural reference.
+            After manually changing fixed crystal inputs, call ``prepareFit()``
+            again. The default retains the supplied model's calculation.
         """
         self.CTRs = copy.deepcopy(CTRs)
         self.CTRs.sort(key=lambda x: abs(x.hk[0]) + abs(x.hk[1]))
@@ -163,9 +168,14 @@ class CTROptimizer:
         # constraints, and public `optimizer.xtal` access keep receiving an
         # SXRDCrystal whether or not the fit is wrapped.
         self.model = copy.deepcopy(xtal)
-        self._optical_fit = isinstance(self.model, OpticalProfileModel)
+        if calculation not in (None, "xrr"):
+            raise ValueError("calculation must be None or 'xrr'")
+        frozen_input = isinstance(self.model, OpticalProfileModel)
+        self._optical_fit = frozen_input or calculation == "xrr"
+        self._optical_model = self.model if frozen_input else None
         self._optical_angles = ()
-        if self._optical_fit:
+        self._optical_structure = None
+        if frozen_input:
             self.xtal = None  # The fitted snapshot has no mutable source crystal.
         elif isinstance(self.model, IncoherentModel):
             self.xtal = self.model.coherent_model
@@ -410,7 +420,7 @@ class CTROptimizer:
         **kwargs,
     ):
         """Register an additional parameterized crystal callback."""
-        if self._optical_fit:
+        if self.xtal is None:
             raise ValueError("Crystal callbacks cannot change a frozen optical profile")
         callback = FitCallback(function, bounds_low, bounds_high, init, **kwargs)
         self.callbacks.insert(0, callback)
@@ -439,7 +449,7 @@ class CTROptimizer:
     @dw_zconstraints.setter
     def dw_zconstraints(self, enabled):
         enabled = bool(enabled)
-        if enabled and self._optical_fit:
+        if enabled and self.xtal is None:
             raise ValueError("Displacement constraints require a crystal fit")
         if enabled != self._dw_zconstraints:
             self._dw_zconstraints = enabled
@@ -1059,10 +1069,11 @@ class CTROptimizer:
 
     def _optical_alpha(self, l_values):
         """Convert specular reference L to the physical glancing angle in rad."""
-        q001 = self.model.reference_001
+        q001 = self._optical_model.reference_001
         if np.linalg.norm(q001[:2]) > 1e-8 * np.linalg.norm(q001):
             raise ValueError("The reference 00L rod is not normal to the surface")
-        sine = np.asarray(l_values) * q001[2] / (2 * self.model.ambient_wave_number)
+        k = self._optical_model.ambient_wave_number
+        sine = np.asarray(l_values) * q001[2] / (2 * k)
         if np.any(sine <= 0.0) or np.any(sine > 1.0):
             raise ValueError("Optical fit requires physical positive specular angles")
         return np.arcsin(sine)
@@ -1086,7 +1097,7 @@ class CTROptimizer:
             angles = np.zeros(len(alpha), dtype=CTRplotutil._ANGLE_DTYPE)
             angles["alpha"] = angles["gamma"] = alpha
             return angles
-        if self.model.has_water:
+        if self._optical_model.has_water:
             raise ValueError("External Vlieg angles require cell refraction geometry")
         if any(np.any(np.abs(angles[name]) > 1e-12) for name in ("chi", "phi")):
             raise ValueError("Optical Vlieg geometry requires chi=phi=0")
@@ -1109,7 +1120,7 @@ class CTROptimizer:
     def _optical_predictions(self, channel_predictor=None):
         """Return reduced specular R, sharing equal grids across measurements."""
         if channel_predictor is None:
-            channel_predictor = self.model.reflectivity
+            channel_predictor = self._optical_model.reflectivity
         cache = {}
         predictions = []
 
@@ -1279,7 +1290,7 @@ class CTROptimizer:
     def _publish_calculated_ctrs(self, calculations):
         """Publish final scaled predictions without observation errors."""
         predicted = copy.deepcopy(self.CTRs)
-        coherent = getattr(
+        coherent = not self._optical_fit and getattr(
             self.model,
             "has_coherent_amplitude",
             callable(getattr(self.model, "F", None)),
@@ -1331,6 +1342,37 @@ class CTROptimizer:
     def _set_model_parameters(self, parameters):
         """Set parameters owned by the fitted forward model."""
         self.model.setParameters(parameters)
+
+    def _set_crystal_optical_parameters(self, parameters):
+        """Update the modifier block alone when the fitted structure is unchanged."""
+        if self._optical_structure is not None:
+            count = len(self._optical_structure)
+            if np.array_equal(parameters[:count], self._optical_structure):
+                self._optical_model.setParameters(parameters[count:])
+                if self.callbacks:
+                    self._optical_structure = None
+                return
+        # Invalidate first so retries recover even after a structural error.
+        self._optical_structure = None
+        self.model.setParameters(parameters)
+
+    def _refresh_crystal_optics(self):
+        """Freeze crystalline optics and bind the fitted crystal's live modifiers."""
+        profile = self.xtal.dwba.profile
+        if self.callbacks and self.model is self.xtal:
+            # Callbacks can update arbitrary crystal arrays, even when their
+            # numeric arguments repeat. Compare the same structural contents
+            # as live profile calls before reusing a frozen reference.
+            optical = profile._evaluator()
+        else:
+            optical = profile.freeze(self.model)
+        self._optical_model = optical
+        current = self.model.getInitialParameters()
+        n_structural = len(current) - len(optical.parameter_list())
+        self._optical_angles = tuple(
+            self._prepare_optical_angles(ctr) for ctr in self.CTRs
+        )
+        self._optical_structure = current[:n_structural].copy()
 
     def _prepend_model_bounds(self, bounds):
         """Add subclass-owned parameters ahead of the model bounds."""
@@ -1386,9 +1428,12 @@ class CTROptimizer:
         try:
             self._validate_measurement_input()
             if self._optical_fit:
-                self._optical_angles = tuple(
-                    self._prepare_optical_angles(ctr) for ctr in self.CTRs
-                )
+                if self.xtal is not None:
+                    self._refresh_crystal_optics()
+                else:
+                    self._optical_angles = tuple(
+                        self._prepare_optical_angles(ctr) for ctr in self.CTRs
+                    )
             elif self._dwba_enabled:
                 self._validate_dwba_input()
             else:
@@ -1445,6 +1490,17 @@ class CTROptimizer:
         vector no longer describes the model, so slicing it would silently
         address the wrong parameters.
         """
+        if self._optical_fit and self.model is self.xtal:
+            # The fit layout depends on parameter declarations alone. Rebuilding
+            # atomic basis values or coupling metadata on every XRR trial costs
+            # more than the optical solve on short scans.
+            structure = [
+                par for block in self.xtal.parameters.values() for par in block
+            ]
+            for owner in (self.xtal.uc_bulk, *self.xtal.uc_surface_list):
+                structure.extend(owner.parameter_list())
+            structure.extend(self._optical_model.parameter_list())
+            return tuple((par.name, tuple(par.limits)) for par in structure)
         start, lower, upper = self.model.getStartParamAndLimits()
         return (
             tuple(self.model.fitparnames),
@@ -1483,13 +1539,23 @@ class CTROptimizer:
         self._require_current_signature()
         self._invalidate_calculated_results()
         x = self._split_resolution_parameters(x)
+        live_xrr = self._optical_fit and self.xtal is not None
+        if live_xrr:
+            # Crystal setters restore basis_0 before applying fit parameters.
+            # Apply them first, so a callback can then edit fixed crystal inputs.
+            callback_size = sum(cb.n_pars for cb in self.callbacks)
+            self._set_crystal_optical_parameters(x[callback_size:])
         counter = 0
         for callback in self.callbacks:
             callback.set_parameters(
                 self.xtal, x[counter : counter + callback.n_pars]
             )
             counter += callback.n_pars
-        self._set_model_parameters(x[counter:])
+        if live_xrr:
+            if self._optical_structure is None and self._prepared:
+                self._refresh_crystal_optics()
+        else:
+            self._set_model_parameters(x[counter:])
         if not self._dwba_enabled and not self._optical_fit:
             self._update_resolution_cache()
 

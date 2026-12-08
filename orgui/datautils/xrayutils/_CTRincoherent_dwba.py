@@ -300,6 +300,17 @@ class SurfaceHeightDWBA:
         # carry its frozen terrace states into a new owner.
         return {"_model": self._model, "_scope": None}
 
+    @property
+    def profile(self):
+        """Return the crystal-owned edits viewed with this ensemble's optical policy."""
+        from .CTRopticalfit import CrystalOpticalProfile
+
+        crystal = self._model.coherent_model
+        view = getattr(self, "_profile_view", None)
+        if view is None or view._crystal is not crystal:
+            self._profile_view = CrystalOpticalProfile(crystal, source=self._model)
+        return self._profile_view
+
     @contextmanager
     def batch(self):
         """Reuse terraces, packing and fields across channels and rods.
@@ -322,17 +333,64 @@ class SurfaceHeightDWBA:
                         plan, self._model._conditional_F2)
                 )
                 self._scope = {
-                    "domain_plan": plan, "children": {}, "stack": stack,
+                    "domain_plan": plan,
+                    "children": {},
+                    "stack": stack,
                     "pose_material": {} if finite_poses else None,
-                    "optics": None if self._complete else {
-                        "profiles": {}, "fields": OrderedDict(),
-                        "blocks": OrderedDict(), "water": OrderedDict(),
+                    "optics": None
+                    if self._complete
+                    else {
+                        "profiles": {},
+                        "fields": OrderedDict(),
+                        "blocks": OrderedDict(),
+                        "water": OrderedDict(),
                     },
                 }
                 try:
                     yield self
                 finally:
                     self._scope = None
+            return
+        if crystal._uses_optical_profile():
+            from ._CTRoptical_snapshot import _source_groups
+
+            optical = self.profile.freeze()
+            (source,) = _source_groups(self._model)
+            ((group, common, rendered),) = optical._rendered_groups()
+            if group.optical_reference == "shared":
+                common = _shared_grid(
+                    common, np.concatenate([s.propagation.boundaries for s in rendered])
+                )
+            average = source.common_crystal.dwba
+            # The conditional atomistic crystals here are private to this batch.
+            # Their optical inputs come from the parent's film identifiers, so
+            # an etched-through state can have an empty surviving film.
+            average._profile_selection = optical, group, common, ()
+            self._scope = {"optical": (optical, group, common, rendered, source)}
+            try:
+                with ExitStack() as stack:
+                    stack.enter_context(average.batch())
+                    self._attach_optics(average)
+                    for original, state, edited in zip(
+                        source.states, group.states, rendered, strict=True
+                    ):
+                        child = original.crystal.dwba
+                        local = replace(
+                            group, optical_reference="single", states=(state,)
+                        )
+                        grid = (
+                            common
+                            if group.optical_reference == "shared"
+                            else edited.propagation
+                        )
+                        child._profile_selection = optical, local, grid, (edited,)
+                        stack.enter_context(child.batch())
+                        child._reference_cache = average._reference_cache
+                        child._field_cache = average._field_cache
+                        child._batch_field_blocks = average._batch_field_blocks
+                    yield self
+            finally:
+                self._scope = None
             return
         if self._model.target_surface()._has_finite_boundary():
             with self._finite_batch():
@@ -615,9 +673,79 @@ class SurfaceHeightDWBA:
         return replace(first, **frozen)
 
     def _evaluate_in_batch(self, method, args, kwargs):
+        if "optical" in self._scope:
+            return self._evaluate_profile(method, args, kwargs)
         if self._model.target_surface()._has_finite_boundary():
             return self._evaluate_finite_in_batch(method, args, kwargs)
         return self._evaluate_terraces_in_batch(method, args, kwargs)
+
+    def _evaluate_profile(self, method, args, kwargs):
+        """Mix the conditional amplitudes on a common phase plane."""
+        from ._CTRoptical_dwba import _at, _planar_contrast
+
+        _, group, common_grid, rendered, source = self._scope["optical"]
+        kwargs = dict(kwargs)
+        attenuation = kwargs.pop("bulk_attenuation", 0.0)
+        if kwargs.pop("bulk_mode", "semi_infinite") != "semi_infinite":
+            raise ValueError("Terrace intensities require semi_infinite bulk mode")
+        trace = kwargs.pop("trace", None)
+        average = source.common_crystal.dwba
+        common = getattr(average, method)(*args, **kwargs)
+        shared = group.optical_reference == "shared"
+        mean = (
+            average.evaluate_prepared(common, bulk_attenuation=attenuation)
+            if shared
+            else None
+        )
+        amplitudes = np.zeros(common.shape, dtype=complex)
+        intensities = np.zeros(common.shape)
+        for original, state, edited in zip(
+            source.states, group.states, rendered, strict=True
+        ):
+            native = original.crystal.dwba
+            prep = native._prepare_geometry(
+                _geometry(common),
+                polarization_i=common.polarization_i,
+                polarization_f=common.polarization_f,
+                geometry_rtol=1e-7,
+                geometry_atol=1e-8,
+                cache=kwargs.get("cache", True),
+            )
+            self._trace_height(
+                trace, state.state_id, "compute", "crystal-owned profile"
+            )
+            result = native.evaluate_prepared(prep, bulk_attenuation=attenuation)
+            phase = _phase_to(prep, common)
+            if shared:
+                z = common_grid.z
+                extra = (
+                    _at(edited.total, z)
+                    - _at(edited.baseline, z)
+                    - _at(common_grid, z)
+                    + _at(group.common, z)
+                )
+                smooth = _planar_contrast(native, prep, extra)
+                field = mean.unperturbed_amplitude + mean.amplitude_prefactor * (
+                    (result.F_atomic + smooth) * phase - mean.F_reference
+                )
+            else:
+                field = result.total_amplitude * phase
+            amplitudes += state.probability * field
+            intensities += state.probability * abs(field) ** 2
+        coherent = mean.field_intensity if shared else abs(amplitudes) ** 2
+        fraction = group.incoherent_fraction
+
+        def freeze(value):
+            return _readonly_result(value, common.shape, common.scalar)
+
+        return DWBAEnsembleResult(
+            common,
+            freeze((1 - fraction) * coherent + fraction * intensities),
+            _amplitude_prefactor(common),
+            freeze(coherent),
+            freeze(intensities),
+            group.optical_reference,
+        )
 
     def _evaluate_terraces_in_batch(self, method, args, kwargs):
         model = self._model

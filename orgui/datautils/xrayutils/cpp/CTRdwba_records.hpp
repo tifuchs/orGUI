@@ -293,7 +293,6 @@ py::tuple unitcell_F_DWBA_records_uncached(
     };
     const std::size_t geometry_size = static_cast<std::size_t>(media * 4 * points);
     std::vector<complex128> channel_Qz(geometry_size);
-    std::vector<complex128> channel_Q2(geometry_size);
     std::vector<complex128> channel_coefficient(geometry_size);
     for (py::ssize_t medium = 0; medium < media; ++medium) {
         for (int channel = 0; channel < 4; ++channel) {
@@ -303,8 +302,6 @@ py::tuple unitcell_F_DWBA_records_uncached(
                 const auto exit_offset = medium * exit_fields
                     + field_f_index_data[point];
                 const auto index = geometry_index(medium, channel, point);
-                const double Qx = Q_data[point * 2];
-                const double Qy = Q_data[point * 2 + 1];
                 const complex128 incident_amplitude = sigma_i[channel] > 0
                     ? Aip_data[incident_offset] : Aim_data[incident_offset];
                 const complex128 exit_amplitude = sigma_f[channel] > 0
@@ -314,7 +311,6 @@ py::tuple unitcell_F_DWBA_records_uncached(
                     + static_cast<double>(sigma_f[channel]) * kzf_data[exit_offset]
                 );
                 channel_Qz[index] = Qz;
-                channel_Q2[index] = Qx * Qx + Qy * Qy + Qz * Qz;
                 if (incident_amplitude == complex128(0.0, 0.0)
                     || exit_amplitude == complex128(0.0, 0.0)) {
                     channel_coefficient[index] = complex128(0.0, 0.0);
@@ -469,46 +465,6 @@ py::tuple unitcell_F_DWBA_records_uncached(
         }
         atom_scattering_state[static_cast<std::size_t>(atom)] = scattering_state;
     }
-    for (auto &group : form_factor_groups) {
-        for (py::ssize_t medium = 0; medium < media; ++medium) {
-            for (int channel = 0; channel < 4; ++channel) {
-                std::vector<double> complex_grid(1 + static_cast<std::size_t>(2 * points));
-                complex_grid[0] = std::numeric_limits<double>::quiet_NaN();
-                for (py::ssize_t point = 0; point < points; ++point) {
-                    const complex128 value = channel_Q2[
-                        geometry_index(medium, channel, point)
-                    ];
-                    complex_grid[1 + 2 * point] = value.real();
-                    complex_grid[2 + 2 * point] = value.imag();
-                }
-                auto factors = form_factor_cache().find(complex_grid, group.factor_row);
-                if (!factors) {
-                    std::vector<double> calculated(static_cast<std::size_t>(2 * points));
-                    for (py::ssize_t point = 0; point < points; ++point) {
-                        const complex128 Q_squared = channel_Q2[
-                            geometry_index(medium, channel, point)
-                        ];
-                        complex128 value(
-                            group.factor_row[10] + group.factor_row[11],
-                            group.factor_row[12]
-                        );
-                        for (int term = 0; term < 5; ++term) {
-                            value += group.factor_row[term] * std::exp(
-                                -group.factor_row[term + 5] * Q_squared
-                            );
-                        }
-                        calculated[2 * point] = value.real();
-                        calculated[2 * point + 1] = value.imag();
-                    }
-                    factors = form_factor_cache().insert_or_get(
-                        complex_grid, group.factor_row, std::move(calculated)
-                    );
-                }
-                group.factors[static_cast<std::size_t>(medium * 4 + channel)] = factors;
-            }
-        }
-    }
-
     const auto medium_for_z = [media, interface_data](const double z) {
         py::ssize_t medium = 0;
         while (medium < media - 1 && z < interface_data[medium]) {
@@ -599,6 +555,52 @@ py::tuple unitcell_F_DWBA_records_uncached(
         for (py::ssize_t instance = 0; instance < bulk_instances; ++instance) {
             const auto atom = static_cast<std::size_t>(bulk_atom_data[instance]);
             register_pair(atom_scattering_state[atom], media - 1);
+        }
+    }
+
+    // Planar subtraction uses all optically occupied slabs. Atomic form factors
+    // are needed only in media reached by an explicit atom or the terminal bulk.
+    // Multiple scattering states can have the same elemental form-factor row.
+    for (const auto &pair : scattering_pairs) {
+        const auto medium = pair.medium;
+        auto &group = form_factor_groups[scattering_states[pair.state].form_factor_group];
+        if (group.factors[static_cast<std::size_t>(medium * 4)]) {
+            continue;
+        }
+        for (int channel = 0; channel < 4; ++channel) {
+            std::vector<double> complex_grid(1 + static_cast<std::size_t>(2 * points));
+            complex_grid[0] = std::numeric_limits<double>::quiet_NaN();
+            for (py::ssize_t point = 0; point < points; ++point) {
+                const double Qx = Q_data[point * 2];
+                const double Qy = Q_data[point * 2 + 1];
+                const complex128 Qz = channel_Qz[geometry_index(medium, channel, point)];
+                const complex128 value = Qx * Qx + Qy * Qy + Qz * Qz;
+                complex_grid[1 + 2 * point] = value.real();
+                complex_grid[2 + 2 * point] = value.imag();
+            }
+            auto factors = form_factor_cache().find(complex_grid, group.factor_row);
+            if (!factors) {
+                std::vector<double> calculated(static_cast<std::size_t>(2 * points));
+                for (py::ssize_t point = 0; point < points; ++point) {
+                    const complex128 Q_squared(complex_grid[1 + 2 * point],
+                                               complex_grid[2 + 2 * point]);
+                    complex128 value(
+                        group.factor_row[10] + group.factor_row[11],
+                        group.factor_row[12]
+                    );
+                    for (int term = 0; term < 5; ++term) {
+                        value += group.factor_row[term] * std::exp(
+                            -group.factor_row[term + 5] * Q_squared
+                        );
+                    }
+                    calculated[2 * point] = value.real();
+                    calculated[2 * point + 1] = value.imag();
+                }
+                factors = form_factor_cache().insert_or_get(
+                    complex_grid, group.factor_row, std::move(calculated)
+                );
+            }
+            group.factors[static_cast<std::size_t>(medium * 4 + channel)] = factors;
         }
     }
 

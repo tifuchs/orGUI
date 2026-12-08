@@ -165,6 +165,101 @@ class _Growth:
         return np.r_[0.0, heights], np.r_[1.0 - positive, weights]
 
 
+class OpticalModifierParameters:
+    """Fit-vector operations shared by live and frozen optical modifiers."""
+
+    def getStartParamAndLimits(self, force_recalculate=False):  # noqa: N802
+        """Collect start, lower and upper values in modifier registration order."""
+        blocks = [
+            m.getStartParamAndLimits(force_recalculate) for m in self.modifiers.values()
+        ]
+        if not blocks:
+            return (np.empty(0), np.empty(0), np.empty(0))
+        return tuple(np.concatenate(column) for column in zip(*blocks))
+
+    def getInitialParameters(self, force_recalculate=False):  # noqa: N802
+        """Return the current registered optical parameter vector."""
+        return self.getStartParamAndLimits(force_recalculate)[0]
+
+    @property
+    def fitparnames(self):
+        """Return modifier fit parameter names in vector order."""
+        return [name for m in self.modifiers.values() for name in m.fitparnames]
+
+    @property
+    def priors(self):
+        """Return the fitted modifiers' priors in vector order."""
+        return [prior for m in self.modifiers.values() for prior in m.priors]
+
+    def parameter_list(self):
+        """Return the registered fit parameters in vector order."""
+        return [param for m in self.modifiers.values() for param in m.parameter_list()]
+
+    def _split_modifiers(self, values):
+        values = np.asarray(values, dtype=float)
+        sizes = [len(m.parameter_list()) for m in self.modifiers.values()]
+        if values.shape != (sum(sizes),):
+            raise ValueError("Optical fit parameter vector has incorrect length")
+        return np.split(values, np.cumsum(sizes)[:-1])
+
+    def _validated_parameter_blocks(self, values):
+        blocks = self._split_modifiers(values)
+        for mod, x in zip(self.modifiers.values(), blocks):
+            # Relative parameters may link multiple fields. Validate their
+            # resulting physical basis as well as the registered bounds.
+            if not np.all(np.isfinite(x)):
+                raise ValueError("Fit parameters must be finite")
+            basis = mod.basis_0.copy()
+            for par, value in zip(mod.parameter_list(), x):
+                if not par.limits[0] <= value <= par.limits[1]:
+                    raise ValueError(f"Parameter {par.name} lies outside its limits")
+                if par.factors is None:
+                    basis[par.indices] = value
+                else:
+                    basis[par.indices] += par.factors * value
+            mod._validate(basis)
+        return blocks
+
+    def _apply_parameter_blocks(self, blocks):
+        for mod, x in zip(self.modifiers.values(), blocks):
+            if len(x):
+                mod.setFitParameters(x)
+
+    def setParameters(self, values):  # noqa: N802
+        """Validate a full parameter proposal before applying it to modifiers."""
+        self._apply_parameter_blocks(self._validated_parameter_blocks(values))
+
+    def setLimits(self, limits):  # noqa: N802
+        """Set lower and upper fit bounds for the registered optical parameters."""
+        params = self.parameter_list()
+        bounds = np.asarray(limits, dtype=float)
+        if not params and not bounds.size:
+            return
+        if bounds.shape != (len(params), 2) or not np.all(bounds[:, 0] <= bounds[:, 1]):
+            raise ValueError("Expected ordered lower and upper bounds per parameter")
+        offset = 0
+        for mod in self.modifiers.values():
+            count = len(mod.parameter_list())
+            mod.setLimits(bounds[offset : offset + count])
+            offset += count
+
+    def setFitErrors(self, errors):  # noqa: N802
+        """Store fitted standard errors on their owning modifiers."""
+        blocks = (
+            [None] * len(self.modifiers) if errors is None
+            else self._split_modifiers(errors)
+        )
+        for mod, part in zip(self.modifiers.values(), blocks):
+            mod.setFitErrors(part)
+
+    def getFitErrors(self):  # noqa: N802
+        """Return stored standard errors in vector order."""
+        blocks = [
+            m.getFitErrors() for m in self.modifiers.values() if m.parameter_list()
+        ]
+        return np.concatenate(blocks) if blocks else np.empty(0)
+
+
 class Modifier(LinearFitFunctions):
     """Named optical parameters using orGUI's absolute/relative fit machinery."""
 
@@ -308,3 +403,42 @@ class FilmGain(Modifier):
                     weight * (1.0 + gain) * film.material_density,
                     film.material_optics,
                 )
+
+
+def _modifier_to_config(modifier):
+    """Store the current physical values separately from optional fit settings."""
+    config = {
+        "name": modifier.name,
+        **{k: float(modifier.basis[i]) for k, i in modifier.parameterLookup.items()},
+    }
+    if isinstance(modifier, Layer):
+        return dict(
+            config, kind="layer", anchor=modifier.anchor, material=modifier.material,
+            volume_fraction=modifier.volume_fraction,
+        )
+    if isinstance(modifier, FilmGain):
+        return dict(config, kind="film_gain")
+    raise TypeError(f"Unknown optical modifier {type(modifier).__name__}")
+
+
+def _modifier_from_config(entry):
+    """Recreate a fitted optical component from its physical model record."""
+    config = dict(entry)
+    kind = config.pop("kind")
+    if kind == "film_gain":
+        return FilmGain(**config)
+    if kind == "layer":
+        anchor = config["anchor"]
+        if anchor != "surface":
+            if not (isinstance(anchor, (list, tuple)) and len(anchor) == 2
+                    and isinstance(anchor[0], str) and anchor[1] in ("top", "bottom")):
+                raise ValueError("Invalid persisted optical layer anchor")
+            config["anchor"] = tuple(anchor)
+        if not isinstance(config["material"], str):
+            material = np.asarray(config["material"], dtype=float)
+            if (material.shape != (2,) or not np.all(np.isfinite(material))
+                    or material[1] < 0):
+                raise ValueError("Invalid persisted optical material coefficients")
+            config["material"] = tuple(material)
+        return Layer(**config)
+    raise ValueError(f"Unknown optical modifier kind {kind!r}")

@@ -5,13 +5,33 @@ import pytest
 from numpy.testing import assert_allclose
 
 from .. import CTRoptics
-from ..CTRdwba import _amplitude_prefactor
+from ..CTRdwba import _PreparedGeometry, _amplitude_prefactor
 from ..CTRfilm import Film
 from ..CTRopticalfit import OpticalProfileModel
 from ..CTRplotutil import CTRCollection
-from .._CTRoptical_validation import _planar_contrast, _prepare
+from .._CTRoptical_dwba import _owned_profile_reference, _planar_contrast
 from .test_CTRdomain_integration import _material, _stack, _wrapper
 from .test_CTRopt_dwba import _ctr
+
+
+def _prepare(crystal, grid, alpha, pol):
+    """Prepare independent reference fields without applying fitted molecular edits."""
+    native = crystal.dwba
+    ell = native._l_from_glancing(0, 0, alpha, alpha)
+    zeros = np.zeros(alpha.size)
+    geometry = _PreparedGeometry(
+        alpha.shape,
+        alpha.ndim == 0,
+        np.vstack((zeros, zeros, ell.ravel())),
+        alpha.ravel(),
+        alpha.ravel(),
+        None,
+    )
+    _, atomic, base = native._atomic_model_snapshot()
+    atomic, grid = _owned_profile_reference(atomic, base, grid)
+    return native._prepare_explicit(
+        geometry, native._reference(grid), atomic, pol, pol, 1e-7, 1e-8
+    )
 
 
 def _measurement(crystal):
@@ -101,7 +121,7 @@ def test_window_stops_at_first_failed_l_even_for_out_of_order_measurements():
 
 
 @pytest.mark.parametrize("kind", ["step_tanh", "step_erf"])
-def test_smooth_water_validation_uses_native_reference_with_density_gain(kind):
+def test_smooth_water_validation_uses_shared_slabs_with_density_gain(kind):
     from .test_CTRwet_orientation_dwba import _wet_flat
 
     source, oracle = (_wet_flat(0, 2, kind) for _ in range(2))
@@ -114,6 +134,7 @@ def test_smooth_water_validation_uses_native_reference_with_density_gain(kind):
     alpha = np.arcsin(
         rods[0].l * model.reference_001[2] / (2 * model.ambient_wave_number)
     )
+    oracle.dwba.profile.water_slice_width = model.water_slice_width
     for gain in (0.0, 0.2):
         if gain:
             model.augment_film("film", density_gain=gain)

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+import hashlib
+import pickle
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from . import CTRoptics
 from ._CTRoptical_liquid import LiquidDisplacement, attached_water_growth
-from ._CTRoptical_modifiers import FilmGain, Layer
+from ._CTRoptical_modifiers import FilmGain, Layer, OpticalModifierParameters
 from ._CTRoptical_snapshot import freeze_model
+from ._CTRslabs import _width, get_default_slab_size
 
 
 @dataclass(frozen=True)
@@ -94,7 +97,9 @@ def _propagation_profile(total, baseline):
 
 def _identity(profile):
     # Solver and phase depend on the true boundaries and optical constants.
-    return profile.boundaries.tobytes(), profile.values[:, 1:].tobytes()
+    continuous = profile.continuous
+    return (profile.boundaries.tobytes(), profile.values[:, 1:].tobytes(),
+            continuous.fingerprint if continuous is not None else None)
 
 
 def _state_key(state):
@@ -109,6 +114,7 @@ def _state_key(state):
             film.bottom,
             tuple(film.growth_heights),
             tuple(film.growth_weights),
+            film.terrace_indices,
         )
         for name, film in sorted(state.films.items())
     )
@@ -170,6 +176,42 @@ def _render_state(state, modifiers, step):
     )
 
 
+def _native_with_edits(native, baseline, total):
+    """Propagate the original water reference plus the signed slab-profile edit."""
+    spec = native.continuous
+    if total is baseline:
+        return native
+    if spec is None:
+        return total
+    delta = total.values[:, 1:] - baseline.values[
+        np.searchsorted(baseline.boundaries, total.z), 1:
+    ]
+    jumps = np.any(np.diff(delta, axis=0) != 0, axis=1)
+    if not np.any(jumps):
+        return native
+    edges, z = _grid([total.boundaries[jumps]], native.boundaries)
+    rows = np.searchsorted(native.boundaries, z)
+    extra = delta[np.searchsorted(total.boundaries, z)]
+    optical = native.values[rows, 1:] + extra
+    changes = dict(boundaries=edges, shares=spec.shares[:, rows],
+                   fingerprint=spec.fingerprint + hashlib.blake2b(
+                       edges.tobytes() + extra.tobytes(), digest_size=20).digest())
+    if hasattr(spec, "widths"):
+        widths = np.zeros_like(edges)
+        widths[np.searchsorted(edges, native.boundaries)] = spec.widths
+        changes["widths"] = widths
+    else:
+        # The continuous solver evaluates the original physical water at z;
+        # solid additions and displaced water are cell-averaged changes.
+        changes["optical_overlay"] = extra[:, 0] + 1j * extra[:, 1]
+        index = np.sqrt(spec.epsilon(z))
+        optical[1:-1] = (
+            np.column_stack([1 - index.real, -index.imag])[1:-1] + extra[1:-1]
+        )
+    grid = _profile(z, optical, edges)
+    return replace(grid, continuous=replace(spec, values=grid.values, **changes))
+
+
 def _common_profile(group, states):
     if group.optical_reference == "single":
         return states[0].propagation
@@ -191,7 +233,7 @@ def _common_profile(group, states):
     return _propagation_profile(_profile(z, optical, edges), group.common)
 
 
-class OpticalProfileModel:
+class OpticalProfileModel(OpticalModifierParameters):
     """Frozen crystal optics plus directly fitted excess electron density.
 
     Use :meth:`from_model` to preserve the fitted crystal's domain and height
@@ -200,10 +242,13 @@ class OpticalProfileModel:
 
     has_coherent_amplitude = False
 
-    def __init__(self, snapshot, *, slice_width=0.5):
+    def __init__(self, snapshot, *, slice_width=None):
         self.snapshot = snapshot
+        self._use_native_baseline = False
         self.domain_id = None
-        self.slice_width = slice_width
+        self.slice_width = (
+            get_default_slab_size() if slice_width is None else slice_width
+        )
         self.modifiers = {}
         self._render_key = None
         self._groups = ()
@@ -221,7 +266,13 @@ class OpticalProfileModel:
 
     @classmethod
     def from_model(
-        cls, model, *, domain_id=None, slice_width=0.5, water_slice_width=0.25
+        cls,
+        model,
+        *,
+        domain_id=None,
+        slab_size=None,
+        slice_width=None,
+        water_slice_width=None,
     ):
         """Snapshot the fitted ensemble, with solid and water slice widths in Å.
 
@@ -229,13 +280,30 @@ class OpticalProfileModel:
         interface. At a coincident solid/liquid onset the native analytic
         DWBA interface can instead smooth their combined jump.
         """
+        from .CTRcalc import SXRDCrystal
+
+        owner = getattr(model, "coherent_model", model)
+        if not isinstance(owner, SXRDCrystal):
+            raise TypeError(f"Optical fitting does not support {type(model).__name__}")
+        if slab_size is not None:
+            width = _width(slab_size)
+            slice_width = width if slice_width is None else slice_width
+            water_slice_width = (
+                width if water_slice_width is None else water_slice_width
+            )
+        if slice_width is None:
+            slice_width = owner.dwba.profile.slice_width
+        if water_slice_width is None:
+            water_slice_width = owner.dwba.profile.water_slice_width
         optical = cls(
             freeze_model(
                 model, domain_id=domain_id, water_slice_width=water_slice_width
             ),
             slice_width=slice_width,
         )
+        optical._use_native_baseline = owner.dwba.profile.water_solver == "native"
         optical.domain_id = copy.deepcopy(domain_id)
+        optical.modifiers = copy.deepcopy(getattr(owner, "_optical_modifiers", {}))
         return optical
 
     @property
@@ -384,78 +452,12 @@ class OpticalProfileModel:
                     layer.liquid_exclusion(state)
         return self._register(layer)
 
-    def getStartParamAndLimits(self, force_recalculate=False):  # noqa: N802
-        """Collect start, lower and upper values in modifier registration order."""
-        blocks = [
-            m.getStartParamAndLimits(force_recalculate) for m in self.modifiers.values()
-        ]
-        if not blocks:
-            return (np.empty(0), np.empty(0), np.empty(0))
-        return tuple(np.concatenate(column) for column in zip(*blocks))
-
-    def getInitialParameters(self, force_recalculate=False):  # noqa: N802
-        """Return the current registered optical parameter vector."""
-        return self.getStartParamAndLimits(force_recalculate)[0]
-
-    @property
-    def fitparnames(self):
-        """Return modifier fit parameter names in vector order."""
-        return [name for m in self.modifiers.values() for name in m.fitparnames]
-
-    @property
-    def priors(self):
-        """Return the fitted modifiers' priors in vector order."""
-        return [prior for m in self.modifiers.values() for prior in m.priors]
-
-    def parameter_list(self):
-        """Return the registered fit parameters in vector order."""
-        return [param for m in self.modifiers.values() for param in m.parameter_list()]
-
-    def _split(self, values):
-        values = np.asarray(values, dtype=float)
-        sizes = [len(m.parameter_list()) for m in self.modifiers.values()]
-        if values.shape != (sum(sizes),):
-            raise ValueError("Optical fit parameter vector has incorrect length")
-        return np.split(values, np.cumsum(sizes)[:-1])
-
-    def setParameters(self, values):  # noqa: N802
-        """Validate a full parameter proposal before applying it to modifiers."""
-        blocks = self._split(values)
-        for mod, x in zip(self.modifiers.values(), blocks):
-            # Relative parameters may link multiple fields. Validate their
-            # resulting physical basis as well as the registered bounds.
-            if not np.all(np.isfinite(x)):
-                raise ValueError("Fit parameters must be finite")
-            basis = mod.basis_0.copy()
-            for par, value in zip(mod.parameter_list(), x):
-                if not par.limits[0] <= value <= par.limits[1]:
-                    raise ValueError(f"Parameter {par.name} lies outside its limits")
-                if par.factors is None:
-                    basis[par.indices] = value
-                else:
-                    basis[par.indices] += par.factors * value
-            mod._validate(basis)
-        for mod, x in zip(self.modifiers.values(), blocks):
-            if len(x):
-                mod.setFitParameters(x)
-
-    def setFitErrors(self, errors):  # noqa: N802
-        """Store fitted standard errors on their owning modifiers."""
-        blocks = [None] * len(self.modifiers) if errors is None else self._split(errors)
-        for mod, part in zip(self.modifiers.values(), blocks):
-            mod.setFitErrors(part)
-
-    def getFitErrors(self):  # noqa: N802
-        """Return stored standard errors in vector order."""
-        blocks = [
-            m.getFitErrors() for m in self.modifiers.values() if m.parameter_list()
-        ]
-        return np.concatenate(blocks) if blocks else np.empty(0)
-
     def _rendered_groups(self):
         key = (
             self.slice_width,
-            tuple((m.name, tuple(m.basis), id(m)) for m in self.modifiers.values()),
+            # Keep each modifier itself in the key. A removed layer and a new
+            # one with different anchors or material can reuse a Python id.
+            tuple((m, m.name, tuple(m.basis)) for m in self.modifiers.values()),
         )
         if key == self._render_key:
             return self._groups
@@ -475,6 +477,10 @@ class OpticalProfileModel:
                         _propagation_profile(values[0], state.profile),
                     )
                 total, rho, optics, liquid_rho, propagation = rendered[idx]
+                if self._use_native_baseline:
+                    propagation = _native_with_edits(
+                        state.native_profile, state.profile, propagation
+                    )
                 states.append(
                     RenderedState(
                         group.domain_id,
@@ -490,7 +496,10 @@ class OpticalProfileModel:
                     )
                 )
             states = tuple(states)
-            groups.append((group, _common_profile(group, states), states))
+            common = _common_profile(group, states)
+            if self._use_native_baseline and group.optical_reference != "single":
+                common = _native_with_edits(group.native_profile, group.common, common)
+            groups.append((group, common, states))
         self._groups = tuple(groups)
         self._amplitudes = {}
         self._stack_keys = {}
@@ -549,13 +558,8 @@ class OpticalProfileModel:
             # Bound memory for ad-hoc scans over arbitrarily many angle grids.
             if len(self._amplitudes) >= max(64, 8 * len(self._stack_keys)):
                 self._amplitudes.clear()
-            self._amplitudes[key] = CTRoptics._specular_reflection(
-                profile.values,
-                self.energy_eV,
-                angles,
-                pol,
-                boundaries=profile.boundaries,
-            )
+            self._amplitudes[key] = profile.reflection_amplitude(
+                self.energy_eV, angles, pol)
         return self._amplitudes[key]
 
     def reflectivity(self, alpha, polarization="s"):
@@ -594,3 +598,207 @@ class OpticalProfileModel:
         from ._CTRoptical_validation import validate_dwba
 
         return validate_dwba(self, source, *args, **kwargs)
+
+
+class CrystalOpticalProfile(OpticalModifierParameters):
+    """The crystal-owned optical additions, anchored to its current structure.
+
+    Depths and roughness are in Å, electron densities in e/Å³ and angles in
+    radians. Each calculation uses the crystal's energy and domain populations.
+    """
+
+    def __init__(self, crystal, source=None):
+        self._crystal = crystal
+        self._source = crystal if source is None else source
+        self._cached = None
+        self._source_key = None
+        self._native = None
+        self._native_key = None
+        if not hasattr(crystal, "_optical_modifiers"):
+            crystal._optical_modifiers = {}
+
+    @property
+    def slab_size(self):
+        """Shared target width in Å for smooth liquid and solid profiles."""
+        return getattr(self._crystal, "_optical_slab_size", get_default_slab_size())
+
+    @slab_size.setter
+    def slab_size(self, size):
+        if size is None:
+            vars(self._crystal).pop("_optical_slab_size", None)
+        else:
+            self._crystal._optical_slab_size = _width(size)
+        # A single choice also replaces legacy material-specific overrides.
+        for key in ("_optical_slice_width", "_optical_water_slice_width"):
+            vars(self._crystal).pop(key, None)
+
+    @property
+    def water_solver(self):
+        """Water propagation convention: slab, or the water model's native solver."""
+        return getattr(self._crystal, "_optical_water_solver", "slab")
+
+    @water_solver.setter
+    def water_solver(self, solver):
+        if solver not in ("slab", "native"):
+            raise ValueError("water_solver must be 'slab' or 'native'")
+        self._crystal._optical_water_solver = solver
+
+    @property
+    def modifiers(self):
+        """Return the crystal's named profile modifiers in fit order."""
+        return self._crystal._optical_modifiers
+
+    @property
+    def slice_width(self):
+        """Maximum target slab width in Å for smooth added material."""
+        return getattr(self._crystal, "_optical_slice_width", self.slab_size)
+
+    @slice_width.setter
+    def slice_width(self, value):
+        value = float(value)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("slice_width must be positive and finite (Å)")
+        self._crystal._optical_slice_width = value
+        self._crystal._optical_profile_enabled = True
+
+    @property
+    def water_slice_width(self):
+        """Maximum target width in Å for the frozen liquid reference."""
+        return getattr(self._crystal, "_optical_water_slice_width", self.slab_size)
+
+    @water_slice_width.setter
+    def water_slice_width(self, value):
+        value = float(value)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("water_slice_width must be positive and finite (Å)")
+        self._crystal._optical_water_slice_width = value
+        self._crystal._optical_profile_enabled = True
+
+    def freeze(self, source=None, *, domain_id=None):
+        """Freeze the crystalline and liquid reference at the current energy.
+
+        The evaluator reads the owning crystal's optical modifiers. Re-freeze
+        after changing structural inputs. A height ensemble can be supplied
+        as the source to retain its optical field and intensity mixing policy.
+        """
+        source = self._source if source is None else source
+        if getattr(source, "coherent_model", source) is not self._crystal:
+            raise ValueError("The optical profile belongs to a different crystal")
+        evaluator = OpticalProfileModel(
+            freeze_model(source, domain_id=domain_id,
+                         water_slice_width=self.water_slice_width),
+            slice_width=self.slice_width,
+        )
+        evaluator.modifiers = self.modifiers
+        evaluator._crystal_profile = True
+        evaluator._use_native_baseline = self.water_solver == "native" or (
+            not evaluator.has_water and not self._crystal._uses_optical_profile()
+        )
+        evaluator.domain_id = copy.deepcopy(domain_id)
+        return evaluator
+
+    def _input_key(self):
+        # Existing public crystal and component APIs allow in-place edits to
+        # arrays and nested user-defined components. A revision counter on
+        # the crystal alone cannot see those edits. Only live calls check
+        # contents; fit proposals run directly on the prepared evaluator.
+        crystal = self._crystal
+        structural = {k: v for k, v in vars(crystal).items()
+                      if k != "_dwba_state" and not k.startswith("_optical_")}
+        if self._source is not crystal:
+            structural["ensemble"] = {
+                k: v for k, v in vars(self._source).items()
+                if k not in ("_coherent_model", "_dwba_ensemble")
+            }
+        try:
+            token = hashlib.blake2b(pickle.dumps(structural, protocol=5),
+                                    digest_size=20).digest()
+            return (token, crystal.dwba.orientation.tobytes(), self.water_slice_width,
+                    self.water_solver, crystal._uses_optical_profile())
+        except (pickle.PicklingError, AttributeError, TypeError):
+            # Third-party crystal components can have process-local callables.
+            # They still get a fresh, correct live evaluation.
+            return None
+
+    def _native_reference(self, snapshot=None):
+        """Reuse the structural propagation stack without computing fit inventories."""
+        key = self._input_key()
+        if self._native is None or key is None or key != self._native_key:
+            native = self._crystal.dwba
+            if snapshot is None:
+                snapshot = native._atomic_model_snapshot()
+            records, atomic, raw = snapshot
+            if (
+                self._crystal._uses_optical_profile()
+                and self.water_solver == "slab"
+                and raw.continuous is not None
+            ):
+                from ._CTRoptical_water import freeze_water
+
+                _, self._native, _ = freeze_water(
+                    records, atomic, raw, self.water_slice_width
+                )
+                self._native = replace(self._native, continuous=None)
+            else:
+                reference = native._reference(raw)
+                self._native = replace(reference.profile, continuous=raw.continuous)
+            # Native stacking can update derived arrays on the live crystal.
+            self._native_key = self._input_key() if key is not None else None
+        return self._native
+
+    def _evaluator(self):
+        key = self._input_key()
+        if self._cached is None or key is None or self._source_key != key:
+            self._cached = self.freeze()
+            self._source_key = key
+        self._cached.slice_width = self.slice_width
+        self._cached.modifiers = self.modifiers
+        return self._cached
+
+    def augment_film(
+        self, name, *, density_gain=0.0, extension=0.0, extension_roughness=0.0
+    ):
+        """Register a fractional density gain and outward film growth in Å."""
+        return self._evaluator().augment_film(
+            name, density_gain=density_gain, extension=extension,
+            extension_roughness=extension_roughness,
+        )
+
+    def add_layer(
+        self, name, *, anchor, thickness, electron_density, material, offset=0.0,
+        roughness=0.0, volume_fraction=None,
+    ):
+        """Register an anchored smooth layer (lengths in Å, density in e/Å³)."""
+        return self._evaluator().add_layer(
+            name, anchor=anchor, thickness=thickness, electron_density=electron_density,
+            material=material, offset=offset, roughness=roughness,
+            volume_fraction=volume_fraction,
+        )
+
+    def stratified_optical_profile(self):
+        """Return the current single propagation stack, ordered substrate to ambient."""
+        if (
+            self._source is self._crystal
+            and not self._crystal._uses_fitted_optical_stack()
+        ):
+            return self._native_reference()
+        return self._evaluator().stratified_optical_profile()
+
+    def state_profiles(self):
+        """Return the edited optical slabs and weights for each physical state."""
+        return self._evaluator().state_profiles()
+
+    def added_electron_density(self, z=None):
+        """Return depth in Å and area-weighted added solid density in e/Å³."""
+        return self._evaluator().added_electron_density(z)
+
+    def added_areal_density(self):
+        """Return the integrated added solid, in electrons per Å²."""
+        return self._evaluator().added_areal_density()
+
+    def validate_dwba(self, measurements, **options):
+        """Compare XRR and full specular DWBA on the supplied measurement grid."""
+        from ._CTRoptical_validation import validate_dwba
+
+        return validate_dwba(self._evaluator(), self._source, measurements,
+                             _owned=True, **options)

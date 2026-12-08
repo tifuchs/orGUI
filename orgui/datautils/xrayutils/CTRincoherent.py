@@ -1029,9 +1029,18 @@ class SurfaceHeightDomains(CoherentStateEnsembleModel):
         ``evaluate*`` returns field intensities, never a mixed amplitude.
         Coordinates are r.l.u.; glancing and Vlieg angles are radians.
         """
-        if getattr(self, "_dwba_ensemble", None) is None:
+        ensemble = getattr(self, "_dwba_ensemble", None)
+        if ensemble is None or ensemble._model is not self:
             self._dwba_ensemble = SurfaceHeightDWBA(self)
         return self._dwba_ensemble
+
+    def specular_reflectivity(self, alpha, polarization="s"):
+        """Return optical reflectivity for this ensemble at glancing angles in radians.
+
+        Uses its declared shared or state-specific fields, terrace populations,
+        incoherent fraction, and any crystal-owned optical edits.
+        """
+        return self.dwba.profile._evaluator().reflectivity(alpha, polarization)
 
     @property
     def incoherent_fraction(self):

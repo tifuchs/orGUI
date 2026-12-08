@@ -8,12 +8,11 @@ from scipy.stats import norm
 
 from ..CTRopticalfit import OpticalProfileModel
 from .._CTRoptical_snapshot import _source_groups
-from .._CTRoptical_validation import (
+from .._CTRoptical_dwba import (
     _MaskedWater,
-    _full_channel,
     _molecular_edit,
-    _prepare,
 )
+from .test_CTRoptical_validation import _prepare
 from .test_CTRwet_orientation_dwba import _wet_flat, _wet_wrapper
 
 
@@ -110,7 +109,7 @@ def test_explicit_cap_removes_phase_resolved_layered_water(sigma, offset, pol):
     crystal = source_group.states[0].crystal
     state, rendered = group.states[0], states[0]
     angles = np.array([0.018, 0.075, 0.145])
-    prep = _prepare(crystal, rendered.total, angles, pol, rendered.baseline)
+    prep = _prepare(crystal, rendered.total, angles, pol)
     native = crystal.dwba.evaluate_prepared(prep)
     left = state.surface_z + offset - water.reference_position
     loss = coverage * _amplitude(prep, water, 0.0, (left, left + thickness))
@@ -118,7 +117,11 @@ def test_explicit_cap_removes_phase_resolved_layered_water(sigma, offset, pol):
     assert np.max(abs(loss)) > 0.1
     assert_allclose(correction, -loss, atol=2e-9, rtol=2e-9)
     expected = abs(native.total_amplitude - native.amplitude_prefactor * loss) ** 2
-    assert_allclose(_full_channel(groups, angles, pol, model), expected, rtol=1e-9)
+    source.dwba.profile.modifiers.update(model.modifiers)
+    actual = source.dwba.evaluate_from_glancing(
+        0, 0, angles, angles, polarization_i=pol, polarization_f=pol
+    )
+    assert_allclose(actual.reflectivity, expected, rtol=1e-9)
 
 
 def test_contrast_matched_cap_keeps_its_molecular_exclusion_window():
@@ -137,7 +140,6 @@ def test_contrast_matched_cap_keeps_its_molecular_exclusion_window():
         material=tuple(state.water.bulk_delta_beta),
         volume_fraction=1.0,
     )
-    groups = tuple(zip(_source_groups(source), model._rendered_groups(), strict=True))
     angles = np.array([0.018, 0.075, 0.145])
     old = source.dwba.evaluate_from_glancing(
         0.0, 0.0, angles, angles, polarization_i="s", polarization_f="s"
@@ -145,7 +147,9 @@ def test_contrast_matched_cap_keeps_its_molecular_exclusion_window():
     left = state.surface_z + offset - water.reference_position
     loss = _amplitude(old.prepared, water, 0.0, (left, left + thickness))
     expected = abs(old.total_amplitude - old.amplitude_prefactor * loss) ** 2
-    assert_allclose(_full_channel(groups, angles, "s", model), expected, rtol=2e-9)
+    source.dwba.profile.modifiers.update(model.modifiers)
+    actual = source.dwba.evaluate_from_glancing(0, 0, angles, angles)
+    assert_allclose(actual.reflectivity, expected, rtol=2e-9)
     assert np.max(abs(expected / old.reflectivity - 1.0)) > 0.01
 
 
@@ -197,7 +201,7 @@ def test_attached_motion_changes_the_local_molecular_contrast(roughness):
         source_group.states, group.states, states, strict=True
     ):
         crystal = original.crystal
-        prep = _prepare(crystal, rendered.total, angles, "s", rendered.baseline)
+        prep = _prepare(crystal, rendered.total, angles, "s")
         actual = _molecular_edit(model, state, crystal.dwba, prep)
         if not state.films["film"].growth_weights.size:
             assert_allclose(actual, 0.0, atol=1e-14)

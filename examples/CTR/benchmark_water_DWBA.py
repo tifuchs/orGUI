@@ -29,6 +29,7 @@ def make_model(case, roughness):
     )
     a0 = 1.0 if "1ML" in case or family == "layered" else 0.0
     model = create_example(family, reference, A0=a0)
+    model.dwba.profile.water_solver = "native"  # compare the analytic and ODE solvers
     surface = next(c for c in model.uc_surface_list if isinstance(c, PoissonSurface))
     surface.basis[1] = roughness
     if case == "dry":

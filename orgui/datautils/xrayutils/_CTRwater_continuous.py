@@ -93,13 +93,14 @@ class _WaterReference:
         """Solve the immutable reference for local angles in radians."""
         bottom = 1 - complex(*self.values[0, 1:])
         top = 1 - complex(*self.values[-1, 1:])
-        return solve_continuous_field(
+        angles = np.asarray(alpha, dtype=float)
+        field = solve_continuous_field(
             self.epsilon,
             self.bounds(),
             bottom,
             top,
             self.water._E,
-            alpha,
+            angles.reshape(-1),
             polarization,
             z_reference=self.bounds()[1],
             interfaces=np.unique(np.r_[
@@ -108,6 +109,7 @@ class _WaterReference:
             constant_permittivity=self._constant_permittivity,
             rtol=rtol,
         )
+        return field._with_angle_shape(angles.shape)
 
 
 def _make_continuous(profile, shares, records):

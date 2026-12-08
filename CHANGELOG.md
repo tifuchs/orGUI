@@ -12,11 +12,17 @@ Other user-visible changes:
 - XRR and DWBA now conserve each material's areal density when partially
   coupled epitaxial lattices place their planes at different depths. Their
   optical predictions approach full strain coupling continuously.
-- Specular XRR fits can start from a frozen CTR optical profile, add a smooth
-  layer or extend and densify a film, and compare the optical fit with DWBA.
+- Smooth water defaults to slab propagation in XRR and DWBA. `set_default_slab_size` sets the shared resolution in angstrom (initially 0.25), and `crystal.dwba.profile.slab_size` overrides it per crystal. Select `water_solver="native"` for the original analytic or numerical water reference. `StratifiedProfile.from_function` also accepts user-defined depth-dependent optical constants.
+- `crystal.dwba.profile` stores film extensions, density increases and smooth
+  added layers on the crystal. XRR and ordinary DWBA use the same edited
+  optical slabs. `CTROptimizer(crystal, measurements, calculation="xrr")`
+  reuses the crystalline contribution during optical-only fitting. Model
+  files retain the edits and the optional HDF5 companion retains fit settings.
   Film extension and zero-offset film-top caps meet the last occupied optical
   slab, including for films with attached water.
   Pure XRR fits evaluate only the surface reflection amplitude for each stack.
+  DWBA evaluates atomic form factors only in slabs containing those atoms,
+  while retaining the optical contribution of every slab.
   The native kinematic structure factors, layered DWBA scattering, and
   XRR and DWBA slab solvers run serially by default. Use
   `with ctr_threads(n):` to set a limit for one fit. Use

@@ -218,6 +218,7 @@ def test_continuous_dwba_against_fine_slabs(pol, terraces, kind, monkeypatch):
         crystal, surface = poisson_crystal(PoissonProfile(mean_change=-1.3, alpha=0.2))
         crystal.setEnergy(10000.0)
         surface.attach_water(_water(kind))
+    crystal.dwba.profile.water_solver = "native"
     angles = np.array([0.012, 0.07])
     prepared = crystal.dwba.prepare_from_glancing(
         0.0, 0.0, angles, angles, polarization_i=pol, polarization_f=pol
@@ -451,6 +452,7 @@ def test_continuous_integral_cache_keeps_live_atoms_and_invalidates_water(monkey
 
     water = _water("erf")  # Explicit numerical confirmation path only.
     crystal = SXRDCrystal(_cell(), water)
+    crystal.dwba.profile.water_solver = "native"
     prepared = crystal.dwba.prepare_from_glancing(0.0, 0.0, 0.05, 0.05)
     initial = crystal.dwba.evaluate_prepared(prepared)
     original = _WaterReference.reference_density
@@ -485,6 +487,7 @@ def test_analytic_water_keeps_live_atoms_and_water(kind, polarization, monkeypat
     water = _water(kind)
     crystal = SXRDCrystal(_cell(), water)
     angles = np.array([0.02, 0.08, 0.13])
+    crystal.dwba.profile.water_solver = "native"
     prepared = crystal.dwba.prepare_from_glancing(
         0., 0., angles, angles, polarization_i=polarization, polarization_f=polarization
     )
@@ -564,6 +567,7 @@ def test_piecewise_poisson_reference_without_ode(width, kind, monkeypatch):
         raise AssertionError("Tanh s-polarized Poisson fields must remain analytic")
 
     monkeypatch.setattr(CTRcontinuous, "solve_ivp", forbidden)
+    crystal.dwba.profile.water_solver = "native"
     prepared = crystal.dwba.prepare_from_glancing(0.0, 0.0, [0.01, 0.06], [0.01, 0.06])
     result = crystal.dwba.evaluate_prepared(prepared)
     assert np.all(np.isfinite(result.total_amplitude))
@@ -587,6 +591,7 @@ def test_erf_reference_is_full_profile_and_converges(pol, kind):
     crystal, surface = poisson_crystal(PoissonProfile(mean_change=-1.3, alpha=0.2))
     crystal.setEnergy(10000.0)
     surface.attach_water(_water(kind))
+    crystal.dwba.profile.water_solver = "native"
     prepared = crystal.dwba.prepare_from_glancing(
         0.0,
         0.0,

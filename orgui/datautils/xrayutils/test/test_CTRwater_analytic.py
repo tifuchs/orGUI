@@ -32,6 +32,7 @@ def _terrace_model(kind, roughness, a0=1.0):
         water.setWaterParameters(3.0/height, 2.8/height, .6/height, .4/height, a0)
         water.adsorption_position = "onset"
         surface.attach_water(water)
+    model.dwba.profile.water_solver = "native"
     model.setEnergy(20000.0)
     model.apply_stacking()
     return model
@@ -265,5 +266,6 @@ def test_tanh_p_requires_explicit_reference_choice():
     from ..CTRcalc import SXRDCrystal
     from .test_CTRcrystallinity import _cell
     model = SXRDCrystal(_cell(), _water("step_tanh"))
+    model.dwba.profile.water_solver = "native"
     with pytest.raises(ValueError, match="s polarization only"):
         model.dwba.prepare_from_glancing(0., 0., .01, .01, polarization_i="p")

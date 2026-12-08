@@ -541,6 +541,9 @@ class PreparedCTR:
     reference_area: float
     _atomic_model: _PreparedAtomicModel
     _domain_preparation: object = None
+    _water_edit: object = None
+    _profile_water_key: object = None
+    _has_profile_edits: bool = False
 
     @property
     def k0(self):
@@ -869,6 +872,11 @@ class DWBAState:
         }
 
     @property
+    def profile(self):
+        """Return the crystal-owned optical profile and its fitted density edits."""
+        return self._crystal._live_optical_profile()
+
+    @property
     def orientation(self):
         """Return the configured 3-by-3 orientation matrix."""
         return self._orientation
@@ -876,7 +884,10 @@ class DWBAState:
     def __getstate__(self):
         # Native batch scratch belongs to this owner and is not serializable.
         # Copying a crystal must remain possible while a batch is active.
-        return {**self.__dict__, "_batch_native": None}
+        state = {**self.__dict__, "_batch_native": None}
+        state.pop("_profile_view", None)
+        state.pop("_profile_selection", None)
+        return state
 
     def set_orientation(self, U):
         """Set the orientation matrix used by Vlieg angle calculations.
@@ -2097,7 +2108,22 @@ class DWBAState:
                 domain_id,
                 tuple(states),
             )
-        _, atomic_model, profile = self._atomic_model_snapshot()
+        records, atomic_model, profile = self._atomic_model_snapshot()
+        optical = None
+        selection = getattr(self, "_profile_selection", None)
+        if selection is not None or self._crystal._uses_optical_profile():
+            from ._CTRoptical_dwba import _owned_profile_reference
+
+            if selection is not None:
+                optical, group, grid, states = selection
+            elif self._crystal._uses_fitted_optical_stack():
+                optical = self.profile._evaluator()
+                ((group, grid, states),) = optical._rendered_groups()
+            else:
+                grid = self.profile._native_reference((records, atomic_model, profile))
+            atomic_model, profile = _owned_profile_reference(
+                atomic_model, profile, grid
+            )
         reference = self._reference(profile)
         key = self._prepared_key(
             geometry,
@@ -2108,6 +2134,10 @@ class DWBAState:
             geometry_rtol,
             geometry_atol,
         )
+        if optical is not None:
+            # Equal optical density can hide different molecular masks or
+            # different retained water onset/roughness data.
+            key += (optical.snapshot.source_fingerprint, optical._render_key)
         if cache and key in self._prepared_cache:
             cached = self._prepared_cache[key]
             if (
@@ -2131,6 +2161,20 @@ class DWBAState:
             geometry_rtol,
             geometry_atol,
         )
+        if (
+            optical is not None or self._crystal._uses_optical_profile()
+        ) and reference.continuous is not None:
+            from ._CTRoptical_dwba import _frozen_water_edit, _profile_water_key
+
+            if optical is not None and states:
+                prepared = _frozen_water_edit(prepared, self, optical, group, states)
+            prepared = replace(
+                prepared,
+                _has_profile_edits=optical is not None and bool(optical.modifiers),
+                _profile_water_key=_profile_water_key(
+                    records[reference.continuous.water_index]
+                ),
+            )
         if cache:
             self._prepared_cache[key] = prepared
             while len(self._prepared_cache) > _PREPARATION_CACHE_SIZE:
@@ -2774,12 +2818,33 @@ class DWBAState:
                 from ._CTRwater_analytic import _water_contrast
                 if bulk_mode != "semi_infinite":
                     raise ValueError("Water DWBA requires semi_infinite bulk mode.")
-                contrast = _water_contrast(
-                    prepared,
-                    record,
-                    index,
-                    cache=getattr(self, "_domain_water_cache", None),
-                )
+                from ._CTRwater_continuous import _WaterReference
+                changed = False
+                if prepared._profile_water_key is not None:
+                    from ._CTRoptical_dwba import _profile_water_key
+                    changed = prepared._profile_water_key != _profile_water_key(record)
+                    if changed and prepared._has_profile_edits:
+                        raise ValueError(
+                            "The fitted profile's water changed; prepare the CTR again."
+                        )
+                if isinstance(prepared.reference.continuous, _WaterReference):
+                    # Unchanged erf water is included in full in the reference.
+                    contrast = 0.0
+                    if changed:
+                        from ._CTRwater_dwba import _water_contrast as integrate_water
+                        contrast = integrate_water(
+                            prepared,
+                            record,
+                            index,
+                            frozen_water=prepared.reference.continuous,
+                        )
+                else:
+                    contrast = _water_contrast(
+                        prepared, record, index,
+                        cache=getattr(self, "_domain_water_cache", None),
+                    )
+                if prepared._water_edit is not None:
+                    contrast = contrast + prepared._water_edit
                 atomic[index] = reference[index] + contrast
                 continue
             if nonuniform:

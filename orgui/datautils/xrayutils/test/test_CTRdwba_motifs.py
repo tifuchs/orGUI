@@ -102,3 +102,40 @@ def test_changing_in_plane_vector_matches_separate_calls(channels):
     for name in ("reflectivity", "coherent_intensity", "incoherent_intensity"):
         assert_allclose(getattr(actual, name), [getattr(r, name) for r in separate],
                         rtol=1e-12, atol=1e-28)
+
+
+def test_atomic_form_factors_skip_empty_media_but_planar_contrast_does_not():
+    """Optical-only slabs retain their planar integral without atomic factor lookups."""
+    media = 24
+    interfaces = -np.arange(media - 1, dtype=float)
+    ki = -1. + .02j - .01 * np.arange(media)
+    kf = -1.2 + .03j - .01 * np.arange(media)
+    basis = np.array([[6., 0., 0., 0., .2, .3, .7],
+                      [6., 0., 0., 0., .1, .3, .4],
+                      [8., 0., 0., 0., .1, .2, .8]])
+    factors = np.zeros((3, 13))
+    factors[:, 0] = [6., 6., 8.]
+    factors[:, 5] = .03
+    empty = 12
+    shares = np.zeros((2, media, 2))
+    shares[1, empty] = [1e-5, 2e-8]
+    cpp = CTRuc._CTRcalc_cpp
+    before = cpp.form_factor_cache_stats()
+    atomic, reference = _synthetic_record_call(
+        q_parallel=[0., 0.], is_specular=True, cos_azimuth=1., sin_azimuth=0.,
+        kz_i=ki, kz_f=kf, A_i_plus=np.ones(media), A_f_plus=np.ones(media),
+        A_i_minus=np.zeros(media), A_f_minus=np.zeros(media), interfaces=interfaces,
+        basis=basis, factors=factors, finite_atoms=np.arange(3),
+        finite_positions=np.array([[0., 0., -.4], [0., 0., -.6], [0., 0., -19.5]]),
+        finite_records=np.ones(3, dtype=np.int64), reference_shares=shares,
+    )
+    after = cpp.form_factor_cache_stats()
+    lookups = sum(after[k] - before[k] for k in ("hits", "misses"))
+    assert 0 < lookups <= 2 * 4  # two occupied species/medium pairs, four waves
+    assert abs(atomic[1, 0]) > 0.
+    # Only the empty slab carries planar density. All phases use z_ref=0.
+    q = -(ki[empty] + kf[empty])
+    lower, upper = interfaces[empty], interfaces[empty - 1]
+    integral = (np.exp(1j * q * upper) - np.exp(1j * q * lower)) / (1j * q)
+    rho = 5.3**2 * complex(*shares[1, empty]) / (2 * np.pi * 2.8179403262e-5)
+    assert_allclose(reference[1, 0], rho * integral, rtol=1e-12)

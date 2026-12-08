@@ -47,7 +47,14 @@ def _with_water_reference(values, shares, records):
 
 
 def _water_contrast(
-    prepared, record, record_index, *, rtol=1e-7, atol=1e-9, cache=None
+    prepared,
+    record,
+    record_index,
+    *,
+    rtol=1e-7,
+    atol=1e-9,
+    cache=None,
+    frozen_water=None,
 ):
     """Converge the localized integral independently of the plotting grid."""
     water = record.cell
@@ -76,9 +83,11 @@ def _water_contrast(
         if key in cache:
             cache.move_to_end(key)
             return cache[key].copy()
-    previous = _water_contrast_order(prepared, record, record_index, 16)
+    previous = _water_contrast_order(prepared, record, record_index, 16, frozen_water)
     for order in (32, 64):
-        current = _water_contrast_order(prepared, record, record_index, order)
+        current = _water_contrast_order(
+            prepared, record, record_index, order, frozen_water
+        )
         if np.all(np.abs(current - previous) <= atol + rtol * np.abs(current)):
             if cache is not None:
                 cache[key] = current.copy()
@@ -89,7 +98,7 @@ def _water_contrast(
     raise RuntimeError("Water DWBA quadrature did not converge; check profile widths.")
 
 
-def _water_contrast_order(prepared, record, record_index, order):
+def _water_contrast_order(prepared, record, record_index, order, frozen_water=None):
     """Integrate density minus frozen reference before any half-space limits."""
     water = record.cell
     points = len(prepared.alpha_i)
@@ -105,6 +114,9 @@ def _water_contrast_order(prepared, record, record_index, order):
         return result
     low, high = water.transition_extent()
     boundaries = prepared.reference.profile.boundaries
+    if frozen_water is not None:
+        old_low, old_high = frozen_water.bounds()
+        low, high = min(low, old_low), max(high, old_high)
     low = min(low, boundaries[0])
     high = max(high, boundaries[-1])
     breaks = np.unique(
@@ -112,6 +124,9 @@ def _water_contrast_order(prepared, record, record_index, order):
             low,
             boundaries[(boundaries > low) & (boundaries < high)],
             _integration_breaks(water, low, high),
+            _integration_breaks(frozen_water.water, low, high)
+            if frozen_water is not None
+            else [],
             high,
         ]
     )
@@ -147,7 +162,10 @@ def _water_contrast_order(prepared, record, record_index, order):
         for start in range(0, len(z), 512):
             sl = slice(start, start + 512)
             density[sl] = record.component_weight * water.zDensity_G(z[sl], 0.0, 0.0)
-        density -= complex(*refshares[medium]) / scale
+        if frozen_water is None:
+            density -= complex(*refshares[medium]) / scale
+        else:
+            density -= frozen_water._water_density(z)
         weighted = weights * density
         if not np.any(weighted):
             continue

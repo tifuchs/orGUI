@@ -361,9 +361,11 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
     :param a: Lattice lengths in Angstrom.
     :param alpha: Lattice angles in degrees.
     :param str watertype: ``step`` (optional adsorption) or ``layered``.
-    :param str optical_reference: ``tanh`` (analytic s interfaces; default
-        for step), ``sharp`` (analytic s/p; default for layered), or ``erf``
-        (explicit numerical confirmation for step).
+    :param str optical_reference: Water shape: ``tanh`` (default for step),
+        ``sharp`` (default for layered) or ``erf`` (step with adsorption).
+        XRR and DWBA sample smooth water into slabs by default. Set
+        ``crystal.dwba.profile.water_solver = "native"`` for analytic tanh/sharp
+        interfaces or continuous numerical erf propagation.
     :param str form_factor: ``molecular`` selects independent O + 2H factors.
         Other conventions are retained for legacy import compatibility.
 

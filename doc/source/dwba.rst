@@ -667,8 +667,9 @@ macroscopic absorption paths must be applied separately. In absorbing incident
 media this local ratio is not a globally conserved reflected-flux fraction.
 
 ``WaterModel`` has two physical families, ``step`` and ``layered``.
-The fitting path uses an onset-only optical reference and analytic molecular
-perturbations. ``optical_reference="sharp"`` uses Fresnel interfaces;
+By default, smooth optical references use slab propagation. The sharp and
+tanh references treat molecular excess as a separate perturbation. With ``crystal.dwba.profile.water_solver = "native"``,
+``optical_reference="sharp"`` uses Fresnel interfaces;
 ``"tanh"`` uses analytic Epstein interface amplitudes for s polarization.
 Both are available for either water family. Adsorption and molecular layering
 do not create optical slabs, sampling grids, or integration panels.
@@ -879,39 +880,67 @@ group membership still depends on input origins, and nonzero material tails
 still affect optics. Keep the interface representation explicit and verify
 optical-profile and observable convergence before a DWBA refit.
 
-Refining a frozen optical profile with XRR
-------------------------------------------
+Refining the crystal's optical profile with XRR
+-----------------------------------------------
 
 A high-angle CTR fit supplies the crystalline contribution to the planar
-optics. To refine additional density against specular reflectivity, capture
-the fitted forward model with its domain and terrace populations. Supply a
-CTRCollection of absolute reflectivities with uncertainties, polarization
-metadata and measured angles or an equal-angle scan rule.
+optics. Register additional density on ``crystal.dwba.profile``. Ordinary
+XRR and DWBA then use the same edited propagation slabs for each physical
+state. DWBA also evaluates the crystalline scattering and any localized
+molecular-water contrast. Supply a CTRCollection of absolute specular
+reflectivities with uncertainties, polarization metadata and measured
+angles or an equal-angle scan rule.
 
 .. code-block:: python
 
+   from copy import deepcopy
    from scipy.optimize import least_squares
    from orgui.datautils.xrayutils.CTRopt import CTROptimizer
-   from orgui.datautils.xrayutils.CTRopticalfit import OpticalProfileModel
 
-   source = ctr_fit.model
-   model = OpticalProfileModel.from_model(source)
-   check = model.validate_dwba(source, specular_measurements, sigma_limit=0.25)
+   crystal = deepcopy(ctr_fit.xtal)
+   crystal.clearParameters()  # keep the fitted structure fixed for optical-only trials
+   profile = crystal.dwba.profile
+   profile.slab_size = 0.25  # Å, shared by water and fitted material
+   check = profile.validate_dwba(specular_measurements, sigma_limit=0.25)
    low_l = check.selected_measurements()
    if not low_l:
        raise ValueError("No measured low-L interval passes the optical error budget")
 
-   film = model.augment_film("RuO2", density_gain=0.05, extension=4.0,
-                             extension_roughness=1.0)
+   film = profile.augment_film("RuO2", density_gain=0.05, extension=4.0,
+                               extension_roughness=1.0)
    film.addFitParameter("density_gain", limits=(0, 0.30))
    film.addFitParameter("extension", limits=(0, 20))
-   fit = CTROptimizer(model, low_l)
+   fit = CTROptimizer(crystal, low_l, calculation="xrr")
    fit.prepareFit()
    result = least_squares(fit.weighted_residues, fit.get_parameters(),
                           bounds=fit.get_bounds())
-   fit.flat_prediction(result.x)
-   final_check = fit.model.validate_dwba(source, specular_measurements,
-                                         sigma_limit=0.25)
+   fit.set_parameters(result.x)
+   fitted = fit.model
+   final_check = fitted.dwba.profile.validate_dwba(specular_measurements,
+                                                   sigma_limit=0.25)
+   fitted.toFile("fitted.xtal", fit_settings=True)
+
+The optimizer works on a copy of the input crystal. Use the fitted crystal
+directly for ``fitted.specular_reflectivity(alpha)`` or
+``fitted.dwba.reflectivity(h, k, l)``. The latter takes reference-cell
+reciprocal lattice coordinates and uses the configured beam geometry.
+The crystal file stores the current optical edits. Restore the bounds,
+relative-parameter bases and uncertainties from its HDF5 fit companion
+with ``SXRDCrystal.fromFile("fitted.xtal", fit_settings=True)``.
+
+During optical-only trials the optimizer reuses the frozen crystalline
+contribution. A trial changing a structural fit parameter rebuilds that
+contribution. After manually editing structure, energy or fit definitions on
+``fit.model``, call ``fit.prepareFit()`` again before evaluating new trials.
+For a ``SurfaceHeightDomains`` model, use ``ensemble.dwba.profile`` and
+``ensemble.specular_reflectivity(alpha)``. These use the ensemble's terrace
+populations and field policy. The wrapped crystal owns the modifiers.
+Inspect the individual stacks and their weights with ``profile.state_profiles()``.
+For a standalone fast XRR calculation, ``fast = profile.freeze()`` captures
+the crystalline and liquid reference at the current energy. It reads the
+crystal's optical modifiers. Call ``profile.freeze()`` again after a
+structural change. Existing scripts can still create a detached
+``OpticalProfileModel.from_model(crystal)`` and edit its private copy.
 
 The validation returns a signed difference in units of the measured
 uncertainty and a low-L selection for each curve. The example budget is
@@ -919,7 +948,7 @@ illustrative. Inspect the final check and refit if the accepted interval
 shrinks. Use the same resolution model during selection, fitting and final
 validation. Fit parameters describe excess relative to the specified
 crystalline reference. The integrated excess is available in electrons per
-square angstrom through ``fit.model.added_areal_density()``.
+square angstrom through ``fitted.dwba.profile.added_areal_density()``.
 
 For the shipped RuO2/TiO2 Poisson model and the 00L example data, the
 first measured point at L = 0.015 gives optical R = 0.99266 and full
@@ -962,16 +991,54 @@ Water above a film
 For a wet sample use an equal-angle specular scan in the incident liquid.
 An external cell angle requires a cell-refraction model. The upper half-space
 of the optical stack contains the bulk liquid. The incident angle passed to
-``model.reflectivity`` is in radians inside that medium.
+``crystal.specular_reflectivity`` is in radians inside that medium.
 
-The fit freezes sharp water references directly and samples smooth tanh and
-erf references once. Set ``water_slice_width`` in angstrom when constructing
-the model to check convergence of this separate liquid grid. The physical
-layering or adsorption of water may also contribute molecular contrast in
-DWBA. Use ``validate_dwba`` to check the fitted angular range. The native
-analytic tanh DWBA comparison supports s polarization. Overlapping smooth
-interfaces can give different results in an analytic interface model and a
-discretized depth-density model even after refining the grid.
+The default water solver is ``"slab"`` for XRR and DWBA. Smooth water,
+added layers and film growth share a target slab size of 0.25 Angstrom.
+Water uses cell averages and retains the exact solid interfaces and bulk
+liquid half-space. Homogeneous regions can remain a single layer; narrow
+features can introduce finer edges. The rare, dilute tail of a rough film
+extension uses an occupied-thickness criterion.
+
+.. code-block:: python
+
+   from orgui.datautils.xrayutils import set_default_slab_size
+
+   set_default_slab_size(0.25)       # process-wide, in angstrom
+   profile = crystal.dwba.profile
+   profile.slab_size = 0.125         # override for this crystal, water and solid
+   profile.water_solver = "native"   # continuous Maxwell solve for erf water
+   profile.water_solver = "slab"     # Parratt on the cell-averaged water profile
+
+The native solver follows the water model's ``optical_reference``: numerical
+Maxwell propagation for finite-width erf, analytic s-polarized interfaces for
+finite-width tanh, and sharp Fresnel interfaces for sharp water. In native mode
+optical edits add their signed slab-averaged change (including displaced water)
+to that reference. The legacy ``slice_width`` and ``water_slice_width``
+properties override just the solid-edit or water width. Assigning ``slab_size``
+clears both overrides; assigning ``None`` restores the process default. Re-freeze a retained evaluator, or call
+``fit.prepareFit()``, after changing solver or resolution.
+
+A standalone profile can use the same slab size for any depth-dependent
+optical constants. Supply the substrate and ambient as semi-infinite media,
+and list any known discontinuities among the finite region's interfaces.
+The callable receives an array of depths in angstrom and returns one
+``(delta, beta)`` pair per depth at the intended X-ray energy.
+
+.. code-block:: python
+
+   import numpy as np
+   from scipy.special import ndtr
+   from orgui.datautils.xrayutils.CTRoptics import StratifiedProfile
+
+   def graded_cap(z):
+       fraction = ndtr((12.0 - z) / 1.5)
+       return np.column_stack((5e-6 * fraction, 2e-8 * fraction))
+
+   stack = StratifiedProfile.from_function(
+       graded_cap, [0., 24.], substrate=(1.2e-5, 1e-7), ambient=(0., 0.)
+   )
+   reflectivity = abs(stack.reflection_amplitude(10000., np.deg2rad([0.1, 0.2]))) ** 2
 
 Densifying a film at fixed thickness preserves its water profile. Extending
 a film that owns terrace-following water translates the liquid column above
@@ -991,7 +1058,7 @@ state-specific optical references retain the individual liquid profiles.
 Layer parameters
 ~~~~~~~~~~~~~~~~
 
-For an additional layer, use ``model.add_layer("cap", anchor=("RuO2", "top"),
+For an additional layer, use ``profile.add_layer("cap", anchor=("RuO2", "top"),
 material="RuO2", offset=0., thickness=8., electron_density=.25,
 roughness=2.)`` and register its free parameters with ``addFitParameter``.
 Thickness, offset and interface widths are in angstrom, electron density in
@@ -1001,3 +1068,7 @@ optical boundary of the occupied film on each growing terrace. A film-top
 cap uses the same boundary plus its requested offset. The water placement
 keeps its native separation from this solid edge as the film grows.
 Densification scales the frozen contribution of the selected film only.
+A named material uses the film's optical factors at the crystal energy.
+For an explicit pair of optical factors per electron density, the supplied
+coefficients stay fixed. Supply factors for the working energy when using
+that form of the API.

@@ -4,7 +4,7 @@ Indices follow n=1-delta-i*beta; z increases from substrate to ambient.
 Incident electric amplitude is one at the specified finite reference plane.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.integrate import solve_ivp
@@ -62,6 +62,23 @@ class ContinuousElectricField:
         claim that a continuous profile has constant wavevectors between z's.
         """
         return self._waves(np.asarray(z, float))
+
+    def _with_angle_shape(self, shape):
+        """Restore scalar or multidimensional angle axes after a vector solve."""
+        if shape == self.alpha.shape:
+            return self
+
+        def reshape_samples(function):
+            def sample(z):
+                return tuple(value.reshape(z.shape + shape) for value in function(z))
+
+            return sample
+
+        return replace(
+            self, alpha=self.alpha.reshape(shape), r_S=self.r_S.reshape(shape),
+            t_S=self.t_S.reshape(shape), _sample=reshape_samples(self._sample),
+            _waves=reshape_samples(self._waves),
+        )
 
 
 def _hyp2f1_value_derivative(a, b, c, x):

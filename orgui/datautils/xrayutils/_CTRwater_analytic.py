@@ -120,7 +120,7 @@ def _interface_fields(values, boundaries, widths, energy, angles, polarization):
         )
     k = field.kz
     count = len(k)-1
-    r = np.empty((count, k.shape[1]), complex)
+    r = np.empty_like(k[:-1])
     t = np.empty_like(r)
     rr = np.empty_like(r)
     tt = np.empty_like(r)
