@@ -887,9 +887,12 @@ A high-angle CTR fit supplies the crystalline contribution to the planar
 optics. Register additional density on ``crystal.dwba.profile``. Ordinary
 XRR and DWBA then use the same edited propagation slabs for each physical
 state. DWBA also evaluates the crystalline scattering and any localized
-molecular-water contrast. Supply a CTRCollection of absolute specular
-reflectivities with uncertainties, polarization metadata and measured
-angles or an equal-angle scan rule.
+molecular-water contrast. Supply a CTRCollection of specular reflectivities
+with uncertainties in the same units, polarization metadata and measured
+angles or an equal-angle scan rule. Absolute reflectivity is the default.
+For relative intensities, pass the same ``scale_policy`` to validation and
+fitting. Use ``{"R": "scaled"}`` for an independent multiplier per rod or
+``{"R": "global"}`` when the rods share a normalization.
 
 .. code-block:: python
 
@@ -901,7 +904,9 @@ angles or an equal-angle scan rule.
    crystal.clearParameters()  # keep the fitted structure fixed for optical-only trials
    profile = crystal.dwba.profile
    profile.slab_size = 0.25  # Å, shared by water and fitted material
-   check = profile.validate_dwba(specular_measurements, sigma_limit=0.25)
+   scale_policy = {"R": "fixed"}  # use "scaled" for relative intensities
+   check = profile.validate_dwba(specular_measurements, sigma_limit=0.25,
+                                 scale_policy=scale_policy)
    low_l = check.selected_measurements()
    if not low_l:
        raise ValueError("No measured low-L interval passes the optical error budget")
@@ -910,14 +915,14 @@ angles or an equal-angle scan rule.
                                extension_roughness=1.0)
    film.addFitParameter("density_gain", limits=(0, 0.30))
    film.addFitParameter("extension", limits=(0, 20))
-   fit = CTROptimizer(crystal, low_l, calculation="xrr")
+   fit = CTROptimizer(crystal, low_l, calculation="xrr", scale_policy=scale_policy)
    fit.prepareFit()
    result = least_squares(fit.weighted_residues, fit.get_parameters(),
                           bounds=fit.get_bounds())
    fit.set_parameters(result.x)
    fitted = fit.model
-   final_check = fitted.dwba.profile.validate_dwba(specular_measurements,
-                                                   sigma_limit=0.25)
+   final_check = fitted.dwba.profile.validate_dwba(
+       specular_measurements, sigma_limit=0.25, scale_policy=scale_policy)
    fitted.toFile("fitted.xtal", fit_settings=True)
 
 The optimizer works on a copy of the input crystal. Use the fitted crystal
@@ -941,6 +946,14 @@ the crystalline and liquid reference at the current energy. It reads the
 crystal's optical modifiers. Call ``profile.freeze()`` again after a
 structural change. Existing scripts can still create a detached
 ``OpticalProfileModel.from_model(crystal)`` and edit its private copy.
+
+For a fitted scale, each XRR trial multiplies the reduced model intensity
+:math:`R_i` by :math:`a = \sum_i w_i R_i y_i / \sum_i w_i R_i^2`, where
+:math:`y_i` is the measured intensity and :math:`w_i` is the CTR weight
+divided by the squared measurement uncertainty. Validation estimates this
+multiplier from full DWBA over the supplied grid before selecting the low-L
+interval. Each entry in ``check.rods`` reports its ``scale`` and both curves
+in measurement units. The selected measurements retain their original units.
 
 The validation returns a signed difference in units of the measured
 uncertainty and a low-L selection for each curve. The example budget is

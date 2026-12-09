@@ -19,8 +19,10 @@ Other user-visible changes:
 - `crystal.dwba.profile` stores film extensions, density increases and smooth
   added layers on the crystal. XRR and ordinary DWBA use the same edited
   optical slabs. `CTROptimizer(crystal, measurements, calculation="xrr")`
-  reuses the crystalline contribution during optical-only fitting. Model
-  files retain the edits and the optional HDF5 companion retains fit settings.
+  reuses the crystalline contribution during optical-only fitting.
+  For relative reflectivity, XRR fits and `profile.validate_dwba` accept
+  `scale_policy={"R": "scaled"}` per rod or `{"R": "global"}` for a shared scale.
+  Model files retain the edits and the optional HDF5 companion retains fit settings.
   Film extension and zero-offset film-top caps meet the last occupied optical
   slab, including for films with attached water.
   Pure XRR fits evaluate only the surface reflection amplitude for each stack.

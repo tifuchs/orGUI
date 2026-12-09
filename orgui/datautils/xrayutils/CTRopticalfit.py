@@ -600,7 +600,10 @@ class OpticalProfileModel(OpticalModifierParameters):
         return float(intensity) if angles.ndim == 0 else intensity
 
     def validate_dwba(self, source, *args, **kwargs):
-        """Compare the edited reference against an independent full DWBA evaluation."""
+        """Compare the edited reference against full DWBA.
+
+        Pass ``scale_policy={"R": "scaled"}`` for relative reflectivity.
+        """
         from ._CTRoptical_validation import validate_dwba
 
         with slab_skipping(_slab_rtol(self._slab_skip_rtol)):
@@ -808,7 +811,10 @@ class CrystalOpticalProfile(OpticalModifierParameters):
         return self._evaluator().added_areal_density()
 
     def validate_dwba(self, measurements, **options):
-        """Compare XRR and full specular DWBA on the supplied measurement grid."""
+        """Compare XRR and full specular DWBA on the supplied measurement grid.
+
+        Pass ``scale_policy={"R": "scaled"}`` for relative reflectivity.
+        """
         from ._CTRoptical_validation import validate_dwba
 
         return validate_dwba(self._evaluator(), self._source, measurements,

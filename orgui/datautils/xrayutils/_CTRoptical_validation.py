@@ -10,13 +10,14 @@ from .CTRplotutil import CTRCollection
 
 @dataclass(frozen=True)
 class OpticalWindowCheck:
-    """One measured rod with absolute predictions and an accepted low-L prefix."""
+    """One rod with predictions in measurement units and an accepted low-L prefix."""
 
     ctr: object
     optical: np.ndarray
     dwba: np.ndarray
     difference_sigma: np.ndarray
     accepted: np.ndarray
+    scale: float = 1.0
 
     @property
     def delta_chi2(self):
@@ -37,7 +38,7 @@ class OpticalWindowCheck:
 
 @dataclass(frozen=True)
 class OpticalValidation:
-    """Results of comparing two absolute-reflectivity predictions."""
+    """Results of comparing optical and full DWBA reflectivity."""
 
     rods: tuple
 
@@ -63,14 +64,17 @@ def _modifier_values(model):
 
 def validate_dwba(
     model, source, measurements, *, sigma_limit=0.25, resolution=None, calculation=None,
-    _owned=False,
+    scale_policy=None, _owned=False,
 ):
     """Compare full DWBA and optical R using identical measurement reductions.
 
     :param source: CTR forward model at the original fitted parameters.
-    :param measurements: Specular CTRCollection with absolute R and errorR.
+    :param measurements: Specular CTRCollection with R and errors in matching units.
     :param sigma_limit: Maximum absolute difference in units of errorR.
     :param resolution: Optional resolution supported by the optical optimizer.
+    :param scale_policy: Optimizer scale policy mapping. The default uses
+        absolute R. For fitted scales, minimize weighted chi-square against
+        full DWBA on all supplied points and apply that scale to both curves.
     :returns: Curves, signed discrepancies and contiguous low-L selections.
     """
     from .CTRopt import CTROptimizer
@@ -104,7 +108,10 @@ def validate_dwba(
     if resolution is not None:
         fit.set_resolution(resolution, calculation=calculation)
     fit.prepareFit()
-    optical = fit._optical_predictions()
+    # prepareFit publishes the reduced optical R with the default unit scale.
+    optical = fit.calculated_CTRs
+    if scale_policy is not None:
+        fit.set_scale_policies(scale_policy)
     if not _owned and not getattr(model, "_crystal_profile", False):
         # The compatibility evaluator can have independent fit parameters.
         # Replay them on a private crystal and call exactly the public DWBA path.
@@ -123,13 +130,18 @@ def validate_dwba(
             polarization_f=polarization, domain_id=model.domain_id,
         ).reflectivity
 
-    full = fit._optical_predictions(channel)
+    full = fit._scaled_calculations(optical_channel=channel)
     checks = []
-    for ctr, fast, dwba in zip(fit.CTRs, optical, full, strict=True):
+    for optical_rod, reference in zip(optical, full, strict=True):
+        ctr = reference.values.ctr
+        fast = reference.scale * optical_rod.sfI
+        dwba = reference.scaled_prediction
         delta = (fast - dwba) / ctr.err
         if not np.all(np.isfinite(delta)):
             raise ValueError("Nonfinite optical/DWBA comparison")
         failed = np.abs(delta) > sigma_limit
         accepted = ctr.l < np.min(ctr.l[failed]) if np.any(failed) else ~failed
-        checks.append(OpticalWindowCheck(ctr, fast, dwba, delta, accepted))
+        checks.append(
+            OpticalWindowCheck(ctr, fast, dwba, delta, accepted, reference.scale)
+        )
     return OpticalValidation(tuple(checks))

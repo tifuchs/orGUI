@@ -53,6 +53,27 @@ def test_optical_trials_use_the_fit_crystal_and_freeze_once(monkeypatch):
         fit.flat_prediction([2.0])
 
 
+def test_xrr_refits_analytical_scale_at_each_trial():
+    """A relative R measurement uses its own units for predictions and errors."""
+    crystal, absolute = _fit()
+    rod = absolute.CTRs[0]
+    rod.sfI = 72.0 * absolute.flat_prediction([4.0])
+    rod.err = rod.sfI * [0.03, 0.1, 0.05]
+    rod.weight = np.array([1.0, 2.0, 0.5])
+    fit = CTRopt.CTROptimizer(
+        crystal, absolute.CTRs, calculation="xrr", scale_policy={"R": "scaled"}
+    )
+    fit.prepareFit()
+    for extension in ([1.0], [4.0]):
+        prediction = absolute.flat_prediction(extension)
+        weights = rod.weight / rod.err**2
+        scale = np.sum(weights * prediction * rod.sfI) / np.sum(weights * prediction**2)
+        assert_allclose(fit.flat_prediction(extension), scale * prediction)
+        residuals = np.sqrt(weights) * (rod.sfI - scale * prediction)
+        assert_allclose(fit.weighted_residues(), residuals, atol=1e-11)
+    assert_allclose(fit.calculated_CTRs[0].sfI, rod.sfI)
+
+
 def test_structural_trial_rebuilds_only_after_structure_changes(monkeypatch):
     source, fit = _fit(fit_width=True)
     assert fit.fitparnames == ["crystal_width", "film extension"]

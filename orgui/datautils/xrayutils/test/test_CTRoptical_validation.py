@@ -120,6 +120,45 @@ def test_window_stops_at_first_failed_l_even_for_out_of_order_measurements():
     assert_allclose(check.selected_measurements()[0].l, [rods[0].l[1]])
 
 
+@pytest.mark.parametrize("policy", ["scaled", "global"])
+def test_relative_validation_fits_full_dwba_and_scales_both_curves(policy):
+    crystal = _stack([Film(_material(0), width_layers=4, name="film")])
+    profile = crystal.dwba.profile
+    rods = _measurement(crystal)
+    (absolute,) = profile.validate_dwba(rods).rods
+    rods.extend(_measurement(crystal))
+    for i, rod in enumerate(rods, start=1):
+        rod.sfI = i * absolute.dwba * np.array([8.0, 10.0, 13.0])
+        rod.err = i * abs(absolute.optical - absolute.dwba) / [0.2, 0.01, 2.0]
+        rod.weight = np.array([3.0, 0.5, 2.0])
+
+    def normal_terms(rod):
+        weights = rod.weight / rod.err**2
+        overlap = np.sum(weights * absolute.dwba * rod.sfI)
+        return overlap, np.sum(weights * absolute.dwba**2)
+
+    totals = np.sum([normal_terms(rod) for rod in rods], axis=0)
+    result = profile.validate_dwba(rods, scale_policy={"R": policy}, sigma_limit=1)
+    for rod, check in zip(rods, result.rods, strict=True):
+        num, den = totals if policy == "global" else normal_terms(rod)
+        scale = num / den
+        assert_allclose(check.scale, scale)
+        assert_allclose(check.optical, scale * absolute.optical)
+        assert_allclose(check.dwba, scale * absolute.dwba)
+        difference_sigma = scale * (absolute.optical - absolute.dwba) / rod.err
+        assert_allclose(check.difference_sigma, difference_sigma)
+        np.testing.assert_array_equal(check.accepted, [False, True, False])
+        i = 1  # The sole accepted point in the original measurement order.
+        expected = rod.weight[i] * (
+            (scale * absolute.optical[i] - rod.sfI[i])**2
+            - (scale * absolute.dwba[i] - rod.sfI[i])**2
+        ) / rod.err[i]**2
+        assert_allclose(check.delta_chi2, expected)
+    for rod, selected in zip(rods, result.selected_measurements(), strict=True):
+        assert_allclose(selected.sfI, rod.sfI[1:2])
+        assert_allclose(selected.err, rod.err[1:2])
+
+
 @pytest.mark.parametrize("kind", ["step_tanh", "step_erf"])
 def test_smooth_water_validation_uses_shared_slabs_with_density_gain(kind):
     from .test_CTRwet_orientation_dwba import _wet_flat

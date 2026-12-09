@@ -154,7 +154,10 @@ class CTROptimizer:
         :param CTRplotutil.CTRCollection CTRs:
             Measured CTRs.
         :param scale_policy:
-            Optional initial scale policy mapping.
+            Optional initial scale policy mapping. Reflectivity defaults to
+            absolute units. For relative intensities, use ``{"R": "scaled"}``
+            to minimize weighted chi-square per rod or ``{"R": "global"}``
+            to fit one multiplier across the rods.
         :param calculation:
             Select ``"xrr"`` to fit optical specular reflectivity on the copied
             crystal. Optical-only trials reuse its frozen structural reference.
@@ -1160,11 +1163,10 @@ class CTROptimizer:
         """Return the multiplicative legacy correction for one measured CTR."""
         return 1.0
 
-    def _calculation_inputs(self):
-        """Return shared model, observation, and uncertainty values per CTR.
-        """
+    def _calculation_inputs(self, *, optical_channel=None):
+        """Return model, observation, and uncertainty values per CTR."""
         if self._optical_fit:
-            predictions = self._optical_predictions()
+            predictions = self._optical_predictions(optical_channel)
         elif self._dwba_enabled:
             with self.model.dwba.batch():
                 predictions = [
@@ -1245,12 +1247,12 @@ class CTROptimizer:
             )
         return scale
 
-    def _scaled_calculations(self):
+    def _scaled_calculations(self, *, optical_channel=None):
         """Return policy-grouped calculations with prediction-side scales."""
         self._validate_scale_configuration(
             self._scale_policy_defaults, self._scale_policy_overrides
         )
-        calculations = self._calculation_inputs()
+        calculations = self._calculation_inputs(optical_channel=optical_channel)
         scales = [None] * len(calculations)
         global_indices = []
         try:
