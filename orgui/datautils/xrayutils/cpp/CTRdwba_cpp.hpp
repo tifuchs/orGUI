@@ -281,7 +281,7 @@ py::array_t<complex128> unitcell_F_DWBA_bulk(
         k0 * k0 / (2.0 * pi * classical_electron_radius)
     ) * (complex128(1.0, 0.0) - reference_n_data[media - 1]);
 
-    const int threads = resolve_ctr_threads();
+    const auto threads = resolve_ctr_threads();
     {
     py::gil_scoped_release release;
     const auto geometry_index = [points](
@@ -715,7 +715,7 @@ py::tuple unitcell_F_DWBA_records(
     const Array1D &bulk_repeat,
     DWBAFiniteCache *finite_cache = nullptr
 ) {
-    const int threads = resolve_ctr_threads();
+    const auto threads = resolve_ctr_threads();
     // Keep dense single-channel scans on the branch-free instantiation. The
     // bounded batch cache targets small multi-channel/domain scan blocks.
     if (finite_cache && Q_parallel.ndim() == 2 && Q_parallel.shape(0) <= 128) {

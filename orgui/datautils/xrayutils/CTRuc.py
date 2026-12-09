@@ -73,6 +73,7 @@ from .CTRstacking import (
     resolve_upper_start,
 )
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
+from ._CTRthreads import use_prepared_form_factors as use_prepared_form_factors
 from .._accel_backend import (
     ACCEL_BACKEND_ENV_VAR as _ACCEL_BACKEND_ENV_VAR,  # noqa: F401
     ACCEL_BACKENDS as _ACCEL_BACKENDS,
@@ -266,9 +267,11 @@ def ctr_accel_enabled():
 def form_factor_cache_stats():
     """Return process-global C++ Waasmaier form-factor cache statistics.
 
-    The cache is used only by accelerated :meth:`UnitCell.F_uc` calls. Its
-    resident-byte accounting includes retained float64 Q-squared and real
-    form-factor vectors, but not short-lived call snapshots or output arrays.
+    Native bulk, finite-cell and DWBA kernels use this cache. Kinematic
+    calls bypass it for species supplied by a prepared table or when its
+    budget is zero. Its resident-byte count includes the retained float64
+    grid and real form-factor vectors. Python-owned tables have a separate
+    lifetime and do not consume this budget.
     Reuse requires bitwise-identical computed Q-squared arrays and complete
     13-value scattering rows; numerically near grids intentionally miss.
 
@@ -3764,8 +3767,25 @@ class UnitCell(Lattice, DomainParticipant):
             )
             return self.basis, self.f, self.names
 
-    # returns the structure factor of the unit cell
-    # h,k,l have to be 1d arrays
+    def prepare_form_factors(self, h, k, l):  # noqa: E741
+        """Precompute immutable native form factors for a reference-frame scan.
+
+        :param h: Reference-frame h coordinates in reciprocal lattice units.
+        :param k: Reference-frame k coordinates in reciprocal lattice units.
+        :param l: Reference-frame l coordinates in reciprocal lattice units.
+        :returns: A table for use with :func:`use_prepared_form_factors`.
+            Kinematic calls check the exact squared momentum transfers
+            (inverse Angstrom squared) and scattering coefficients before reuse.
+        """
+        if not HAS_CPP_ACCEL:
+            raise RuntimeError("Prepared form factors require the native CTR extension")
+        hkl = [np.ascontiguousarray(a, dtype=np.float64).reshape(-1)
+               for a in np.broadcast_arrays(h, k, l)]
+        _, factors, _ = self.build_selected_basis()
+        return _CTRcalc_cpp._prepare_kinematic_factors(
+            *hkl, self.refHKLTransform, self.B_mat, factors
+        )
+
     def _scattering_domains(self):
         """Compose selected scattering motifs separately from stack placement."""
         mats, weights = self.coherentDomainMatrix, self.coherentDomainOccupancy

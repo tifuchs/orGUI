@@ -8,11 +8,32 @@ in electrons.
 The C++ backend evaluates kinematic bulk and finite-cell structure factors
 on one thread by default. Use ``with ctr_threads(4):`` around a calculation
 or fit to divide its reciprocal-space points among up to four native
-threads. Short scans use fewer threads when there are too few atom and
-domain contributions to justify the requested number. On longer scans,
-threads claim additional blocks of points as they finish.
-Each point retains the same atom and coherent-domain summation
-order. See :ref:`ctr-native-threads` for the process and environment settings.
+threads. The adaptive scheduler uses the point, atom and coherent-domain
+counts to choose how many workers to use. Workers process contiguous ranges
+in blocks of up to 256 points. A zero limit lets the scheduler use up to the
+hardware thread count. The context reuses helpers across kernel calls.
+With ``force=True``, each participating thread takes one contiguous range.
+See :ref:`ctr-native-threads` for process and environment settings.
+
+The native bulk and finite-cell kernels share the process form-factor cache.
+For repeated fits, Python can also prepare and retain an immutable table
+before the first evaluation:
+
+.. code-block:: python
+
+   from orgui.datautils.xrayutils import CTRuc, ctr_threads
+
+   cell = crystal.uc_bulk
+   table = cell.prepare_form_factors(h, k, l)
+   with CTRuc.use_prepared_form_factors(table), ctr_threads(8):
+       amplitude = crystal.F(h, k, l)
+
+Pass several tables to the same context for components with different grids
+or species. Workers read matching vectors directly, including when the
+process cache budget is zero. Changed coordinates or cell parameters are
+checked against the squared momentum-transfer grid, and changed scattering
+coefficients trigger a lookup or calculation for the affected species.
+The Python handle retains the table across contexts and process-cache evictions.
 
 For a worked calculation, see :doc:`ctr_film_dissolution`: five stages of
 RuO2 removal from TiO2, with native electron densities and corresponding

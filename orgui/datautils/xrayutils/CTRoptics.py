@@ -254,6 +254,14 @@ def _optical_profile(unit_cell, include_coherent_domains=True, *, thickness=Fals
     else:
         domain_matrices = [np.hstack((np.identity(3), np.zeros((3, 1))))]
         domain_occupancies = [1.0]
+    if HAS_CPP_ACCEL:
+        matrices = np.asarray(domain_matrices, dtype=np.float64).reshape(-1, 3, 4)
+        transformed = unit_cell.R_mat_inv @ matrices[:, :, :3] @ unit_cell.R_mat
+        return _CTRcalc_cpp._structural_optical_profile(
+            atom_groups, origins, thickness_fraction, transformed[:, 2, 2],
+            matrices[:, 2, 3], domain_occupancies, unit_cell.a[2],
+            unit_cell.volume / unit_cell.uc_area, scale / unit_cell.volume, thickness,
+        )
     profile = np.empty((len(layer_ids) * len(domain_matrices), 4 if thickness else 3),
                        dtype=np.float64)
     row = 0

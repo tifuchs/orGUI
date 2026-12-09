@@ -48,7 +48,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
     const Array1D &bulk_weight,
     const Array1D &bulk_repeat_coordinate,
     const Array1D &bulk_repeat,
-    const int threads
+    const CTRThreadPolicy threads
 #if DWBA_REUSE_FINITE
     , DWBAFiniteCache *finite_cache
 #endif
@@ -751,7 +751,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
     const auto terms_per_channel = std::max<std::size_t>(
         1, motifs.size() + normal_positions.size() + scattering_pairs.size());
     const auto min_points = static_cast<py::ssize_t>(1 + 1023 / terms_per_channel);
-    const auto ranges = ctr_point_range_count(points, threads, min_points);
+    const auto ranges = ctr_point_range_count(points, threads.limit, min_points);
     const bool common_lateral = ranges > 1 && points > 1
         && std::memcmp(Q_data, Q_data + 2, (points - 1) * 2 * sizeof(double)) == 0;
     std::vector<complex128> rod_sums;

@@ -80,6 +80,37 @@ def test_kinematic_work_and_mixture(monkeypatch, fraction):
     assert counts["bulk"] == 1
 
 
+def test_averaged_kinematic_visits_each_motif_placement_once(monkeypatch):
+    """Match the expanded complex amplitudes with one evaluation per placement."""
+    source = _crystal(interface=True)
+    model = _bounded_model(
+        source, films=["film"], surface="surface",
+        profile=RecenteredSkellamProfile(1., 2., 3., -1.25))
+    path, _, _, _ = model._snapshot()
+    expanded = path._average()
+    assert any(len({m.tobytes() for m in cell.coherentDomainMatrix})
+               < len(cell.coherentDomainMatrix)
+               for component in expanded.uc_surface_list for cell in component.cells)
+    expected = expanded.evaluate_kinematic(*_hkl())
+    original = UnitCell.F_uc
+    calls = []
+
+    def check_domains(cell, *hkl):
+        matrices = cell.coherentDomainMatrix
+        assert len({m.tobytes() for m in matrices}) == len(matrices)
+        calls.append(len(matrices))
+        return original(cell, *hkl)
+
+    monkeypatch.setattr(UnitCell, "F_uc", check_domains)
+    actual = source.evaluate_kinematic(*_hkl())
+    assert calls
+    assert_allclose(actual.total, expected.total, rtol=2e-12, atol=2e-10)
+    amplitudes = {c.name: c.amplitude for c in actual.components}
+    for component in expected.components:
+        assert_allclose(amplitudes[component.name], component.amplitude,
+                        rtol=2e-12, atol=2e-10)
+
+
 def test_custom_cell_retains_complete_state_fallback(monkeypatch):
     """Unknown evaluators are not assumed to be linear in domain selection."""
     class CustomCell(UnitCell):

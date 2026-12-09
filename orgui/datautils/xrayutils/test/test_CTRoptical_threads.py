@@ -22,8 +22,8 @@ def test_threaded_solvers_match_serial(polarization):
     )
     angles = rng.uniform(0.001, 0.025, (13, 11))
 
-    def calculate(threads):
-        with ctr_threads(threads):
+    def calculate(threads, force=False):
+        with ctr_threads(threads, force=force):
             field = optics.solve_electric_field(profile, 12000.0, angles, polarization)
             reflection = optics._specular_reflection(
                 profile, 12000.0, angles, polarization
@@ -32,6 +32,10 @@ def test_threaded_solvers_match_serial(polarization):
 
     serial, expected = calculate(1)
     np.testing.assert_array_equal(expected, serial.r_S)
+    forced_field, forced_reflection = calculate(8, force=True)
+    np.testing.assert_array_equal(forced_reflection, expected)
+    for item in fields(serial):
+        np.testing.assert_array_equal(getattr(forced_field, item.name), getattr(serial, item.name))
     with ThreadPoolExecutor(max_workers=3) as callers:
         for field, reflection in callers.map(calculate, [0, 2, 3]):
             for item in fields(serial):

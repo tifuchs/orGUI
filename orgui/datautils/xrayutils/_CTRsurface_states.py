@@ -22,7 +22,18 @@ from .CTRdistributions import (
 from .CTRfilm import (
     EpitaxyInterface, Film, RoughSurface, _FrozenMaterial, _motif_population,
 )
-from .CTRuc import UnitCell, WaterModel
+from .CTRuc import UnitCell, WaterModel, _ctr_accel_module
+
+
+def _numpy_motif_placements(placements):
+    """Apply fractional cell translations at local HKL and sum complex amplitudes."""
+    total = 0.
+    for weight, motif, shift, coordinates in placements:
+        amplitude = weight * motif
+        if np.any(shift):
+            amplitude = amplitude * np.exp(2j * np.pi * (shift @ coordinates))
+        total = total + amplitude
+    return total
 
 
 @dataclass(frozen=True)
@@ -503,11 +514,12 @@ class _SurfaceStatePlan:
         water._placements = placements
         return water
 
-    def _crystal(self, records, *, water=None):
+    def _crystal(self, records, *, water=None, combine_placements=False):
         components = {}
         # Keep domains grouped to avoid one expensive optical component per
         # atomic plane. The native UnitCell still owns all scattering math.
         groups = {}
+        placements = {}
         for record in records:
             # Preserve protected zero-weight domains for their geometry;
             # only explicitly marked subtraction slots are optically inert.
@@ -527,6 +539,15 @@ class _SurfaceStatePlan:
                 groups[key] = cell
                 components.setdefault(group, []).append(cell)
             cell = groups[key]
+            if combine_placements:
+                # The kinematic amplitude is linear in occupancy for a given
+                # motif and affine transform. Preserve first-occurrence order.
+                placement = (key, record.matrix.tobytes())
+                index = placements.get(placement)
+                if index is not None:
+                    cell.coherentDomainOccupancy[index] += record.weight
+                    continue
+                placements[placement] = len(cell.coherentDomainMatrix)
             cell.coherentDomainMatrix.append(record.matrix)
             cell.coherentDomainOccupancy.append(record.weight)
             cell._optical_bookkeeping_domains.append(record.optical_bookkeeping)
@@ -715,9 +736,11 @@ class _SurfaceStatePlan:
         coordinates = {}
         motifs = {}
         trace = self.source._inc_trace
+        sum_placements = getattr(_ctr_accel_module(), "_sum_motif_placements",
+                                 _numpy_motif_placements)
 
         def evaluate(records):
-            total = 0.
+            placements = []
             for record in records:
                 if record.weight == 0.:
                     continue
@@ -741,14 +764,11 @@ class _SurfaceStatePlan:
                         motif.coherentDomainOccupancy = [1.]
                         area_ratio = self.source.reference_area / motif.uc_area
                         motifs[cache_key] = scale * area_ratio * motif.F_uc(*frame)
-                    amplitude = record.weight * motifs[cache_key]
-                    if np.any(shift):
-                        if (key, i) not in coordinates:
-                            coordinates[key, i] = template.refHKLTransform @ frame
-                        amplitude = amplitude * np.exp(
-                            2j * np.pi * (shift @ coordinates[key, i]))
-                    total = total + amplitude
-            return total
+                    if (key, i) not in coordinates:
+                        coordinates[key, i] = template.refHKLTransform @ frame
+                    placements.append((record.weight, motifs[cache_key], shift,
+                                       coordinates[key, i]))
+            return sum_placements(placements) if placements else 0.
 
         return evaluate
 
@@ -783,8 +803,12 @@ class _SurfaceStatePlan:
         crystal = self._crystal(records, water=self._placed_water(height))
         return _SurfaceHeightState(index, float(height), exposed, inventory, crystal)
 
-    def averaged_crystal(self, indices, probabilities):
-        """Build the native averaged atomic/optical structure on shared fields."""
+    def averaged_crystal(self, indices, probabilities, *, combine_placements=False):
+        """Build the probability-weighted crystal for the selected heights.
+
+        Kinematic callers may combine identical motif placements. Optical
+        callers retain individual domains and their bookkeeping metadata.
+        """
         # Protected material is independent of the surface distribution. Keep
         # its original coordinates and weights once, including signed interface
         # references; only removable populations carry state probabilities.
@@ -806,7 +830,8 @@ class _SurfaceStatePlan:
             heights = np.array([self._front_height(int(i)) for i in indices])
             weights = np.array(probabilities, copy=True)
             water = self._placed_water(0., (heights, weights))
-        return self._crystal(records, water=water)
+        return self._crystal(
+            records, water=water, combine_placements=combine_placements)
 
     def _snapshot(self):
         indices, probabilities, certificate = bounded_height_states(
@@ -818,7 +843,8 @@ class _SurfaceStatePlan:
         return self.averaged_crystal(indices, probabilities)
 
     def _evaluate_kinematic(self, h, k, ell):
-        average = self._average()
+        _, indices, probabilities, _ = self._snapshot()
+        average = self.averaged_crystal(indices, probabilities, combine_placements=True)
         # Only averaged material must commute with probability weighting.
         # Native overlayers are common components evaluated without averaging.
         cells = [average.uc_bulk, *(cell for c in average.uc_surface_list
@@ -830,7 +856,6 @@ class _SurfaceStatePlan:
             return self._source_components(average.evaluate_kinematic(h, k, ell))
         # Unknown evaluators need not commute with probability averaging.
         # Keep their complete-state behavior and component decomposition.
-        _, indices, probabilities, _ = self._snapshot()
         bulk = total = 0.
         components = {}
         for index, probability in zip(indices, probabilities):

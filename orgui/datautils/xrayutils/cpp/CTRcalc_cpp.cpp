@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <numeric>
 #include <cmath>
 #include <complex>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -68,6 +70,11 @@ struct CachedQGrid {
 
 class FormFactorCache {
 public:
+    bool enabled() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return budget_bytes_ != 0;
+    }
+
     std::shared_ptr<const std::vector<double>> find(
         const std::vector<double> &q2,
         const std::array<double, 13> &row
@@ -432,12 +439,130 @@ std::unique_ptr<Matrix3[]> effective_domain_matrices(const Inputs &inputs) {
     );
 }
 
-// Each scheduled range should amortize its cost over 2048 atom-domain terms.
+using FactorRow = std::array<double, 13>;
+
+struct ReciprocalPoint {
+    double h, k, l, parallel2, normal2;
+};
+
+inline ReciprocalPoint reciprocal_point(double h, double k, double l, const double *ref,
+                                        const double *b) {
+    if (ref) {
+        const double x = h, y = k, z = l;
+        h = ref[0] * x + ref[1] * y + ref[2] * z;
+        k = ref[3] * x + ref[4] * y + ref[5] * z;
+        l = ref[6] * x + ref[7] * y + ref[8] * z;
+    }
+    const double x = b[0] * h + b[1] * k + b[2] * l;
+    const double y = b[3] * h + b[4] * k + b[5] * l;
+    const double z = b[6] * h + b[7] * k + b[8] * l;
+    return {h, k, l, x * x + y * y, z * z};
+}
+
+std::vector<double> squared_grid(py::ssize_t n, const double *h, const double *k, const double *l,
+                                 const double *ref, const double *b) {
+    std::vector<double> grid(n);
+    for (py::ssize_t i = 0; i < n; ++i) {
+        const auto q = reciprocal_point(h[i], k[i], l[i], ref, b);
+        grid[i] = q.parallel2 + q.normal2;
+    }
+    return grid;
+}
+
+inline double real_form_factor(const FactorRow &row, double q2) {
+    double value = row[10] + row[11];
+    for (int j = 0; j < 5; ++j) {
+        value += row[j] * std::exp(-row[j + 5] * q2);
+    }
+    return value;
+}
+
+std::size_t register_species(std::vector<FactorRow> &rows, const double *coeff) {
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (std::memcmp(rows[i].data(), coeff, 13 * sizeof(double)) == 0) {
+            return i;
+        }
+    }
+    FactorRow row;
+    std::copy_n(coeff, row.size(), row.begin());
+    rows.push_back(row);
+    return rows.size() - 1;
+}
+
+// A Python-owned snapshot. Its buffers are never exposed for mutation.
+struct KinematicFactors {
+    std::array<std::vector<double>, 3> hkl;
+    std::array<double, 9> transform, reciprocal_basis;
+    std::vector<double> grid;
+    std::vector<FactorRow> rows;
+    std::vector<std::vector<double>> values;
+
+    bool same_coordinates(py::ssize_t points, const double *h, const double *k, const double *l,
+                          const double *ref, const double *b) const {
+        // The direct-bulk path skips the reference transform, even if it is identity.
+        if (!ref || grid.size() != static_cast<std::size_t>(points)) {
+            return false;
+        }
+        const auto bytes = grid.size() * sizeof(double);
+        return std::memcmp(ref, transform.data(), 9 * sizeof(double)) == 0 &&
+               std::memcmp(b, reciprocal_basis.data(), 9 * sizeof(double)) == 0 &&
+               std::memcmp(h, hkl[0].data(), bytes) == 0 &&
+               std::memcmp(k, hkl[1].data(), bytes) == 0 &&
+               std::memcmp(l, hkl[2].data(), bytes) == 0;
+    }
+};
+
+std::shared_ptr<KinematicFactors> prepare_kinematic_factors(const Array1D &h, const Array1D &k,
+                                                            const Array1D &l, const Array2D &ref,
+                                                            const Array2D &b,
+                                                            const Array2D &coeff) {
+    if (h.ndim() != 1 || k.ndim() != 1 || l.ndim() != 1 || h.size() != k.size() ||
+        h.size() != l.size() || ref.ndim() != 2 || ref.shape(0) != 3 || ref.shape(1) != 3 ||
+        b.ndim() != 2 || b.shape(0) != 3 || b.shape(1) != 3 || coeff.ndim() != 2 ||
+        coeff.shape(1) < 13) {
+        throw std::invalid_argument("Invalid scan, transform or scattering coefficient shape");
+    }
+    auto table = std::make_shared<KinematicFactors>();
+    const auto threads = resolve_ctr_threads();
+    py::gil_scoped_release release;
+    table->hkl[0].assign(h.data(), h.data() + h.size());
+    table->hkl[1].assign(k.data(), k.data() + k.size());
+    table->hkl[2].assign(l.data(), l.data() + l.size());
+    std::copy_n(ref.data(), 9, table->transform.begin());
+    std::copy_n(b.data(), 9, table->reciprocal_basis.begin());
+    table->grid =
+        squared_grid(h.size(), table->hkl[0].data(), table->hkl[1].data(), table->hkl[2].data(),
+                     table->transform.data(), table->reciprocal_basis.data());
+    for (py::ssize_t i = 0; i < coeff.shape(0); ++i) {
+        register_species(table->rows, coeff.data() + i * coeff.shape(1));
+    }
+    for (std::size_t s = 0; s < table->rows.size(); ++s)
+        table->values.emplace_back(h.size());
+    const auto grain = 1 + 1023 / std::max<std::size_t>(1, table->rows.size());
+    for_ctr_profile_items(h.size(), threads, grain, [&](auto begin, auto end) {
+        for (std::size_t s = 0; s < table->rows.size(); ++s) {
+            for (auto p = begin; p < end; ++p)
+                table->values[s][p] = real_form_factor(table->rows[s], table->grid[p]);
+        }
+    });
+    return table;
+}
+
+py::tuple kinematic_settings() {
+    return py::module_::import("orgui.datautils.xrayutils._CTRthreads")
+        .attr("_kinematic_settings")().cast<py::tuple>();
+}
+
+// Each adaptive range should amortize its cost over 2048 atom-domain terms.
 // Divide long scans into up to eight ranges per worker to balance uneven cores.
 std::pair<py::ssize_t, py::ssize_t> kinematic_point_schedule(
-    py::ssize_t points, py::ssize_t atoms, py::ssize_t domains, int threads
+    py::ssize_t points, py::ssize_t atoms, py::ssize_t domains, int threads, bool force
 ) {
     if (threads == 1 || points < 2 || atoms == 0 || domains == 0) return {1, 1};
+    if (force) {
+        const auto workers = ctr_point_range_count(points, threads, 1);
+        return {workers, workers};
+    }
     constexpr py::ssize_t min_contributions = 2048;
     const auto grain = 1 + (min_contributions - 1) / atoms / domains;
     const auto useful_ranges = std::max<py::ssize_t>(1, points / grain);
@@ -451,16 +576,11 @@ std::pair<py::ssize_t, py::ssize_t> kinematic_point_schedule(
     return {workers, tiles};
 }
 
-template <class CalculatePoint>
-void for_kinematic_points(py::ssize_t points, py::ssize_t atoms,
-                          py::ssize_t domains, int threads,
-                          const CalculatePoint &calculate_point) {
-    const auto calculate_range = [&](py::ssize_t begin, py::ssize_t end) {
-        for (auto p = begin; p < end; ++p) {
-            calculate_point(p);
-        }
-    };
-    const auto schedule = kinematic_point_schedule(points, atoms, domains, threads);
+template <class CalculateRange>
+void for_kinematic_ranges(py::ssize_t points, py::ssize_t atoms,
+                          py::ssize_t domains, const CTRThreadPolicy &policy,
+                          const CalculateRange &calculate_range) {
+    const auto schedule = kinematic_point_schedule(points, atoms, domains, policy.limit, policy.force);
     const auto workers = schedule.first;
     const auto tiles = schedule.second;
     if (workers == 1) {
@@ -469,13 +589,14 @@ void for_kinematic_points(py::ssize_t points, py::ssize_t atoms,
     }
     const CTRPointRanges ranges(points, tiles);
     if (tiles == workers) {
-        run_ctr_workers(workers, [&](py::ssize_t i) { ranges.evaluate(i, calculate_range); });
+        const auto run = [&](py::ssize_t i) { ranges.evaluate(i, calculate_range); };
+        run_ctr_workers(workers, policy, run);
         return;
     }
     // A claim only assigns output indices. Inputs are immutable and workers
     // join before the caller reads the independently written amplitudes.
     std::atomic<py::ssize_t> next{0};
-    run_ctr_workers(workers, [&](py::ssize_t) {
+    run_ctr_workers(workers, policy, [&](py::ssize_t) {
         for (;;) {
             const auto tile = next.fetch_add(1, std::memory_order_relaxed);
             if (tile >= tiles) return;
@@ -484,172 +605,254 @@ void for_kinematic_points(py::ssize_t points, py::ssize_t atoms,
     });
 }
 
-py::array_t<complex128> unitcell_core(
-    const Array1D &h,
-    const Array1D &k,
-    const Array1D &l,
-    const double atten,
-    const bool apply_reference_transform,
-    const bool apply_attenuation,
-    const bool apply_bulk_lattice_sum,
-    const Array2D &basis,
-    const Array2D &f_factors,
-    const Array2D &ref_hkl_transform,
-    const Array2D &b_mat,
-    const Array2D &r_mat,
-    const Array2D &r_mat_inv,
-    const Array3D &coherent_domain_matrix,
-    const Array1D &coherent_domain_occupancy
-) {
-    const Inputs inputs = request_inputs(
-        h,
-        k,
-        l,
-        basis,
-        f_factors,
-        ref_hkl_transform,
-        b_mat,
-        r_mat,
-        r_mat_inv,
-        coherent_domain_matrix,
-        coherent_domain_occupancy
-    );
-    auto result = py::array_t<complex128>(inputs.h.shape[0]);
-    auto result_info = result.request();
-    auto *out = static_cast<complex128 *>(result_info.ptr);
+using MotifPlacement = std::tuple<double, ComplexArray1D, std::array<double, 3>, Array2D>;
 
-    const double *h_data = ptr(inputs.h);
-    const double *k_data = ptr(inputs.k);
-    const double *l_data = ptr(inputs.l);
-    const double *basis_data = ptr(inputs.basis);
-    const double *ff_data = ptr(inputs.f_factors);
-    const double *ref_data = ptr(inputs.ref_hkl_transform);
-    const double *b_data = ptr(inputs.b_mat);
-    const double *domain_data = ptr(inputs.coherent_domain_matrix);
-    const double *occupancy_data = ptr(inputs.coherent_domain_occupancy);
-    const auto domain_matrices = effective_domain_matrices(inputs);
-
-    constexpr double pi = 3.141592653589793238462643383279502884;
-    constexpr double two_pi = 2.0 * pi;
-    constexpr double dw_denominator = 16.0 * pi * pi;
-
-    const int threads = resolve_ctr_threads();
+ComplexArray1D sum_motif_placements(const std::vector<MotifPlacement> &placements) {
+    if (placements.empty()) throw std::invalid_argument("Expected at least one motif placement");
+    const auto points = std::get<1>(placements.front()).size();
+    struct Term {
+        double weight;
+        const complex128 *amplitude;
+        std::array<double, 3> shift;
+        const double *hkl;
+    };
+    std::vector<Term> terms;
+    terms.reserve(placements.size());
+    for (const auto &[weight, amplitude, shift, hkl] : placements) {
+        if (amplitude.ndim() != 1 || amplitude.size() != points ||
+            hkl.ndim() != 2 || hkl.shape(0) != 3 || hkl.shape(1) != points) {
+            throw std::invalid_argument("Each motif needs N amplitudes and 3 by N local HKL");
+        }
+        terms.push_back({weight, amplitude.data(), shift, hkl.data()});
+    }
+    ComplexArray1D result(points);
+    auto *out = result.mutable_data();
+    const auto settings = kinematic_settings();
+    const auto policy = ctr_thread_policy(settings[0].cast<py::tuple>());
     py::gil_scoped_release release;
-    for_kinematic_points(inputs.h.shape[0], inputs.basis.shape[0],
-                         inputs.coherent_domain_matrix.shape[0], threads, [&](py::ssize_t p) {
-        double hh = h_data[p];
-        double kk = k_data[p];
-        double ll = l_data[p];
-        if (apply_reference_transform) {
-            const double h_in = hh;
-            const double k_in = kk;
-            const double l_in = ll;
-            hh = ref_data[0] * h_in + ref_data[1] * k_in + ref_data[2] * l_in;
-            kk = ref_data[3] * h_in + ref_data[4] * k_in + ref_data[5] * l_in;
-            ll = ref_data[6] * h_in + ref_data[7] * k_in + ref_data[8] * l_in;
-        }
-
-        const double qx = b_data[0] * hh + b_data[1] * kk + b_data[2] * ll;
-        const double qy = b_data[3] * hh + b_data[4] * kk + b_data[5] * ll;
-        const double qz = b_data[6] * hh + b_data[7] * kk + b_data[8] * ll;
-        const double q_para2 = qx * qx + qy * qy;
-        const double q_perp2 = qz * qz;
-        const double q2 = q_para2 + q_perp2;
-
-        double amplitude_real = 0.0;
-        double amplitude_imag = 0.0;
-        for (py::ssize_t i = 0; i < inputs.basis.shape[0]; ++i) {
-            double form_factor_real = (
-                get2(ff_data, inputs.f_factors, i, 10)
-                + get2(ff_data, inputs.f_factors, i, 11)
-            );
-            double form_factor_imag = get2(ff_data, inputs.f_factors, i, 12);
-            for (int j = 0; j < 5; ++j) {
-                form_factor_real += get2(ff_data, inputs.f_factors, i, j)
-                    * std::exp(
-                        -get2(ff_data, inputs.f_factors, i, j + 5) * q2
-                    );
+    constexpr double two_pi = 6.283185307179586476925286766559;
+    for_kinematic_ranges(points, terms.size(), 1, policy, [&](auto begin, auto end) {
+        std::fill(out + begin, out + end, complex128{});
+        for (const auto &term : terms) {
+            const auto &[x, y, z] = term.shift;
+            if (x == 0. && y == 0. && z == 0.) {
+                for (auto j = begin; j < end; ++j) out[j] += term.weight * term.amplitude[j];
+                continue;
             }
-            const double disorder_factor = std::exp(
-                -(
-                    get2(basis_data, inputs.basis, i, 4) * q_para2
-                    + get2(basis_data, inputs.basis, i, 5) * q_perp2
-                )
-                / dw_denominator
-            );
-            const double occupancy = get2(basis_data, inputs.basis, i, 6);
-            form_factor_real *= disorder_factor * occupancy;
-            form_factor_imag *= disorder_factor * occupancy;
-
-            const double x = get2(basis_data, inputs.basis, i, 1);
-            const double y = get2(basis_data, inputs.basis, i, 2);
-            const double z = get2(basis_data, inputs.basis, i, 3);
-            for (py::ssize_t d = 0; d < inputs.coherent_domain_matrix.shape[0]; ++d) {
-                const Matrix3 &mat = domain_matrices[d];
-                const double x_rel = (
-                    mat.value[0][0] * x
-                    + mat.value[0][1] * y
-                    + mat.value[0][2] * z
-                    + get3(domain_data, inputs.coherent_domain_matrix, d, 0, 3)
-                );
-                const double y_rel = (
-                    mat.value[1][0] * x
-                    + mat.value[1][1] * y
-                    + mat.value[1][2] * z
-                    + get3(domain_data, inputs.coherent_domain_matrix, d, 1, 3)
-                );
-                const double z_rel = (
-                    mat.value[2][0] * x
-                    + mat.value[2][1] * y
-                    + mat.value[2][2] * z
-                    + get3(domain_data, inputs.coherent_domain_matrix, d, 2, 3)
-                );
-                const double phase = two_pi * (
-                    hh * x_rel + kk * y_rel + ll * z_rel
-                );
-                double domain_real = occupancy_data[d] * std::cos(phase);
-                double domain_imag = occupancy_data[d] * std::sin(phase);
-                if (apply_attenuation) {
-                    const double attenuation_factor = std::exp(atten * z_rel);
-                    domain_real *= attenuation_factor;
-                    domain_imag *= attenuation_factor;
-                }
-                amplitude_real += (
-                    domain_real * form_factor_real
-                    - domain_imag * form_factor_imag
-                );
-                amplitude_imag += (
-                    domain_real * form_factor_imag
-                    + domain_imag * form_factor_real
-                );
+            const bool vertical = x == 0. && y == 0.;
+            for (auto j = begin; j < end; ++j) {
+                const double ell = term.hkl[2 * points + j];
+                const double cycles = vertical ? z * ell :
+                    x * term.hkl[j] + y * term.hkl[points + j] + z * ell;
+                const double angle = two_pi * cycles;
+                out[j] += (term.weight * term.amplitude[j]) *
+                          complex128(std::cos(angle), std::sin(angle));
             }
         }
-        if (apply_bulk_lattice_sum) {
-            const double denominator_phase = -two_pi * ll;
-            const double lattice_factor = std::exp(-atten);
-            const double denominator_real = (
-                1.0 - lattice_factor * std::cos(denominator_phase)
-            );
-            const double denominator_imag = (
-                -lattice_factor * std::sin(denominator_phase)
-            );
-            const double denominator_norm = (
-                denominator_real * denominator_real
-                + denominator_imag * denominator_imag
-            );
-            const double divided_real = (
-                amplitude_real * denominator_real
-                + amplitude_imag * denominator_imag
-            ) / denominator_norm;
-            const double divided_imag = (
-                amplitude_imag * denominator_real
-                - amplitude_real * denominator_imag
-            ) / denominator_norm;
-            amplitude_real = divided_real;
-            amplitude_imag = divided_imag;
-        }
-        out[p] = complex128{amplitude_real, amplitude_imag};
     });
+    return result;
+}
+
+// Each worker keeps these arrays in L1 while streaming one atom/domain at a time.
+constexpr py::ssize_t kinematic_block = 256;
+struct alignas(64) KinematicBlock {
+    double h[kinematic_block], k[kinematic_block], l[kinematic_block];
+    double parallel2[kinematic_block], normal2[kinematic_block], q2[kinematic_block];
+    double real[kinematic_block], imag[kinematic_block], disorder[kinematic_block];
+};
+
+struct KinematicPosition {
+    double x, y, z, weight, attenuation;
+};
+struct KinematicAtom {
+    std::size_t species;
+    double dw_parallel, dw_normal, occupancy;
+};
+struct FactorBuffer {
+    std::shared_ptr<const std::vector<double>> cached;
+    const double *read = nullptr;
+    std::vector<double> pending;
+};
+
+template <bool surface>
+py::array_t<complex128>
+unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten,
+              bool apply_reference_transform, bool apply_bulk_lattice_sum, const Array2D &basis,
+              const Array2D &f_factors, const Array2D &ref_hkl_transform, const Array2D &b_mat,
+              const Array2D &r_mat, const Array2D &r_mat_inv, const Array3D &coherent_domain_matrix,
+              const Array1D &coherent_domain_occupancy) {
+    const Inputs inputs =
+        request_inputs(h, k, l, basis, f_factors, ref_hkl_transform, b_mat, r_mat, r_mat_inv,
+                       coherent_domain_matrix, coherent_domain_occupancy);
+    const auto points = h.size(), atom_count = basis.shape(0),
+               domains = coherent_domain_matrix.shape(0);
+    py::array_t<complex128> result(points);
+    auto *out = result.mutable_data();
+    const auto settings = kinematic_settings();
+    const auto policy = ctr_thread_policy(settings[0].cast<py::tuple>());
+    const auto tables = settings[1].cast<std::vector<std::shared_ptr<KinematicFactors>>>();
+    if (!points) {
+        return result;
+    }
+    const double *hh = h.data(), *kk = k.data(), *ll = l.data();
+    const double *ref = apply_reference_transform ? ref_hkl_transform.data() : nullptr;
+    const double *b = b_mat.data();
+    py::gil_scoped_release release;
+    const auto matrices = effective_domain_matrices(inputs);
+    std::vector<FactorRow> rows;
+    std::vector<KinematicAtom> atoms;
+    std::vector<KinematicPosition> positions;
+    for (py::ssize_t i = 0; i < atom_count; ++i) {
+        const auto species = register_species(rows, f_factors.data() + i * f_factors.shape(1));
+        const double *a = basis.data() + i * basis.shape(1);
+        atoms.push_back({species, a[4], a[5], a[6]});
+        for (py::ssize_t d = 0; d < domains; ++d) {
+            const auto &m = matrices[d].value;
+            const auto *v = coherent_domain_matrix.data() + 12 * d;
+            const double x = m[0][0] * a[1] + m[0][1] * a[2] + m[0][2] * a[3] + v[3];
+            const double y = m[1][0] * a[1] + m[1][1] * a[2] + m[1][2] * a[3] + v[7];
+            const double z = m[2][0] * a[1] + m[2][1] * a[2] + m[2][2] * a[3] + v[11];
+            positions.push_back({x, y, z, coherent_domain_occupancy.data()[d],
+                                 surface ? 1.0 : std::exp(atten * z)});
+        }
+    }
+    std::vector<py::ssize_t> order(atom_count);
+    std::iota(order.begin(), order.end(), 0);
+    if (surface && rows.size() > 1) {
+        std::stable_sort(order.begin(), order.end(),
+                         [&](auto a, auto b) { return atoms[a].species < atoms[b].species; });
+    }
+
+    std::vector<double> grid;
+    std::vector<FactorBuffer> factors(rows.size());
+    const auto ensure_grid = [&]() {
+        if (grid.empty()) {
+            grid = squared_grid(points, hh, kk, ll, ref, b);
+        }
+    };
+    for (const auto &table : tables) {
+        if (table->grid.size() != static_cast<std::size_t>(points)) {
+            continue;
+        }
+        if (!table->same_coordinates(points, hh, kk, ll, ref, b)) {
+            ensure_grid();
+            if (std::memcmp(grid.data(), table->grid.data(), grid.size() * sizeof(double))) {
+                continue;
+            }
+        }
+        for (std::size_t s = 0; s < rows.size(); ++s) {
+            for (std::size_t j = 0; !factors[s].read && j < table->rows.size(); ++j) {
+                if (std::memcmp(rows[s].data(), table->rows[j].data(), sizeof(FactorRow)) == 0) {
+                    factors[s].read = table->values[j].data();
+                }
+            }
+        }
+    }
+    const bool missing = std::any_of(factors.begin(), factors.end(),
+                                     [](const FactorBuffer &f) { return f.read == nullptr; });
+    const bool retain = missing && form_factor_cache().enabled();
+    for (std::size_t s = 0; s < rows.size(); ++s) {
+        auto &f = factors[s];
+        if (f.read || !retain) {
+            continue;
+        }
+        ensure_grid();
+        f.cached = form_factor_cache().find(grid, rows[s]);
+        if (f.cached) {
+            f.read = f.cached->data();
+        } else {
+            f.pending.resize(points);
+        }
+    }
+    constexpr double pi = 3.141592653589793238462643383279502884;
+    constexpr double two_pi = 2.0 * pi, dw_denominator = 16.0 * pi * pi;
+    const double lattice_factor = apply_bulk_lattice_sum ? std::exp(-atten) : 1.;
+    const bool need_scratch = missing && !retain;
+    const auto calculate = [&](py::ssize_t begin, py::ssize_t end) {
+        KinematicBlock block;
+        std::vector<double> scratch;
+        std::vector<const double *> local(rows.size());
+        const auto scratch_stride = std::min(kinematic_block, end - begin);
+        if (need_scratch) {
+            scratch.resize(rows.size() * scratch_stride);
+        }
+        for (auto first = begin; first < end; first += kinematic_block) {
+            const auto count = std::min(kinematic_block, end - first);
+            for (py::ssize_t j = 0; j < count; ++j) {
+                const auto p = first + j;
+                const auto q = reciprocal_point(hh[p], kk[p], ll[p], ref, b);
+                block.h[j] = q.h;
+                block.k[j] = q.k;
+                block.l[j] = q.l;
+                block.parallel2[j] = q.parallel2;
+                block.normal2[j] = q.normal2;
+                block.q2[j] = q.parallel2 + q.normal2;
+                block.real[j] = 0.;
+                block.imag[j] = 0.;
+            }
+            for (std::size_t s = 0; s < rows.size(); ++s) {
+                if (factors[s].read) {
+                    local[s] = factors[s].read + first;
+                } else {
+                    auto *dest = retain ? factors[s].pending.data() + first
+                                        : scratch.data() + s * scratch_stride;
+                    const double *q2 = retain ? grid.data() + first : block.q2;
+                    for (py::ssize_t j = 0; j < count; ++j) {
+                        dest[j] = real_form_factor(rows[s], q2[j]);
+                    }
+                    local[s] = dest;
+                }
+            }
+            for (auto i : order) {
+                const auto &atom = atoms[i];
+                const auto *ff = local[atom.species];
+                const double fi = rows[atom.species][12];
+                for (py::ssize_t j = 0; j < count; ++j) {
+                    block.disorder[j] = std::exp(-(atom.dw_parallel * block.parallel2[j] +
+                                                   atom.dw_normal * block.normal2[j]) /
+                                                 dw_denominator) *
+                                        atom.occupancy;
+                }
+                for (py::ssize_t d = 0; d < domains; ++d) {
+                    const auto &pos = positions[i * domains + d];
+                    for (py::ssize_t j = 0; j < count; ++j) {
+                        const double phase =
+                            two_pi * (block.h[j] * pos.x + block.k[j] * pos.y + block.l[j] * pos.z);
+                        double dr = pos.weight * std::cos(phase), di = pos.weight * std::sin(phase);
+                        const double dw = block.disorder[j];
+                        if constexpr (surface) {
+                            block.real[j] += dw * (dr * ff[j] - di * fi);
+                            block.imag[j] += dw * (dr * fi + di * ff[j]);
+                        } else {
+                            dr *= pos.attenuation;
+                            di *= pos.attenuation;
+                            const double fr = ff[j] * dw, fim = fi * dw;
+                            block.real[j] += dr * fr - di * fim;
+                            block.imag[j] += dr * fim + di * fr;
+                        }
+                    }
+                }
+            }
+            for (py::ssize_t j = 0; j < count; ++j) {
+                const double re = block.real[j], im = block.imag[j];
+                if (apply_bulk_lattice_sum) {
+                    const double phase = -two_pi * block.l[j];
+                    const double dr = 1.0 - lattice_factor * std::cos(phase);
+                    const double di = -lattice_factor * std::sin(phase);
+                    const double norm = dr * dr + di * di;
+                    out[first + j] = {(re * dr + im * di) / norm, (im * dr - re * di) / norm};
+                } else {
+                    out[first + j] = {re, im};
+                }
+            }
+        }
+    };
+    for_kinematic_ranges(points, atom_count, domains, policy, calculate);
+    for (std::size_t s = 0; s < rows.size(); ++s) {
+        if (!factors[s].pending.empty()) {
+            form_factor_cache().insert_or_get(grid, rows[s], std::move(factors[s].pending));
+        }
+    }
     return result;
 }
 
@@ -668,12 +871,11 @@ py::array_t<complex128> unitcell_F_uc_bulk(
     const Array1D &coherent_domain_occupancy,
     const double /* uc_area */
 ) {
-    return unitcell_core(
+    return unitcell_core<false>(
         h,
         k,
         l,
         atten,
-        true,
         true,
         false,
         basis,
@@ -702,13 +904,12 @@ py::array_t<complex128> unitcell_F_uc_bulk_direct(
     const Array1D &coherent_domain_occupancy,
     const double /* uc_area */
 ) {
-    return unitcell_core(
+    return unitcell_core<false>(
         h,
         k,
         l,
         atten,
         false,
-        true,
         false,
         basis,
         f_factors,
@@ -736,12 +937,11 @@ py::array_t<complex128> unitcell_F_bulk(
     const Array1D &coherent_domain_occupancy,
     const double /* uc_area */
 ) {
-    return unitcell_core(
+    return unitcell_core<false>(
         h,
         k,
         l,
         atten,
-        true,
         true,
         true,
         basis,
@@ -769,154 +969,9 @@ py::array_t<complex128> unitcell_F_uc(
     const Array1D &coherent_domain_occupancy,
     const double /* uc_area */
 ) {
-    const Inputs inputs = request_inputs(
-        h, k, l, basis, f_factors, ref_hkl_transform, b_mat, r_mat,
-        r_mat_inv, coherent_domain_matrix, coherent_domain_occupancy
-    );
-    const auto n_points = inputs.h.shape[0];
-    const auto n_atoms = inputs.basis.shape[0];
-    const auto n_domains = inputs.coherent_domain_matrix.shape[0];
-    auto result = py::array_t<complex128>(n_points);
-    auto *out = static_cast<complex128 *>(result.request().ptr);
-
-    const double *h_data = ptr(inputs.h);
-    const double *k_data = ptr(inputs.k);
-    const double *l_data = ptr(inputs.l);
-    const double *basis_data = ptr(inputs.basis);
-    const double *ff_data = ptr(inputs.f_factors);
-    const double *ref_data = ptr(inputs.ref_hkl_transform);
-    const double *b_data = ptr(inputs.b_mat);
-    const double *domain_data = ptr(inputs.coherent_domain_matrix);
-    const double *domain_occupancy = ptr(inputs.coherent_domain_occupancy);
-    const auto domain_matrices = effective_domain_matrices(inputs);
-
-    struct PointGeometry {
-        double h;
-        double k;
-        double l;
-        double q_para2;
-        double q_perp2;
-    };
-    struct AtomDomainGeometry {
-        double x;
-        double y;
-        double z;
-        double weight;
-    };
-    struct SpeciesGroup {
-        std::array<double, 13> row;
-        std::vector<py::ssize_t> atoms;
-    };
-
-    std::vector<PointGeometry> points(n_points);
-    std::vector<double> q2(n_points);
-    std::vector<AtomDomainGeometry> atom_domains(n_atoms * n_domains);
-    std::vector<SpeciesGroup> species;
-    species.reserve(n_atoms);
-    for (py::ssize_t i = 0; i < n_atoms; ++i) {
-        std::array<double, 13> row;
-        std::memcpy(row.data(), ff_data + i * inputs.f_factors.shape[1], sizeof(row));
-        auto group = species.end();
-        for (auto candidate = species.begin(); candidate != species.end(); ++candidate) {
-            if (std::memcmp(candidate->row.data(), row.data(), sizeof(row)) == 0) {
-                group = candidate;
-                break;
-            }
-        }
-        if (group == species.end()) {
-            species.push_back({row, {}});
-            group = std::prev(species.end());
-        }
-        group->atoms.push_back(i);
-    }
-
-    constexpr double pi = 3.141592653589793238462643383279502884;
-    constexpr double two_pi = 2.0 * pi;
-    constexpr double dw_denominator = 16.0 * pi * pi;
-    const int threads = resolve_ctr_threads();
-    py::gil_scoped_release release;
-
-    // These snapshots are deliberately made before hashing: exact numerical
-    // reuse is defined by the computed float64 Q^2 grid, not source h/k/l.
-    for (py::ssize_t p = 0; p < n_points; ++p) {
-        const double h_in = h_data[p];
-        const double k_in = k_data[p];
-        const double l_in = l_data[p];
-        const double hh = ref_data[0] * h_in + ref_data[1] * k_in + ref_data[2] * l_in;
-        const double kk = ref_data[3] * h_in + ref_data[4] * k_in + ref_data[5] * l_in;
-        const double ll = ref_data[6] * h_in + ref_data[7] * k_in + ref_data[8] * l_in;
-        const double qx = b_data[0] * hh + b_data[1] * kk + b_data[2] * ll;
-        const double qy = b_data[3] * hh + b_data[4] * kk + b_data[5] * ll;
-        const double qz = b_data[6] * hh + b_data[7] * kk + b_data[8] * ll;
-        points[p] = {hh, kk, ll, qx * qx + qy * qy, qz * qz};
-        q2[p] = points[p].q_para2 + points[p].q_perp2;
-    }
-    for (py::ssize_t i = 0; i < n_atoms; ++i) {
-        const double x = get2(basis_data, inputs.basis, i, 1);
-        const double y = get2(basis_data, inputs.basis, i, 2);
-        const double z = get2(basis_data, inputs.basis, i, 3);
-        for (py::ssize_t d = 0; d < n_domains; ++d) {
-            const Matrix3 &mat = domain_matrices[d];
-            atom_domains[i * n_domains + d] = {
-                mat.value[0][0] * x + mat.value[0][1] * y + mat.value[0][2] * z
-                    + get3(domain_data, inputs.coherent_domain_matrix, d, 0, 3),
-                mat.value[1][0] * x + mat.value[1][1] * y + mat.value[1][2] * z
-                    + get3(domain_data, inputs.coherent_domain_matrix, d, 1, 3),
-                mat.value[2][0] * x + mat.value[2][1] * y + mat.value[2][2] * z
-                    + get3(domain_data, inputs.coherent_domain_matrix, d, 2, 3),
-                domain_occupancy[d],
-            };
-        }
-    }
-
-    std::vector<std::shared_ptr<const std::vector<double>>> factors;
-    factors.reserve(species.size());
-    for (const auto &group : species) {
-        auto values = form_factor_cache().find(q2, group.row);
-        if (!values) {
-            std::vector<double> calculated(n_points);
-            for (py::ssize_t p = 0; p < n_points; ++p) {
-                double value = group.row[10] + group.row[11];
-                for (int term = 0; term < 5; ++term) {
-                    value += group.row[term] * std::exp(-group.row[term + 5] * q2[p]);
-                }
-                calculated[p] = value;
-            }
-            values = form_factor_cache().insert_or_get(q2, group.row, std::move(calculated));
-        }
-        factors.push_back(std::move(values));
-    }
-
-    for_kinematic_points(n_points, n_atoms, n_domains, threads, [&](py::ssize_t p) {
-        double amplitude_real = 0.0;
-        double amplitude_imag = 0.0;
-        for (std::size_t g = 0; g < species.size(); ++g) {
-            const double f_real = (*factors[g])[p];
-            const double f_imag = species[g].row[12];
-            for (const py::ssize_t i : species[g].atoms) {
-                const double disorder = std::exp(-(
-                    get2(basis_data, inputs.basis, i, 4) * points[p].q_para2
-                    + get2(basis_data, inputs.basis, i, 5) * points[p].q_perp2
-                ) / dw_denominator) * get2(basis_data, inputs.basis, i, 6);
-                for (py::ssize_t d = 0; d < n_domains; ++d) {
-                    const auto &atom = atom_domains[i * n_domains + d];
-                    const double phase = two_pi * (
-                        points[p].h * atom.x + points[p].k * atom.y + points[p].l * atom.z
-                    );
-                    const double domain_real = atom.weight * std::cos(phase);
-                    const double domain_imag = atom.weight * std::sin(phase);
-                    amplitude_real += disorder * (
-                        domain_real * f_real - domain_imag * f_imag
-                    );
-                    amplitude_imag += disorder * (
-                        domain_real * f_imag + domain_imag * f_real
-                    );
-                }
-            }
-        }
-        out[p] = complex128{amplitude_real, amplitude_imag};
-    });
-    return result;
+    return unitcell_core<true>(h, k, l, 0., true, false, basis, f_factors,
+        ref_hkl_transform, b_mat, r_mat, r_mat_inv,
+        coherent_domain_matrix, coherent_domain_occupancy);
 }
 
 py::array_t<complex128> unitcell_zdensity_g(
@@ -1052,32 +1107,36 @@ py::array_t<complex128> unitcell_zdensity_g(
         }
     }
 
+    const auto threads = resolve_ctr_threads();
+    const auto grain = 1 + 1023 / std::max<std::size_t>(1, atom_domains.size());
     py::gil_scoped_release release;
-    std::fill(out, out + n_z, complex128{0.0, 0.0});
-    for (const auto &entry : atom_domains) {
-        for (py::ssize_t p = 0; p < n_z; ++p) {
-            const double dz = z_data[p] - entry.center_z;
-            const double dz_squared = dz * dz;
-            const double core = std::exp(-0.5 * (
-                entry.delta_para_q + dz_squared / entry.delta_z2
-            ));
-            double atom_real = entry.base_real * core;
-            const double atom_imag = entry.base_imag * core;
-            for (int term = 0; term < 5; ++term) {
-                atom_real += entry.term_coefficients[term] * std::exp(
-                    -entry.exp_dpara_q[term]
-                    - dz_squared / (4.0 * entry.exp_dz[term])
-                );
+    for_ctr_profile_items(n_z, threads, grain, [&](auto begin, auto end) {
+        std::fill(out + begin, out + end, complex128{0.0, 0.0});
+        for (const auto &entry : atom_domains) {
+            for (py::ssize_t p = begin; p < end; ++p) {
+                const double dz = z_data[p] - entry.center_z;
+                const double dz_squared = dz * dz;
+                const double core = std::exp(-0.5 * (
+                    entry.delta_para_q + dz_squared / entry.delta_z2
+                ));
+                double atom_real = entry.base_real * core;
+                const double atom_imag = entry.base_imag * core;
+                for (int term = 0; term < 5; ++term) {
+                    atom_real += entry.term_coefficients[term] * std::exp(
+                        -entry.exp_dpara_q[term]
+                        - dz_squared / (4.0 * entry.exp_dz[term])
+                    );
+                }
+                out[p] += complex128{
+                    entry.phase_real * atom_real - entry.phase_imag * atom_imag,
+                    entry.phase_real * atom_imag + entry.phase_imag * atom_real,
+                };
             }
-            out[p] += complex128{
-                entry.phase_real * atom_real - entry.phase_imag * atom_imag,
-                entry.phase_real * atom_imag + entry.phase_imag * atom_real,
-            };
         }
-    }
-    for (py::ssize_t p = 0; p < n_z; ++p) {
-        out[p] /= uc_area;
-    }
+        for (py::ssize_t p = begin; p < end; ++p) {
+            out[p] /= uc_area;
+        }
+    });
     return result;
 }
 
@@ -1275,10 +1334,10 @@ template <typename SolveRange>
 void solve_optical_angles(py::ssize_t points, py::ssize_t media,
                           std::optional<int> requested_threads,
                           const SolveRange &solve_range) {
-    const int threads = resolve_ctr_threads(requested_threads);
+    const auto threads = resolve_ctr_threads(requested_threads);
     // Amortize thread launch over a few thousand angle-medium pairs.
     constexpr py::ssize_t min_layer_angles_per_thread = 2048;
-    const auto grain = threads == 0 ? 1 + (min_layer_angles_per_thread - 1) / media : 1;
+    const auto grain = threads.limit == 0 ? 1 + (min_layer_angles_per_thread - 1) / media : 1;
     py::gil_scoped_release release;
     for_ctr_points(points, threads, grain, solve_range);
 }
@@ -1565,30 +1624,100 @@ py::tuple sample_layered_electric_field(
     auto *E_data = static_cast<complex128 *>(E.request().ptr);
     auto *medium_data = static_cast<std::int64_t *>(medium_index.request().ptr);
 
+    const auto threads = resolve_ctr_threads();
     {
-    py::gil_scoped_release release;
-    for (py::ssize_t sample = 0; sample < z_info.shape[0]; ++sample) {
-        py::ssize_t medium = 0;
-        while (medium < media - 1 && z_data[sample] < interface_data[medium]) {
-            ++medium;
-        }
-        medium_data[sample] = medium;
-        const double depth = reference_data[medium] - z_data[sample];
-        for (py::ssize_t point = 0; point < points; ++point) {
-            const auto offset = medium * points + point;
-            const complex128 phase = std::exp(
-                complex128(0.0, 1.0) * kz_data[offset] * depth
-            );
-            E_data[sample * points + point] = plus_data[offset] * phase;
-            if (polarization == "p") {
-                E_data[sample * points + point] -= minus_data[offset] / phase;
-            } else {
-                E_data[sample * points + point] += minus_data[offset] / phase;
+        py::gil_scoped_release release;
+        // Splitting the flattened output also parallelizes many angles at a
+        // single depth. A zero-angle grid still returns its medium indices.
+        const auto stride = std::max<py::ssize_t>(1, points);
+        for_ctr_profile_items(z_info.shape[0] * stride, threads, 1024, [&](auto begin, auto end) {
+            while (begin < end) {
+                const auto sample = begin / stride;
+                const auto first = begin % stride;
+                const auto length = std::min(end - begin, stride - first);
+                py::ssize_t medium = 0;
+                while (medium < media - 1 && z_data[sample] < interface_data[medium]) {
+                    ++medium;
+                }
+                if (first == 0) medium_data[sample] = medium;
+                const double depth = reference_data[medium] - z_data[sample];
+                for (auto point = first; point < std::min(points, first + length); ++point) {
+                    const auto offset = medium * points + point;
+                    const complex128 phase = std::exp(
+                        complex128(0.0, 1.0) * kz_data[offset] * depth
+                    );
+                    E_data[sample * points + point] = plus_data[offset] * phase;
+                    if (polarization == "p") {
+                        E_data[sample * points + point] -= minus_data[offset] / phase;
+                    } else {
+                        E_data[sample * points + point] += minus_data[offset] / phase;
+                    }
+                }
+                begin += length;
             }
-        }
-    }
+        });
     }
     return py::make_tuple(E, medium_index);
+}
+
+complex128 forward_atom(const double *atom, const double *factors) {
+    double forward = factors[10];
+    for (int j = 0; j < 5; ++j) forward += factors[j];
+    return {atom[6] * (forward + factors[11]), atom[6] * factors[12]};
+}
+
+using OpticalAtomGroup = std::pair<Array2D, Array2D>;
+
+py::array_t<double> structural_optical_profile(
+    const std::vector<OpticalAtomGroup> &groups, const Array1D &origins,
+    const Array1D &widths, const Array1D &slopes, const Array1D &shifts,
+    const Array1D &occupancies, double c, double height, double scale_over_volume,
+    bool thickness
+) {
+    const auto layers = static_cast<py::ssize_t>(groups.size());
+    const auto domains = slopes.size();
+    if (origins.ndim() != 1 || widths.ndim() != 1 || slopes.ndim() != 1 ||
+        shifts.ndim() != 1 || occupancies.ndim() != 1 || origins.size() != layers ||
+        widths.size() != layers || shifts.size() != domains || occupancies.size() != domains)
+        throw std::invalid_argument("Optical plane and domain arrays have incompatible dimensions");
+    for (const auto &[atoms, factors] : groups) {
+        if (atoms.ndim() != 2 || atoms.shape(1) < 7 || factors.ndim() != 2 ||
+            atoms.shape(0) != factors.shape(0) || factors.shape(1) < 13)
+            throw std::invalid_argument("Optical plane atom arrays are inconsistent");
+    }
+    for (py::ssize_t d = 0; d < domains; ++d) {
+        if (!std::isfinite(slopes.data()[d]) || slopes.data()[d] == 0.0)
+            throw std::invalid_argument("Coherent-domain transforms must preserve a finite, "
+                                        "nonzero surface-normal layer thickness.");
+    }
+    const py::ssize_t columns = thickness ? 4 : 3;
+    py::array_t<double> result({layers * domains, columns});
+    auto *out = result.mutable_data();
+    const auto threads = resolve_ctr_threads();
+    py::gil_scoped_release release;
+    std::vector<complex128> densities(layers);
+    for_ctr_profile_items(layers, threads, 16, [&](auto begin, auto end) {
+        for (auto i = begin; i < end; ++i) {
+            const auto &[atoms, factors] = groups[i];
+            complex128 sum{};
+            for (py::ssize_t a = 0; a < atoms.shape(0); ++a)
+                sum += forward_atom(atoms.data(a, 0), factors.data(a, 0));
+            densities[i] = sum * (scale_over_volume / widths.data()[i]);
+        }
+    });
+    for_ctr_profile_items(layers * domains, threads, 256, [&](auto begin, auto end) {
+        for (auto row = begin; row < end; ++row) {
+            const auto plane = row / domains, d = row % domains;
+            const double slope = slopes.data()[d], stretch = std::abs(slope);
+            const auto density = densities[plane] * occupancies.data()[d] / stretch;
+            auto *values = out + row * columns;
+            values[0] = (slope * origins.data()[plane] + shifts.data()[d]) * c;
+            values[1] = density.real();
+            values[2] = density.imag();
+            if (thickness) values[3] = height * widths.data()[plane] * stretch;
+        }
+    });
+    return result;
 }
 
 py::array_t<double> homogeneous_bulk_optical_constants(
@@ -1612,37 +1741,48 @@ py::array_t<double> homogeneous_bulk_optical_constants(
     auto *out = static_cast<double *>(result.request().ptr);
     const auto *basis_data = static_cast<const double *>(basis_info.ptr);
     const auto *factor_data = static_cast<const double *>(factors_info.ptr);
-    double real_sum = 0.0;
-    double imaginary_sum = 0.0;
+    const auto threads = resolve_ctr_threads();
+    const auto atoms = basis_info.shape[0];
+    complex128 sum{};
     {
-    py::gil_scoped_release release;
-    for (py::ssize_t atom = 0; atom < basis_info.shape[0]; ++atom) {
-        double forward = get2(factor_data, factors_info, atom, 10);
-        for (int term = 0; term < 5; ++term) {
-            forward += get2(factor_data, factors_info, atom, term);
+        py::gil_scoped_release release;
+        const auto contribution = [&](auto atom) {
+            return forward_atom(basis_data + atom * basis_info.shape[1],
+                                factor_data + atom * factors_info.shape[1]);
+        };
+        if (threads.limit == 1 || atoms < 2 || (!threads.force && atoms < 2048)) {
+            for (py::ssize_t i = 0; i < atoms; ++i) sum += contribution(i);
+        } else {
+            // Retain atom-order summation across all thread counts.
+            std::vector<complex128> terms(atoms);
+            for_ctr_profile_items(atoms, threads, 1024, [&](auto begin, auto end) {
+                for (auto i = begin; i < end; ++i) terms[i] = contribution(i);
+            });
+            sum = std::accumulate(terms.begin(), terms.end(), complex128{});
         }
-        const double occupancy = get2(basis_data, basis_info, atom, 6);
-        real_sum += occupancy * (
-            forward + get2(factor_data, factors_info, atom, 11)
-        );
-        imaginary_sum += occupancy * get2(
-            factor_data, factors_info, atom, 12
-        );
     }
-    }
-    out[0] = scale_over_volume * real_sum;
-    out[1] = scale_over_volume * imaginary_sum;
+    out[0] = scale_over_volume * sum.real();
+    out[1] = scale_over_volume * sum.imag();
     return result;
 }
 
 #include "CTRdwba_cpp.hpp"
 
 PYBIND11_MODULE(_CTRcalc_cpp, module) {
+    py::class_<CTRWorkerTeam, std::shared_ptr<CTRWorkerTeam>>(module, "_CTRWorkerTeam")
+        .def(py::init(&CTRWorkerTeam::create))
+        .def_property_readonly("in_current_process", &CTRWorkerTeam::in_current_process)
+        .def_property_readonly("helper_count", &CTRWorkerTeam::helper_count);
+    module.def("_sum_motif_placements", &sum_motif_placements);
+    py::class_<KinematicFactors, std::shared_ptr<KinematicFactors>>(module, "_KinematicFactors");
+    module.def("_prepare_kinematic_factors", &prepare_kinematic_factors);
     module.def("_kinematic_point_schedule", [](py::ssize_t points, py::ssize_t atoms,
                                                py::ssize_t domains) {
         if (points < 0 || atoms < 0 || domains < 0)
             throw std::invalid_argument("kinematic dimensions must be nonnegative");
-        return kinematic_point_schedule(points, atoms, domains, resolve_ctr_threads());
+        const auto settings = kinematic_settings();
+        const auto policy = ctr_thread_policy(settings[0].cast<py::tuple>());
+        return kinematic_point_schedule(points, atoms, domains, policy.limit, policy.force);
     }, "Return the native worker and tile counts for a kinematic calculation.");
     module.doc() = "CPU C++ acceleration kernels for CTR calculations.";
     module.def("unitcell_F_uc_bulk", &unitcell_F_uc_bulk);
@@ -1666,6 +1806,7 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
                py::arg("alpha"), py::arg("polarization"), py::arg("threads") = py::none(),
                py::arg("slab_skip_rtol") = 0.0);
     module.def("sample_layered_electric_field", &sample_layered_electric_field);
+    module.def("_structural_optical_profile", &structural_optical_profile);
     module.def(
         "homogeneous_bulk_optical_constants",
         &homogeneous_bulk_optical_constants

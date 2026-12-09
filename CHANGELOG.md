@@ -31,8 +31,11 @@ Other user-visible changes:
   `with ctr_threads(n):` to set a limit for one fit. Use
   `set_default_ctr_threads(n)` or `ORGUI_CTR_THREADS` for a process default.
   A limit of 0 requests automatic thread selection.
-  Kinematic kernels limit parallel work on short scans and distribute
-  blocks of points dynamically on long scans.
+  The context reuses native workers across kinematic, DWBA, XRR and optical
+  profile calculations. Kinematic workers process contiguous ranges in
+  blocks of up to 256 points. Bulk and finite cells share cached form factors.
+  Use `cell.prepare_form_factors(h, k, l)` before a fit and pass the table
+  to `CTRuc.use_prepared_form_factors(table)` for read-only reuse.
   Wet-film fits support sharp and smooth liquid references and account for
   displaced water during growth. For local incidence in absorbing media, the
   field solver now selects the inward propagating substrate wave even when

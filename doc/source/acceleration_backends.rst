@@ -94,3 +94,53 @@ the optional Numba backend can be loaded, use:
 Calling ``CTRuc.ctr_numba_accel_available()`` imports the optional Numba CTR
 module when it has not already been probed. ``CTRuc.set_accel_backend("numba")``
 raises ``ValueError`` if the optional Numba backend cannot be imported.
+
+Native threads for XRR, DWBA and kinematic structure factors
+------------------------------------------------------------
+
+The C++ solvers for XRR, DWBA and kinematic structure factors share a
+per-call thread limit. The default is one thread (serial). A positive limit
+includes the calling thread. Use zero for automatic thread selection.
+
+To set the default for programs launched from a shell, set
+``ORGUI_CTR_THREADS`` before starting Python or orGUI. For example, in Bash:
+
+.. code-block:: bash
+
+   export ORGUI_CTR_THREADS=4
+
+In Python, the process-wide setter overrides the environment variable.
+Use the context manager to override either default for one calculation or fit:
+
+.. code-block:: python
+
+   from orgui.datautils.xrayutils import ctr_threads, set_default_ctr_threads
+
+   set_default_ctr_threads(2)
+   with ctr_threads(8):
+       residuals = fit.weighted_residues(fit.get_parameters())
+
+   # The limit is 2 again. Clear it to use the environment default.
+   set_default_ctr_threads(None)
+
+For kinematic structure factors and cached motif placements, the default
+scheduler can use fewer workers when a scan has few atom–domain contributions.
+To distribute a scan over eight workers even for a small calculation:
+
+.. code-block:: python
+
+   with ctr_threads(8, force=True):
+       amplitude = crystal.F(h, k, l)
+
+For repeated evaluations, wrap the entire fit in one ``ctr_threads`` context.
+Its first parallel kernel starts the helpers it needs. Later kinematic, DWBA,
+XRR and optical-profile kernels reuse them. Nested limits share the team on
+the same calling thread. Concurrent Python callers have independent teams.
+Helpers sleep between calls. Exiting the outer context releases its team
+when no copied context still owns it.
+
+Eight includes the caller and up to seven helpers. The hardware thread count
+and the number of independent HKL points, angles, depths or profile rows cap
+the team size. With ``force=True``, each participating thread takes one
+contiguous range even for a short scan. Python model assembly and sequential
+slab recursion for an individual angle remain outside the parallel ranges.
