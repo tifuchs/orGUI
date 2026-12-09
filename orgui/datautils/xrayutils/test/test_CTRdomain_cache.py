@@ -58,8 +58,13 @@ def test_provider_coordinates_modes_and_cache_scope(monkeypatch):
         assert isinstance(context, DomainContext)
         assert context.cache_domains and domain_id == context.domain_id
         assert bulk_attenuation == (0. if self.name == "substrate" else None)
-        np.testing.assert_allclose(context.coordinates,
-                                   coords if self.name == "substrate" else transformed)
+        if self.name == "substrate":
+            np.testing.assert_array_equal(context.coordinates, coords)
+        else:
+            # Solving before or after applying HKL rounds differently near zero.
+            # These order-one coordinates need only a few float64 eps in r.l.u.
+            np.testing.assert_allclose(context.coordinates, transformed,
+                                       rtol=0, atol=1e-15)
         calls[(self.name, domain_id)] += 1
         contexts.append(context)
 

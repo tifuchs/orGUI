@@ -16,8 +16,8 @@ from .test_CTRwet_orientation_dwba import _wet_flat, _wet_wrapper
 
 
 def _example(kind):
-    root = Path(__file__).resolve().parents[4]
-    return SXRDCrystal.fromFile(root / f"examples/CTR/RuO2_TiO2_water_{kind}.xtal")
+    testdata = Path(__file__).with_name("testdata")
+    return SXRDCrystal.fromFile(testdata / f"RuO2_TiO2_water_{kind}.xtal")
 
 
 @pytest.mark.parametrize("wet", [False, True])

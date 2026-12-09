@@ -47,9 +47,9 @@ def height_model(policy):
 
 
 def finite_ruo2(reference="erf"):
-    root = Path(__file__).resolve().parents[4]
+    testdata = Path(__file__).with_name("testdata")
     source = SXRDCrystal.fromFile(
-        root / "examples/CTR/RuO2_TiO2_finite_film_water.xtal"
+        testdata / "RuO2_TiO2_finite_film_water.xtal"
     )
     surface = source["RuO2surface"]
     assert isinstance(surface.boundary, FiniteFilmBoundary)
