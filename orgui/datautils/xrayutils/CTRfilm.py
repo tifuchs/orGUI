@@ -49,7 +49,7 @@ from .CTRoptics import combine_profiles, _without_empty_bookkeeping
 from .CTRcrystallinity import CrystallinityProfile, _bound_cell
 
 from .CTRuc import UnitCell, WaterModel, ctr_accel_enabled
-from ._CTRfit_cache import _fingerprint, _fit_cache
+from ._CTRfit_cache import _fit_cache, _native_material_grid
 from .CTRdistributions import (
     DEFAULT_MOMENT_TOLERANCE,
     DEFAULT_TAIL_PROBABILITY,
@@ -72,12 +72,18 @@ def _material_factor(owner, cells, h, k, ell, compute):
     if cache is not None:
         cells = tuple(cells)
         if cells and all(type(c) is UnitCell and c._fit_cacheable() for c in cells):
-            states = tuple(cell._fit_atomic_state(*cell._scattering_domains(),
-                                                  cell._coherent_basis())
-                           for cell in cells)
-            key = (type(owner), compute, owner.uc_area, states, _fingerprint(h, k, ell))
-            return cache.evaluate(key, compute, owner, cells, h, k, ell)
+            states = getattr(owner, "_prepared_fit_states", None)
+            if states is None:
+                states = _material_states(cells)
+            with _native_material_grid(h, k, ell) as grid:
+                key = (type(owner), compute, owner.uc_area, states, grid)
+                return cache.evaluate(key, compute, owner, cells, h, k, ell)
     return compute(owner, cells, h, k, ell)
+
+
+def _material_states(cells):
+    return tuple(cell._fit_atomic_state(*cell._scattering_domains(),
+                                        cell._coherent_basis()) for cell in cells)
 
 
 def _layer_sum(owner, cells, h, k, ell):

@@ -7,7 +7,7 @@ Amplitudes and optical profiles use native unit-cell and crystal evaluators.
 """
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -20,10 +20,11 @@ from .CTRdistributions import (
     SkellamProfile,
 )
 from .CTRfilm import (
-    EpitaxyInterface, Film, RoughSurface, _FrozenMaterial, _motif_population,
+    EpitaxyInterface, Film, RoughSurface, _FrozenMaterial, _material_states,
+    _motif_population,
 )
 from .CTRuc import UnitCell, WaterModel, _ctr_accel_module
-from ._CTRfit_cache import _fit_cache
+from ._CTRfit_cache import _fit_cache, _rod_preparations
 
 
 def _numpy_motif_placements(placements):
@@ -169,6 +170,25 @@ def _conditional_height_plan(crystal, surface):
             cache[key] = plan
         return plan
     return plan._with_placement(crystal)
+
+
+def _bounded_kinematic(crystal, h, k, ell):
+    """Reuse a native material snapshot for the same domain on subsequent rods."""
+    request = crystal._inc_eval_cache
+    prepared = (_rod_preparations(crystal) if request is None
+                else request.get("finite_rod_preparations"))
+    selection = crystal._inc_selection
+    if prepared is not None and selection in prepared:
+        plan, average = prepared[selection]
+        # Bulk and trace bookkeeping belong to this rod's domain reduction.
+        average._inc_eval_cache = request
+        return plan._source_components(average.evaluate_kinematic(h, k, ell))
+    plan = crystal._surface_state_plan()
+    if (prepared is None or type(crystal) is not SXRDCrystal
+            or type(plan) is not _SurfaceStatePlan
+            or "_surface_state_plan" in crystal.__dict__):
+        return plan._evaluate_kinematic(h, k, ell)
+    return plan._evaluate_kinematic(h, k, ell, prepared=prepared)
 
 
 class _SurfaceStatePlan:
@@ -526,17 +546,17 @@ class _SurfaceStatePlan:
                 return False
         return True
 
-    def _extra_records(self, height):
+    def _growth_record(self, index):
+        surface = self.surface
+        geometry = surface._layer_domain_geometry(index)
+        matrix = surface._with_below_translation(geometry.film_matrix, geometry.film_uc)
+        return _MaterialRecord(self.top_film.name, "growth", geometry.film_uc,
+                               matrix, _motif_population(self.top_film.unitcell),
+                               0., 0., ("growth", index))
+
+    def _termination_records(self, height):
         surface = self.surface
         film_population = _motif_population(self.top_film.unitcell)
-        records = []
-        for index in range(max(0, height)):
-            geometry = surface._layer_domain_geometry(index)
-            matrix = surface._with_below_translation(
-                geometry.film_matrix, geometry.film_uc)
-            records.append(_MaterialRecord(
-                self.top_film.name, "growth", geometry.film_uc, matrix, film_population,
-                0., 0., ("growth", index)))
         depth = max(len(c.crystallinity_layers)
                     for c in surface.termination_cells.values())
         if (self.exposure_policy == "native_or_unreconstructed"
@@ -548,11 +568,14 @@ class _SurfaceStatePlan:
                 ("termination_reference", geometry.reference_uc,
                  geometry.reference_matrix, -film_population),
             ):
-                records.append(_MaterialRecord(
+                yield _MaterialRecord(
                     self.top_film.name, role, cell,
                     surface._with_below_translation(matrix, cell), weight,
-                    0., 0., (role, height)))
-        return records
+                    0., 0., (role, height))
+
+    def _extra_records(self, height):
+        return [*(self._growth_record(i) for i in range(max(0, height))),
+                *self._termination_records(height)]
 
     def _placed_water(self, height, placements=None):
         """Place the continuous ambient at the exposed front in Angstrom."""
@@ -856,6 +879,32 @@ class _SurfaceStatePlan:
         crystal = self._crystal(records, water=self._placed_water(height))
         return _SurfaceHeightState(index, float(height), exposed, inventory, crystal)
 
+    def _weighted_kinematic_records(self, indices, probabilities):
+        """Weight each nested layer by the probability that it survives."""
+        yield from self._protected
+        heights = np.asarray(indices, dtype=int)
+        mass = np.asarray(probabilities)
+        active = np.flatnonzero(mass)
+        active = active[np.argsort(heights[active])]
+        heights, mass = heights[active], mass[active]
+        if not len(heights):
+            return
+        # Sum from the high end directly to retain very small positive tails.
+        tail = np.r_[np.cumsum(mass[::-1])[::-1], 0.]
+        for record, rank in zip(self._scattering_records, self._scattering_ranks):
+            # The retained prefix must include zero-based layer rank.
+            threshold = rank + 1 - len(self._intervals)
+            weight = tail[np.searchsorted(heights, threshold)]
+            if weight:
+                yield replace(record, weight=record.weight * weight)
+        for layer in range(heights[-1]):
+            record = self._growth_record(layer)
+            weight = tail[np.searchsorted(heights, layer, side="right")]
+            yield replace(record, weight=record.weight * weight)
+        for height, probability in zip(heights, mass):
+            for record in self._termination_records(int(height)):
+                yield replace(record, weight=record.weight * probability)
+
     def averaged_crystal(self, indices, probabilities, *, combine_placements=False):
         """Build the probability-weighted crystal for the selected heights.
 
@@ -866,19 +915,19 @@ class _SurfaceStatePlan:
         # Protected material is independent of the surface distribution. Keep
         # its original coordinates and weights once, including signed interface
         # references; only removable populations carry state probabilities.
-        records = list(self._protected)
-        for index, probability in zip(indices, probabilities):
-            if probability == 0:
-                continue
-            keep = len(self._intervals) + min(int(index), 0)
-            selected = [*(r for r, k in zip(self._scattering_records,
-                                             self._scattering_ranks) if k < keep),
-                        *self._extra_records(int(index))]
-            records.extend(_MaterialRecord(
-                r.owner, r.role, r.cell, r.matrix, r.weight*probability,
-                r.lower_A, r.upper_A, r.interval, r.optical_bookkeeping,
-                r.optical_anchor_shift)
-                           for r in selected)
+        if combine_placements:
+            records = self._weighted_kinematic_records(indices, probabilities)
+        else:
+            records = list(self._protected)
+            for index, probability in zip(indices, probabilities):
+                if probability == 0:
+                    continue
+                keep = len(self._intervals) + min(int(index), 0)
+                selected = [*(r for r, k in zip(self._scattering_records,
+                                                 self._scattering_ranks) if k < keep),
+                            *self._extra_records(int(index))]
+                records.extend(replace(r, weight=r.weight * probability)
+                               for r in selected)
         water = None
         if self.surface.water is not None:
             heights = np.array([self._front_height(int(i)) for i in indices])
@@ -896,7 +945,7 @@ class _SurfaceStatePlan:
         _, indices, probabilities, _ = self._snapshot()
         return self.averaged_crystal(indices, probabilities)
 
-    def _evaluate_kinematic(self, h, k, ell):
+    def _evaluate_kinematic(self, h, k, ell, *, prepared=None):
         _, indices, probabilities, _ = self._snapshot()
         average = self.averaged_crystal(indices, probabilities, combine_placements=True)
         # Only averaged material must commute with probability weighting.
@@ -907,6 +956,16 @@ class _SurfaceStatePlan:
         water = self.surface.water
         if (_native_linear_cells(cells) and (water is None or
                 (type(water) is WaterModel and "F_uc" not in water.__dict__))):
+            if prepared is not None and self._can_batch_native_material(average):
+                # These cells belong exclusively to the detached rod-loop snapshot.
+                for component in average.uc_surface_list:
+                    if type(component) is _KinematicMaterial:
+                        for cell in component.cells:
+                            cell._prepared_fit_basis = cell._fit_basis_key(
+                                cell._coherent_basis())
+                        component._prepared_fit_states = _material_states(
+                            component.cells)
+                prepared[self.source._inc_selection] = self, average
             return self._source_components(average.evaluate_kinematic(h, k, ell))
         # Unknown evaluators need not commute with probability averaging.
         # Keep their complete-state behavior and component decomposition.
@@ -925,6 +984,22 @@ class _SurfaceStatePlan:
             KinematicComponentAmplitude(index, name, value)
             for index, (name, value) in enumerate(components.items())), total)
         return self._source_components(result)
+
+    def _can_batch_native_material(self, average):
+        from ._CTRdomains import _walk_sources
+        from .CTRfilm import PoissonSurface, SkellamSurface
+
+        for _, owner in _walk_sources(self.source):
+            if type(owner) is UnitCell:
+                if not owner._fit_cacheable():
+                    return False
+            elif (type(owner) not in (PoissonSurface, SkellamSurface, Film,
+                                      EpitaxyInterface, WaterModel)
+                  or "F_uc" in owner.__dict__):
+                return False
+        # Composite overlayers can carry custom generated layer evaluators.
+        return all(type(c) in (_KinematicMaterial, UnitCell, WaterModel)
+                   for c in average.uc_surface_list)
 
     def _source_components(self, result):
         """Attribute the ambient contribution to its owner on the public crystal."""

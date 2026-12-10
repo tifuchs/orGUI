@@ -13,6 +13,29 @@ from ._CTRthreads import ctr_threads, get_ctr_threads
 
 
 _fit_cache = ContextVar("orgui_ctr_fit_cache", default=None)
+_rod_batch = ContextVar("orgui_ctr_rod_batch", default=None)
+_material_grid = ContextVar("orgui_ctr_material_grid", default=None)
+
+
+@contextmanager
+def _kinematic_rod_batch(model):
+    """Share detached preparations only during one fixed-parameter rod loop."""
+    # A user-supplied forward evaluator can update the model between rods.
+    if (_fit_cache.get() is None
+            or {"F", "F2", "evaluate_kinematic"}.intersection(
+                getattr(model, "__dict__", {}))):
+        yield
+        return
+    token = _rod_batch.set((model, {}))
+    try:
+        yield
+    finally:
+        _rod_batch.reset(token)
+
+
+def _rod_preparations(model):
+    batch = _rod_batch.get()
+    return batch[1] if batch is not None and batch[0] is model else None
 
 
 def _fingerprint(*values):
@@ -23,6 +46,24 @@ def _fingerprint(*values):
         digest.update(repr((array.dtype.str, array.shape)).encode("ascii"))
         digest.update(np.ascontiguousarray(array).view(np.uint8))
     return digest.digest()
+
+
+def _grid_fingerprint(h, k, ell):
+    grid = _material_grid.get()
+    if grid is not None and h is grid[0] and k is grid[1] and ell is grid[2]:
+        return grid[3]
+    return _fingerprint(h, k, ell)
+
+
+@contextmanager
+def _native_material_grid(h, k, ell):
+    """Share one HKL signature inside a synchronous native component sum."""
+    signature = _grid_fingerprint(h, k, ell)
+    token = _material_grid.set((h, k, ell, signature))
+    try:
+        yield signature
+    finally:
+        _material_grid.reset(token)
 
 
 class _AmplitudeCache:

@@ -781,6 +781,7 @@ class _IncCrystal:
     def _reduce_domains(self, h, k, l, *, domain_id, cache_domains, trace, evaluate):  # noqa: E741
         from .CTRincoherent import KinematicIncoherentContext
         from ._CTRdomain_cache import _OccurrenceAmplitudes
+        from ._CTRfit_cache import _rod_preparations
 
         result = None
         cache = {} if cache_domains else None
@@ -788,6 +789,11 @@ class _IncCrystal:
         reuse_geometry = cache_domains and self._can_reuse_placement_geometry(
             plan, evaluate
         )
+        if (reuse_geometry and trace is None
+                and evaluate is self._coherent_inc_intensity):
+            preparations = _rod_preparations(self)
+            if preparations is not None:
+                cache["finite_rod_preparations"] = preparations
         resolved = None
         transforms = {}
         try:

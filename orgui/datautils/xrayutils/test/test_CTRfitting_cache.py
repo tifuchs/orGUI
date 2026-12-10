@@ -13,6 +13,90 @@ from .test_CTRdissolution import _crystal, _hkl
 from .test_CTRsurface_overlayers import _cap, _capped
 
 
+@pytest.mark.parametrize("domains", [1, 2])
+def test_fit_prepares_finite_material_once_per_domain_and_trial(monkeypatch, domains):
+    from ..CTRfilm import FiniteFilmBoundary
+    from ..CTRopt import CTROptimizer
+    from ..CTRplotutil import CTR, CTRCollection
+    from .._CTRsurface_states import _SurfaceStatePlan
+
+    crystal = _crystal(width=40, interface=True)
+    surface = crystal["surface"]
+    surface.boundary = FiniteFilmBoundary()
+    surface.basis[:] = surface.basis_0[:] = [1., 2., 1., -.5]
+    surface.addFitParameter("k_up", name="growth", limits=(0., 4.))
+    if domains == 2:
+        placements = [np.column_stack((np.eye(3), [dx, 0., 0.])) for dx in (0., .17)]
+        crystal.set_component_inc_domains(
+            ["interface", "film", "surface"], placements, [.65, .35], names=["a", "b"])
+    ell = np.linspace(.21, 1.43, 5)
+    rods = [CTR(hk, ell, np.ones(5), np.ones(5)) for hk in [(1, 0), (.5, .5), (0, 1)]]
+    fit = CTROptimizer(crystal, CTRCollection(rods), scale_policy={"F": "fixed"})
+    fit.prepareFit()
+    trials = [1., 1.3]
+    references = [fit.flat_prediction([rate]).copy() for rate in trials]
+    assert not np.allclose(*references)
+    preparations = []
+    original = _SurfaceStatePlan.averaged_crystal
+
+    def _count(plan, *args, **kwargs):
+        preparations.append(plan.source._inc_selection)
+        return original(plan, *args, **kwargs)
+
+    monkeypatch.setattr(_SurfaceStatePlan, "averaged_crystal", _count)
+    with ctr_fitting(1):
+        for rate, expected in zip(trials, references):
+            preparations.clear()
+            np.testing.assert_allclose(fit.flat_prediction([rate]), expected,
+                                       rtol=2e-12, atol=1e-10)
+            assert len(preparations) == len(set(preparations)) == domains
+
+
+def test_survival_weights_match_expanded_complex_amplitudes(monkeypatch):
+    from ..CTRfilm import FiniteFilmBoundary
+
+    crystal = _crystal(width=40, interface=True)
+    crystal["surface"].boundary = FiniteFilmBoundary()
+    plan = crystal._surface_state_plan()
+    heights = [4, -2, 1, 1, 3, -1]
+    masses = [1e-15, .25, .14, .21, 0., .4 - 1e-15]
+    grid = (.75, -.25, np.array([.17, .76, 1.31]))
+    expected = plan.averaged_crystal(heights, masses).evaluate_kinematic(*grid)
+    with patch.object(plan, "_growth_record", wraps=plan._growth_record) as growth:
+        average = plan.averaged_crystal(heights, masses, combine_placements=True)
+        assert [call.args[0] for call in growth.call_args_list] == list(range(4))
+    result = average.evaluate_kinematic(*grid)
+    for got, want in zip(result.components, expected.components, strict=True):
+        assert got.name == want.name
+        np.testing.assert_allclose(got.amplitude, want.amplitude,
+                                   rtol=2e-12, atol=1e-10)
+
+
+def test_fit_respects_structure_changes_inside_custom_rod_evaluator(monkeypatch):
+    from ..CTRfilm import FiniteFilmBoundary
+    from ..CTRopt import CTROptimizer
+    from ..CTRplotutil import CTR, CTRCollection
+
+    crystal = _crystal()
+    crystal["surface"].boundary = FiniteFilmBoundary()
+    crystal["surface"].basis[:] = [1., 1., .4, 0.]
+    original = crystal.F2
+
+    def _per_rod(h, k, ell):
+        crystal["surface"].basis[1] = 1. + h[0]
+        return original(h, k, ell)
+
+    monkeypatch.setattr(crystal, "F2", _per_rod)
+    ell = np.array([.21, .53, .76])
+    rods = [CTR((h, 0), ell, np.ones(3), np.ones(3)) for h in (0., 1.)]
+    fit = CTROptimizer(crystal, CTRCollection(rods), scale_policy={"F": "fixed"})
+    fit.prepareFit()
+    expected = fit.flat_prediction().copy()
+    with ctr_fitting(1):
+        np.testing.assert_allclose(fit.flat_prediction(), expected,
+                                   rtol=2e-12, atol=1e-10)
+
+
 def test_reuses_only_unchanged_components_across_rods(monkeypatch):
     crystal = _crystal(width=40, interface=True)
     rods = [_hkl(), (.5, -.5, np.linspace(.31, 1.37, 6))]

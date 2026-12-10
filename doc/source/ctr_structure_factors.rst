@@ -22,7 +22,9 @@ scattering factors, lattice transforms and placements for each component.
 A change in an underlying film can therefore invalidate a surface that
 moves with it. Changing only an outer population reuses the intrinsic
 amplitudes. Native translated motifs can also be reused when the height
-distribution changes.
+distribution changes. For a native finite surface, the optimizer prepares the
+probability-weighted material once per eligible placement domain and reuses it
+on all rods in the same parameter trial.
 
 .. code-block:: python
 

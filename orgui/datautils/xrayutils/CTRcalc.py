@@ -895,8 +895,8 @@ class SXRDCrystal(_IncCrystal):
                 harray, karray, Larray
             )
         if self._has_height_boundary():
-            result = self._surface_state_plan()._evaluate_kinematic(
-                harray, karray, Larray)
+            from ._CTRsurface_states import _bounded_kinematic
+            result = _bounded_kinematic(self, harray, karray, Larray)
             amplitudes = {c.name: c.amplitude for c in result.components}
             components = tuple(KinematicComponentAmplitude(
                 index, c.name, amplitudes.get(c.name, np.zeros_like(result.bulk)))

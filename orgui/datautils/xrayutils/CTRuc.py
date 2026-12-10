@@ -74,7 +74,7 @@ from .CTRstacking import (
     resolve_upper_start,
 )
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
-from ._CTRfit_cache import _fingerprint, _fit_cache
+from ._CTRfit_cache import _fingerprint, _fit_cache, _grid_fingerprint
 from ._CTRthreads import use_prepared_form_factors as use_prepared_form_factors
 from .._accel_backend import (
     ACCEL_BACKEND_ENV_VAR as _ACCEL_BACKEND_ENV_VAR,  # noqa: F401
@@ -368,7 +368,8 @@ def _cache_atomic_factor(compute):
         cache = _fit_cache.get()
         if cache is None or not cell._fit_cacheable():
             return compute(cell, *args)
-        key = (compute, _fingerprint(h, k, ell, *extra), cell.stacking_translation,
+        key = (compute, _grid_fingerprint(h, k, ell),
+               _fingerprint(*extra) if extra else (), cell.stacking_translation,
                cell._fit_atomic_state(matrices, weights, selected))
         return cache.evaluate(key, compute, cell, *args)
     return evaluate
@@ -3856,10 +3857,15 @@ class UnitCell(Lattice, DomainParticipant):
                                          "F_uc_bulk_direct")))
 
     def _fit_atomic_state(self, matrices, weights, selected):
+        basis_key = getattr(self, "_prepared_fit_basis", None)
+        if basis_key is None:
+            basis_key = self._fit_basis_key(selected)
+        return CTR_ACCEL_BACKEND, basis_key, _fingerprint(matrices, weights)
+
+    def _fit_basis_key(self, selected):
         basis, factors, _, order = selected
-        return (CTR_ACCEL_BACKEND, _fingerprint(
-            basis, factors, order, self.refHKLTransform, self.B_mat, self.R_mat,
-            self.R_mat_inv, matrices, weights, self.uc_area))
+        return _fingerprint(basis, factors, order, self.refHKLTransform,
+                            self.B_mat, self.R_mat, self.R_mat_inv, self.uc_area)
 
     def F_uc_bulk(self, h, k, l, atten=0):  # noqa: E741
         """Return one attenuated bulk unit-cell amplitude in electrons.

@@ -121,8 +121,37 @@ Single-thread runs of the 0104 objective on the same 10 rods gave:
 The changed-parameter objectives agreed within 3e-11 absolute at an
 objective of about 24,820. These times include optimizer setup work within
 each objective, materialization, placement and resolution. The cache retains
-scattering amplitudes across calls. Each objective still constructs the
-finite material plans and averaged crystals.
+scattering amplitudes across calls.
+
+### Finite material preparation across rods
+
+Within a kinematic optimizer trial, each eligible placement domain now
+prepares its finite material once for all rods. Existing layers are weighted
+by the probability of surviving dissolution, and a growth layer at index
+`j` has weight `P(height > j)`. Termination and signed reference records
+retain their individual height probabilities. Each detached material also
+reuses its atomic-basis fingerprint across rods.
+
+The 0104 benchmark below compares commit `425c258` and the cross-rod
+implementation on the same ten rods and four domains, using one native
+thread. Warm times are medians of three successive small changes to `k_up`.
+Other regression tests were running on the machine during the comparison.
+
+| Per objective | Component cache at `425c258` | With cross-rod preparation |
+|---|---:|---:|
+| Finite material plans and averaged crystals | 40 each | 4 each |
+| First cached call | 10.83 s | 8.94 s |
+| Warm call, changed `k_up` | 6.44 s | 1.60 s |
+| Warm native finite-cell and bulk sums | 0 | 0 |
+
+The largest absolute change in objective value over all four comparisons
+was below 3.7e-12 at an objective of about 24,820.
+
+In a separate profiled warm trial, 640 native translation-phase sums took
+0.66 s out of 2.45 s. Reusing phase arrays for the same translations and
+local HKL would allow a height-rate trial to update only the weights.
+Deep copying took 0.47 s across the objective. The placement-only domain
+reducer still copies the source crystal and reapplies stacking on each rod.
 
 ## Reproduction
 

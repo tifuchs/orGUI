@@ -42,6 +42,7 @@ from .. import util
 from .CTRcalc import SXRDCrystal
 from .CTRincoherent import IncoherentModel
 from .CTRopticalfit import OpticalProfileModel
+from ._CTRfit_cache import _kinematic_rod_batch
 from . import CTRplotutil, CTRresolution
 
 @dataclass(frozen=True)
@@ -815,6 +816,10 @@ class CTROptimizer:
         if self.resolution is None:
             self._resolution_calculated_ctrs = None
             return
+        with _kinematic_rod_batch(self.model):
+            self._calculate_resolution_rods()
+
+    def _calculate_resolution_rods(self):
         if self._uses_pointwise_resolution():
             self._resolution_calculated_ctrs = self._pointwise_predictions()
             return
@@ -1174,10 +1179,11 @@ class CTROptimizer:
                     for index, ctr in enumerate(self.CTRs)
                 ]
         else:
-            predictions = [
-                self._calculated_value(ctr, index)
-                for index, ctr in enumerate(self.CTRs)
-            ]
+            with _kinematic_rod_batch(self.model):
+                predictions = [
+                    self._calculated_value(ctr, index)
+                    for index, ctr in enumerate(self.CTRs)
+                ]
         calculations = []
         for ctr, prediction in zip(self.CTRs, predictions):
             angle_correction = self._angle_correction(ctr)
