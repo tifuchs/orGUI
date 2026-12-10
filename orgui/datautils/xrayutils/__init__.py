@@ -33,6 +33,7 @@ __all__ = [
     "set_default_slab_size",
     "slab_skipping",
     "ctr_threads",
+    "ctr_fitting",
     "get_ctr_threads",
     "set_default_ctr_threads",
     "CTRcalc",
@@ -51,6 +52,7 @@ import importlib
 from warnings import warn
 
 from ._CTRslabs import get_default_slab_size, set_default_slab_size, slab_skipping
+from ._CTRfit_cache import ctr_fitting
 from ._CTRthreads import ctr_threads, get_ctr_threads, set_default_ctr_threads
 
 deprecated_names = {"id31_tools_5": "id31_tools"}

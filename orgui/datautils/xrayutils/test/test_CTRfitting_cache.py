@@ -1,0 +1,175 @@
+"""Fit-scoped reuse and invalidation of complex kinematic amplitudes."""
+
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from .. import CTRfilm, ctr_fitting, ctr_threads, get_ctr_threads
+from ..CTRdistributions import RecenteredSkellamProfile
+from ..CTRfilm import SkellamSurface
+from .._CTRnative import _CTRcalc_cpp
+from .test_CTRdissolution import _crystal, _hkl
+from .test_CTRsurface_overlayers import _cap, _capped
+
+
+def test_reuses_only_unchanged_components_across_rods(monkeypatch):
+    crystal = _crystal(width=40, interface=True)
+    rods = [_hkl(), (.5, -.5, np.linspace(.31, 1.37, 6))]
+    before = [crystal.evaluate_kinematic(*rod) for rod in rods]
+    trial = (1., .3, .2, .1)
+    crystal["surface"].basis[:] = trial
+    expected = [crystal.evaluate_kinematic(*rod) for rod in rods]
+    assert not np.allclose(before[0].total, expected[0].total)
+    crystal["surface"].basis[:] = 0.
+    seen = []
+    original = CTRfilm._layer_sum
+    interface_sum = CTRfilm.EpitaxyInterface._sum_interface
+
+    def _count(owner, *args):
+        seen.append(owner.name)
+        return original(owner, *args)
+
+    def _count_interface(owner, *args):
+        seen.append(owner.name)
+        return interface_sum(owner, *args)
+
+    monkeypatch.setattr(CTRfilm, "_layer_sum", _count)
+    monkeypatch.setattr(CTRfilm.EpitaxyInterface, "_sum_interface", _count_interface)
+    with ctr_fitting():
+        for rod in rods:
+            crystal.evaluate_kinematic(*rod)
+        assert seen.count("film") == len(rods)
+        assert seen.count("interface") == len(rods)
+        seen.clear()
+        crystal["surface"].basis[:] = trial
+        for rod, reference in zip(rods, expected):
+            result = crystal.evaluate_kinematic(*rod)
+            np.testing.assert_array_equal(result.total, reference.total)
+            for a, b in zip(result.components, reference.components):
+                np.testing.assert_array_equal(a.amplitude, b.amplitude)
+        assert seen == ["surface"] * len(rods)
+        seen.clear()
+        for rod in rods:
+            crystal.F2(*rod)
+        assert not seen
+
+
+@pytest.mark.skipif(_CTRcalc_cpp is None, reason="counts native atom sums")
+def test_fit_reweights_translated_motifs_without_new_atom_sums(monkeypatch):
+    from .. import CTRuc
+    from ..CTRfilm import FiniteFilmBoundary
+
+    monkeypatch.setattr(CTRuc, "CTR_ACCEL_BACKEND", "cpp")
+    crystal = _crystal(width=40, interface=True)
+    crystal["surface"].boundary = FiniteFilmBoundary()
+    crystal["surface"].basis[:] = [1., 2., 1., -.5]
+    reference = crystal.F(*_hkl())
+    crystal["surface"].basis[1] -= .001
+    with ctr_fitting(1):
+        crystal.F(*_hkl())
+        crystal["surface"].basis[1] += .001
+        with patch.object(_CTRcalc_cpp, "unitcell_F_uc",
+                          side_effect=AssertionError("unexpected motif sum")), \
+             patch.object(_CTRcalc_cpp, "unitcell_F_bulk",
+                          side_effect=AssertionError("unexpected bulk sum")):
+            np.testing.assert_allclose(crystal.F(*_hkl()), reference,
+                                       rtol=2e-12, atol=1e-10)
+
+
+@pytest.mark.parametrize("field", ["basis", "grid", "factors", "placement",
+                                   "reference", "attenuation", "crystallinity"])
+def test_cell_cache_tracks_live_inputs_and_protects_return_values(field):
+    cell = _crystal().uc_bulk
+    h, k, ell = _hkl()
+    with ctr_fitting():
+        last = cell.F_bulk(h, k, ell, .01)
+        first = last.copy()
+        last[:] = np.nan
+        np.testing.assert_array_equal(cell.F_bulk(h, k, ell, .01), first)
+        atten = .01
+        if field == "basis":
+            cell.basis[0, 1] += .23
+        elif field == "grid":
+            ell[:] += .017
+        elif field == "factors":
+            cell.f[0, 11] += 1.3
+        elif field == "placement":
+            cell.coherentDomainMatrix[0][0, 3] += .05
+        elif field == "reference":
+            cell.refHKLTransform[2, 2] *= 1.01
+        elif field == "attenuation":
+            atten = .02
+        else:
+            cell.crystallinity = .83
+        second = cell.F_bulk(h, k, ell, atten)
+    np.testing.assert_array_equal(second, cell.F_bulk(h, k, ell, atten))
+    assert not np.allclose(first, second)
+
+
+def test_water_cache_tracks_density_and_terrace_placements(monkeypatch):
+    water = _cap("water")
+    water.setEnergy(10000)
+    coords = (0., 0., np.array([.23, .51]))
+    with ctr_fitting():
+        first = water.F_uc(*coords)
+        with monkeypatch.context() as guard:
+            guard.setattr(water, "_water_amplitude", lambda *args: pytest.fail("miss"))
+            np.testing.assert_array_equal(water.F_uc(*coords), first)
+        water.pw *= .9
+        water._placements = (np.array([0., 3.]), np.array([.2, .8]))
+        second = water.F_uc(*coords)
+        water._placements[1][:] = [.4, .6]
+        third = water.F_uc(*coords)
+    np.testing.assert_array_equal(third, water.F_uc(*coords))
+    assert not np.allclose(first, second)
+    assert not np.allclose(second, third)
+
+
+def test_cache_follows_mean_height_of_unchanged_water_cap():
+    crystal = _capped(SkellamSurface, RecenteredSkellamProfile(offset=-1.2), "water")
+    coords = (0., 0., np.array([.2, .47]))
+    with ctr_fitting():
+        before = crystal.evaluate_kinematic(*coords)
+        crystal["surface"].basis[-1] -= .7
+        after = crystal.evaluate_kinematic(*coords)
+    ref = crystal.evaluate_kinematic(*coords)
+    water = after.components[-1].amplitude
+    assert not np.allclose(before.components[-1].amplitude, water)
+    np.testing.assert_allclose(water, ref.components[-1].amplitude)
+    np.testing.assert_allclose(after.total, ref.total)
+
+
+def test_instance_callback_in_a_film_stays_live(monkeypatch):
+    film = _crystal()["film"]
+    cell = film.layer_ucs[0]
+    original = cell.F_uc
+    weight = 1.
+    monkeypatch.setattr(cell, "F_uc", lambda *coords: weight * original(*coords))
+    with ctr_fitting():
+        first = film.F_uc(*_hkl())
+        weight = .6
+        second = film.F_uc(*_hkl())
+    np.testing.assert_array_equal(second, film.F_uc(*_hkl()))
+    assert not np.allclose(first, second)
+
+
+def test_nested_context_budget_and_exception_restore():
+    from .._CTRfit_cache import _fit_cache
+
+    cell = _crystal().uc_bulk
+    size = _hkl()[0].size * np.dtype(complex).itemsize
+    with ctr_threads(3), ctr_fitting(max_cache_bytes=size):
+        parent = _fit_cache.get()
+        assert get_ctr_threads() == 3
+        cell.F_uc(*_hkl())
+        cell.F_uc(*_hkl()[:2], _hkl()[2] + .01)
+        assert parent.size == size and len(parent.entries) == 1
+        with pytest.raises(RuntimeError):
+            with ctr_fitting(1, max_cache_bytes=None):
+                assert get_ctr_threads() == 1 and _fit_cache.get() is not parent
+                raise RuntimeError
+        assert get_ctr_threads() == 3 and _fit_cache.get() is parent
+        with ctr_fitting(max_cache_bytes=0):
+            assert _fit_cache.get() is None
+    assert _fit_cache.get() is None

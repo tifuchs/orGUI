@@ -37,6 +37,7 @@ import warnings
 import random
 import math
 import copy
+from functools import wraps
 from ._CTRdomains import DomainParticipant, _attach_local_rows, _local_domain_rows
 import dataclasses
 from scipy.ndimage import gaussian_filter1d
@@ -73,6 +74,7 @@ from .CTRstacking import (
     resolve_upper_start,
 )
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
+from ._CTRfit_cache import _fingerprint, _fit_cache
 from ._CTRthreads import use_prepared_form_factors as use_prepared_form_factors
 from .._accel_backend import (
     ACCEL_BACKEND_ENV_VAR as _ACCEL_BACKEND_ENV_VAR,  # noqa: F401
@@ -358,6 +360,20 @@ def _coherent_domain_arrays(coherent_domain_matrix, coherent_domain_occupancy):
     return matrix, occupancy
 
 
+def _cache_atomic_factor(compute):
+    """Memoize a native atom sum at its resolved basis, domains and HKL."""
+    @wraps(compute)
+    def evaluate(cell, h, k, ell, matrices, weights, selected, *extra):
+        args = (h, k, ell, matrices, weights, selected, *extra)
+        cache = _fit_cache.get()
+        if cache is None or not cell._fit_cacheable():
+            return compute(cell, *args)
+        key = (compute, _fingerprint(h, k, ell, *extra), cell.stacking_translation,
+               cell._fit_atomic_state(matrices, weights, selected))
+        return cache.evaluate(key, compute, cell, *args)
+    return evaluate
+
+
 class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
     """Step or layered water with independent optical-reference selection.
 
@@ -610,6 +626,23 @@ class WaterModel(Lattice, LinearFitFunctions, DomainParticipant):
         Coordinates are reference-cell r.l.u.; q is transformed to Cartesian
         inverse Angstrom. Only the specular Fourier component is nonzero.
         """
+        cache = _fit_cache.get()
+        if cache is not None and type(self) is WaterModel:
+            key = ("water", _fingerprint(h, k, l), self._fit_water_state())
+            return cache.evaluate(key, self._water_amplitude, h, k, l)
+        return self._water_amplitude(h, k, l)
+
+    def _fit_water_state(self):
+        motif = self._inc_motif
+        placements = getattr(self, "_placements", None)
+        return (self.type, tuple(self._settings().items()),
+                _fingerprint(self.basis, getattr(self, "f", ()), self.B_mat,
+                             self.refHKLTransform, self.R_mat, self.uc_area,
+                             self.volume, self.pw, self.pos_absolute),
+                None if motif is None else _fingerprint(*motif),
+                None if placements is None else _fingerprint(*placements))
+
+    def _water_amplitude(self, h, k, l):  # noqa: E741
         from ._CTRwater import _fourier
 
         h, k, l = np.broadcast_arrays(h, k, l)  # noqa: E741
@@ -3814,6 +3847,20 @@ class UnitCell(Lattice, DomainParticipant):
                 occupancies.append(scale * weight)
         return results, occupancies
 
+    def _fit_cacheable(self):
+        # External callbacks can change their result without changing any array.
+        return (type(self) is UnitCell and not self._special_formfactors_present
+                and not (UnitCell.special_formfactors.keys() & self.names)
+                and not any(name in self.__dict__
+                            for name in ("F_uc", "F_bulk", "F_uc_bulk",
+                                         "F_uc_bulk_direct")))
+
+    def _fit_atomic_state(self, matrices, weights, selected):
+        basis, factors, _, order = selected
+        return (CTR_ACCEL_BACKEND, _fingerprint(
+            basis, factors, order, self.refHKLTransform, self.B_mat, self.R_mat,
+            self.R_mat_inv, matrices, weights, self.uc_area))
+
     def F_uc_bulk(self, h, k, l, atten=0):  # noqa: E741
         """Return one attenuated bulk unit-cell amplitude in electrons.
 
@@ -3831,8 +3878,12 @@ class UnitCell(Lattice, DomainParticipant):
             Complex structure-factor amplitude in electrons.
         :rtype: numpy.ndarray
         """
-        matrices, occupancies = self._scattering_domains()
-        basis, formf, names, crystallinity = self._coherent_basis()
+        return self._sum_bulk_cell(h, k, l, *self._scattering_domains(),
+                                   self._coherent_basis(), atten)
+
+    @_cache_atomic_factor
+    def _sum_bulk_cell(self, h, k, l, matrices, occupancies, selected, atten):  # noqa: E741
+        basis, formf, names, crystallinity = selected
         if ctr_accel_enabled():
             h, k, l = _ensure_contiguous(h, k, l, testOnly=False, astype=np.float64)  # noqa: E741
             accel = _ctr_accel_module()
@@ -3910,8 +3961,13 @@ class UnitCell(Lattice, DomainParticipant):
             Complex structure-factor amplitude in electrons.
         :rtype: numpy.ndarray
         """
-        matrices, occupancies = self._scattering_domains()
-        basis, formf, names, crystallinity = self._coherent_basis()
+        return self._sum_direct_bulk_cell(h, k, l, *self._scattering_domains(),
+                                          self._coherent_basis(), atten)
+
+    @_cache_atomic_factor
+    def _sum_direct_bulk_cell(self, h, k, l, matrices, occupancies,  # noqa: E741
+                              selected, atten):
+        basis, formf, names, crystallinity = selected
         F = np.zeros(h.size, dtype=np.complex128)
         f = np.zeros(h.size, dtype=np.complex128)
         hkl = np.vstack((h, k, l))
@@ -3960,7 +4016,16 @@ class UnitCell(Lattice, DomainParticipant):
         :rtype: numpy.ndarray
         """
         matrices, occupancies = self._scattering_domains()
-        basis, formf, names, crystallinity = self._coherent_basis()
+        return self._F_uc_domains(h, k, l, matrices, occupancies)
+
+    def _F_uc_domains(self, h, k, l, matrices, occupancies):  # noqa: E741
+        """Sum the selected basis for already-composed scattering domains."""
+        return self._sum_finite_cell(h, k, l, matrices, occupancies,
+                                     self._coherent_basis())
+
+    @_cache_atomic_factor
+    def _sum_finite_cell(self, h, k, l, matrices, occupancies, selected):  # noqa: E741
+        basis, formf, names, crystallinity = selected
         if ctr_accel_enabled() and not self._special_formfactors_present:
             h, k, l = _ensure_contiguous(h, k, l, testOnly=False, astype=np.float64)  # noqa: E741
             accel = _ctr_accel_module()
@@ -4046,8 +4111,12 @@ class UnitCell(Lattice, DomainParticipant):
             Complex bulk amplitude in electrons per lateral bulk cell.
         :rtype: numpy.ndarray
         """
-        matrices, occupancies = self._scattering_domains()
-        basis, formf, names, crystallinity = self._coherent_basis()
+        return self._sum_bulk(h, k, l, *self._scattering_domains(),
+                              self._coherent_basis(), atten)
+
+    @_cache_atomic_factor
+    def _sum_bulk(self, h, k, l, matrices, occupancies, selected, atten):  # noqa: E741
+        basis, formf, names, crystallinity = selected
         if crystallinity == 0.0:
             return np.zeros(np.asarray(h).size, dtype=np.complex128)
         # The reciprocal transform maps reference r.l.u. to bulk r.l.u.;

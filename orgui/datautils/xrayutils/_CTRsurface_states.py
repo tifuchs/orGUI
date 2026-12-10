@@ -23,6 +23,7 @@ from .CTRfilm import (
     EpitaxyInterface, Film, RoughSurface, _FrozenMaterial, _motif_population,
 )
 from .CTRuc import UnitCell, WaterModel, _ctr_accel_module
+from ._CTRfit_cache import _fit_cache
 
 
 def _numpy_motif_placements(placements):
@@ -34,6 +35,57 @@ def _numpy_motif_placements(placements):
             amplitude = amplitude * np.exp(2j * np.pi * (shift @ coordinates))
         total = total + amplitude
     return total
+
+
+def _sum_motif_placements(placements):
+    """Sum weighted translated amplitudes with the configured CTR backend."""
+    kernel = getattr(_ctr_accel_module(), "_sum_motif_placements",
+                     _numpy_motif_placements)
+    return kernel(placements)
+
+
+class _KinematicMaterial(_FrozenMaterial):
+    """Average translated placements after the outer domain has selected HKL."""
+
+    @staticmethod
+    def _cell_amplitude(cell, h, k, ell):
+        # Compose nested motif selections before separating the Cartesian
+        # linear part from its translation in fractional cell coordinates.
+        matrices, weights = cell._scattering_domains()
+        groups = {}
+        for matrix, weight in zip(matrices, weights):
+            if weight != 0.:
+                linear = tuple(matrix[:, :3].flat)
+                groups.setdefault(linear, []).append((matrix, weight))
+        if not groups:
+            return np.zeros(h.size, dtype=np.complex128)
+
+        single_matrices, single_weights = [], []
+        placements = []
+        local_hkl = None
+        fitting = _fit_cache.get() is not None
+        for group in groups.values():
+            matrix, weight = group[0]
+            # In a fit even a single placement can move or change weight
+            # between trials while the atom sum at this strain stays fixed.
+            if len(group) == 1 and not fitting:
+                single_matrices.append(matrix)
+                single_weights.append(weight)
+                continue
+            if local_hkl is None:
+                local_hkl = cell.refHKLTransform @ np.vstack((h, k, ell))
+            motif = matrix.copy()
+            motif[:, 3] = 0.
+            amplitude = cell._F_uc_domains(h, k, ell, [motif], [1.])
+            placements.extend((w, amplitude, m[:, 3], local_hkl) for m, w in group)
+
+        # Distinct strain transforms can still share one native kernel call.
+        total = 0.
+        if single_matrices:
+            total = cell._F_uc_domains(h, k, ell, single_matrices, single_weights)
+        if placements:
+            total = total + _sum_motif_placements(placements)
+        return total
 
 
 @dataclass(frozen=True)
@@ -554,8 +606,11 @@ class _SurfaceStatePlan:
             if getattr(cell, "_optical_anchor_shift", None) is not None:
                 cell._optical_anchor_shift.append(record.optical_anchor_shift)
         source = self.source
-        cells = [_FrozenMaterial(parts, name, source.reference_area)
-                 for name, parts in components.items()]
+        cells = []
+        for name, parts in components.items():
+            reuse = combine_placements and _native_linear_cells(parts)
+            material = _KinematicMaterial if reuse else _FrozenMaterial
+            cells.append(material(parts, name, source.reference_area))
         if water is not None:
             cells.append(water)
         count = len(cells)
@@ -736,8 +791,6 @@ class _SurfaceStatePlan:
         coordinates = {}
         motifs = {}
         trace = self.source._inc_trace
-        sum_placements = getattr(_ctr_accel_module(), "_sum_motif_placements",
-                                 _numpy_motif_placements)
 
         def evaluate(records):
             placements = []
@@ -768,7 +821,7 @@ class _SurfaceStatePlan:
                         coordinates[key, i] = template.refHKLTransform @ frame
                     placements.append((record.weight, motifs[cache_key], shift,
                                        coordinates[key, i]))
-            return sum_placements(placements) if placements else 0.
+            return _sum_motif_placements(placements) if placements else 0.
 
         return evaluate
 
@@ -806,8 +859,9 @@ class _SurfaceStatePlan:
     def averaged_crystal(self, indices, probabilities, *, combine_placements=False):
         """Build the probability-weighted crystal for the selected heights.
 
-        Kinematic callers may combine identical motif placements. Optical
-        callers retain individual domains and their bookkeeping metadata.
+        Kinematic callers may combine identical placements and reuse a native
+        motif amplitude across translations. Optical callers retain individual
+        domains and their bookkeeping metadata.
         """
         # Protected material is independent of the surface distribution. Keep
         # its original coordinates and weights once, including signed interface

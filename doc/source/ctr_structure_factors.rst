@@ -15,6 +15,32 @@ hardware thread count. The context reuses helpers across kernel calls.
 With ``force=True``, each participating thread takes one contiguous range.
 See :ref:`ctr-native-threads` for process and environment settings.
 
+For repeated kinematic objectives, wrap the fit loop in ``ctr_fitting``.
+It caches complex bulk, film, interface, surface and water structure factors
+at each evaluated HKL grid. The cache compares the realized atomic basis,
+scattering factors, lattice transforms and placements for each component.
+A change in an underlying film can therefore invalidate a surface that
+moves with it. Changing only an outer population reuses the intrinsic
+amplitudes. Native translated motifs can also be reused when the height
+distribution changes.
+
+.. code-block:: python
+
+   from orgui.datautils.xrayutils import ctr_fitting
+   from scipy.optimize import least_squares
+
+   optimizer.prepareFit()
+   with ctr_fitting(threads=4):
+       result = least_squares(optimizer.weighted_residues,
+                              optimizer.get_parameters(), bounds=optimizer.get_bounds())
+
+The optional thread limit follows ``ctr_threads``. The default cache retains
+up to 256 MiB of amplitude arrays and evicts the least recently used entries.
+Set ``max_cache_bytes=None`` to keep all entries for the fit or give a byte
+limit for a larger set of rods. A fresh context starts with an empty cache.
+Custom scattering callbacks are evaluated live. DWBA and XRR continue to use
+their optical preparation and field caches.
+
 The native bulk and finite-cell kernels share the process form-factor cache.
 For repeated fits, Python can also prepare and retain an immutable table
 before the first evaluation:

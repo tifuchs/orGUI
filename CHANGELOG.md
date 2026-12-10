@@ -52,6 +52,10 @@ Other user-visible changes:
 - CTR models can name incoherent unit-cell and water motifs, link orientations
   across placed components, and fit their crystal-wide populations. Kinematic
   surface-height calculations expose complete amplitudes at signed heights.
+  Kinematic fits with finite film boundaries now reuse each atomic motif
+  across translated height placements that share the same linear transform.
+  Wrap repeated kinematic objectives in `ctr_fitting(threads=4)` to reuse
+  unchanged component amplitudes across rods and fitting iterations.
   Fits can link material lattice lengths and use measurement-specific resolution
   widths while retaining one fitted scale per rod.
 - DWBA can mix named orientations that preserve the surface normal at fixed

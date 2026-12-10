@@ -49,6 +49,7 @@ from .CTRoptics import combine_profiles, _without_empty_bookkeeping
 from .CTRcrystallinity import CrystallinityProfile, _bound_cell
 
 from .CTRuc import UnitCell, WaterModel, ctr_accel_enabled
+from ._CTRfit_cache import _fingerprint, _fit_cache
 from .CTRdistributions import (
     DEFAULT_MOMENT_TOLERANCE,
     DEFAULT_TAIL_PROBABILITY,
@@ -63,6 +64,27 @@ from .CTRstacking import (
     LayerTransition,
     resolve_upper_start,
 )
+
+
+def _material_factor(owner, cells, h, k, ell, compute):
+    """Reuse the sum of the resolved scattering cells of one placed component."""
+    cache = _fit_cache.get()
+    if cache is not None:
+        cells = tuple(cells)
+        if cells and all(type(c) is UnitCell and c._fit_cacheable() for c in cells):
+            states = tuple(cell._fit_atomic_state(*cell._scattering_domains(),
+                                                  cell._coherent_basis())
+                           for cell in cells)
+            key = (type(owner), compute, owner.uc_area, states, _fingerprint(h, k, ell))
+            return cache.evaluate(key, compute, owner, cells, h, k, ell)
+    return compute(owner, cells, h, k, ell)
+
+
+def _layer_sum(owner, cells, h, k, ell):
+    amplitude = np.zeros_like(ell, dtype=np.complex128)
+    for cell in cells:
+        amplitude += cell.F_uc(h, k, ell)
+    return amplitude
 
 
 def _cyclic_layer_order(layer_ids, below_layer):
@@ -1845,14 +1867,19 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
             self.createInterfaceCells()
         if ctr_accel_enabled():
             h, k, l = _ensure_contiguous(h, k, l, testOnly=False, astype=np.float64)  # noqa: E741
-        F = np.zeros_like(l, dtype=np.complex128)
+        return _material_factor(self, self._interface_scattering_cells(), h, k, l,
+                                EpitaxyInterface._sum_interface)
+
+    def _interface_scattering_cells(self):
         for uc_t, uc_b in zip(self.top_layers, self.bottom_layers):
-            for cell in self._scattering_cells(uc_t, "top"):
-                F += self.uc_area * cell.F_uc(h, k, l) / cell.uc_area
-            for cell in self._scattering_cells(uc_b, "bottom"):
-                F += self.uc_area * cell.F_uc(h, k, l) / cell.uc_area
-        for layer in self._reference_layers:
-            F += self.uc_area * layer.F_uc(h, k, l) / layer.uc_area
+            yield from self._scattering_cells(uc_t, "top")
+            yield from self._scattering_cells(uc_b, "bottom")
+        yield from self._reference_layers
+
+    def _sum_interface(self, cells, h, k, ell):
+        F = np.zeros_like(ell, dtype=np.complex128)
+        for cell in cells:
+            F += self.uc_area * cell.F_uc(h, k, ell) / cell.uc_area
         return F
 
     def zDensity_G(self, z, h, k):
@@ -2500,11 +2527,8 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
             self.createLayers()
         if ctr_accel_enabled():
             h, k, l = _ensure_contiguous(h, k, l, testOnly=False, astype=np.float64)  # noqa: E741
-        F = np.zeros_like(l, dtype=np.complex128)
-        for uc in self.layer_ucs:
-            for cell in self._scattering_cells(uc):
-                F += cell.F_uc(h, k, l)
-        return F
+        cells = (cell for uc in self.layer_ucs for cell in self._scattering_cells(uc))
+        return _material_factor(self, cells, h, k, l, _layer_sum)
 
     def zDensity_G(self, z, h, k):
         if np.any(self._basis_created != self.basis) or self._repeat_state_changed():
@@ -4036,21 +4060,21 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             self.createLayers()
         if ctr_accel_enabled():
             h, k, l = _ensure_contiguous(h, k, l, testOnly=False, astype=np.float64)  # noqa: E741
-        F = np.zeros_like(l, dtype=np.complex128)
-        for surface_uc, film_uc in zip(self.layer_ucs, self.film_layer_ucs):
-            if surface_uc.coherentDomainMatrix:
-                for cell in self._scattering_cells(surface_uc, "surface"):
-                    F += cell.F_uc(h, k, l)
-            if film_uc.coherentDomainMatrix:
-                for cell in self._scattering_cells(film_uc, "film"):
-                    F += cell.F_uc(h, k, l)
-        for film_uc in self._film_termination_ucs.values():
-            if film_uc.coherentDomainMatrix:
-                for cell in self._scattering_cells(film_uc, "film"):
-                    F += cell.F_uc(h, k, l)
+        F = _material_factor(self, self._surface_scattering_cells(), h, k, l,
+                             _layer_sum)
         if self.water is not None:
             F += self._sync_water().F_uc(h, k, l) * self.uc_area / self.water.uc_area
         return F
+
+    def _surface_scattering_cells(self):
+        for surface_uc, film_uc in zip(self.layer_ucs, self.film_layer_ucs):
+            if surface_uc.coherentDomainMatrix:
+                yield from self._scattering_cells(surface_uc, "surface")
+            if film_uc.coherentDomainMatrix:
+                yield from self._scattering_cells(film_uc, "film")
+        for film_uc in self._film_termination_ucs.values():
+            if film_uc.coherentDomainMatrix:
+                yield from self._scattering_cells(film_uc, "film")
 
     def zDensity_G(self, z, h, k):
         if self._has_finite_boundary():
@@ -4500,8 +4524,15 @@ class _FrozenMaterial:
 
     def F_uc(self, h, k, l):  # noqa: E741
         """Return native cell amplitudes per this component's lateral area."""
-        return sum(self.uc_area/cell.uc_area*cell.F_uc(h, k, l)
-                   for cell in self.cells)
+        return _material_factor(self, self.cells, h, k, l, _FrozenMaterial._sum_cells)
+
+    def _sum_cells(self, cells, h, k, ell):
+        return sum(self.uc_area/cell.uc_area*self._cell_amplitude(cell, h, k, ell)
+                   for cell in cells)
+
+    @staticmethod
+    def _cell_amplitude(cell, h, k, ell):
+        return cell.F_uc(h, k, ell)
 
     def zDensity_G(self, z, h, k):
         """Return the native physical density of the retained cells."""

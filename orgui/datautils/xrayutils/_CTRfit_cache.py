@@ -1,0 +1,81 @@
+"""Fit-scoped storage for kinematic amplitudes at exact numerical inputs."""
+
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from hashlib import sha256
+from operator import index
+from threading import Lock
+
+import numpy as np
+
+from ._CTRthreads import ctr_threads, get_ctr_threads
+
+
+_fit_cache = ContextVar("orgui_ctr_fit_cache", default=None)
+
+
+def _fingerprint(*values):
+    """Hash ordered numeric arrays, including their original shape and dtype."""
+    digest = sha256()
+    for value in values:
+        array = np.asarray(value)
+        digest.update(repr((array.dtype.str, array.shape)).encode("ascii"))
+        digest.update(np.ascontiguousarray(array).view(np.uint8))
+    return digest.digest()
+
+
+class _AmplitudeCache:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.entries = OrderedDict()
+        self.size = 0
+        self.lock = Lock()
+
+    def evaluate(self, key, compute, *args):
+        """Return a caller-owned amplitude and retain only successful results."""
+        with self.lock:
+            if key in self.entries:
+                self.entries.move_to_end(key)
+                return self.entries[key].copy()
+        result = compute(*args)
+        size = max(1, result.nbytes)
+        if self.capacity is None or size <= self.capacity:
+            with self.lock:
+                if key not in self.entries:
+                    while (self.capacity is not None
+                           and self.size + size > self.capacity):
+                        _, old = self.entries.popitem(last=False)
+                        self.size -= max(1, old.nbytes)
+                    self.entries[key] = result.copy()
+                    self.size += size
+        return result
+
+
+@contextmanager
+def ctr_fitting(threads=None, *, force=False, max_cache_bytes=256 * 1024**2):
+    """Reuse kinematic structure factors across evaluations in one fitting context.
+
+    Place the complete fit inside the context. Cached amplitudes are matched
+    by the actual component structure and evaluated HKL in r.l.u., including
+    changes made in place. Nested contexts have independent caches.
+
+    :param threads: Optional native thread limit with the semantics of
+        :func:`ctr_threads`. Omit to inherit the effective thread setting.
+    :param bool force: Use the forced scheduling policy of :func:`ctr_threads`.
+    :param max_cache_bytes: Maximum retained amplitude-array bytes. Least
+        recently used entries are evicted first. Pass None for an unlimited
+        cache or zero for thread control alone.
+    """
+    capacity = None if max_cache_bytes is None else index(max_cache_bytes)
+    if capacity is not None and capacity < 0:
+        raise ValueError("max_cache_bytes must be nonnegative or None")
+    if force and threads is None:
+        threads = get_ctr_threads()
+    policy = ctr_threads(threads, force=force) if threads is not None else nullcontext()
+    with policy:
+        token = _fit_cache.set(_AmplitudeCache(capacity) if capacity != 0 else None)
+        try:
+            yield
+        finally:
+            _fit_cache.reset(token)

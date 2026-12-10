@@ -1,6 +1,7 @@
 """Native API contracts for finite material boundaries on both surface laws."""
 
 import copy
+from collections import Counter
 from dataclasses import FrozenInstanceError
 
 from ..CTRfilm import LegacySurfaceBoundary
@@ -18,6 +19,9 @@ from ..CTRdistributions import (
 )
 from ..CTRfilm import Film, FiniteFilmBoundary, PoissonSurface, SkellamSurface
 from ..CTRincoherent import SurfaceHeightDomains, create_incoherent_model
+from ..CTRuc import UnitCell
+from .._CTRsurface_states import _KinematicMaterial
+from ._poisson_oracle import layered_cell
 from .test_CTRdissolution import _crystal, _flat, _hkl
 
 
@@ -35,6 +39,67 @@ def _native(kind, profile, width=6, **kwargs):
     crystal.setEnergy(10000)
     crystal.dwba.set_ctr_geometry(alpha_i=0.03)
     return crystal
+
+
+def test_translated_terminations_reuse_atom_sums(monkeypatch):
+    """Each motif costs one atom sum per outer frame across all height states."""
+    material = layered_cell(4)
+    material.stacking_translation = (.25, -.125, 1.)
+    terminations = {}
+    for layer in range(4):
+        cell = material.as_surface_termination(layer, name=f"termination_{layer}")
+        cell.basis[:, 1] += .1 * layer
+        cell.basis_0[:] = cell.basis
+        terminations[layer] = cell
+    surface = SkellamSurface(terminations, name="surface",
+                             profile=RecenteredSkellamProfile(1., 3., 2.))
+    film = Film(material, width_layers=12, name="film")
+    crystal = SXRDCrystal(layered_cell(4, "bulk"), film, surface,
+                          reference_uc=layered_cell(a=3.6, c=7.),
+                          stacking=np.array([1, 2]))
+    crystal.setEnergy(10000)
+    for index in (0, 1):
+        crystal.setDomain(index, [(np.eye(3), .7), (np.diag([-1., -1., 1.]), .3)])
+    hkl = (np.array([[.5], [1.]]), -.5, np.array([.31, 1.17, 2.41]))
+    plan = crystal._surface_state_plan()
+    _, indices, probabilities, _ = plan._snapshot()
+    expanded = plan.averaged_crystal(indices, probabilities)
+    reference = expanded.evaluate_kinematic(*hkl)
+    # Count matrices passed to the actual atom sum. Combining byte-identical
+    # placements alone would still evaluate each termination at several heights.
+    work = Counter()
+    original = UnitCell._F_uc_domains
+
+    def count(cell, h, k, ell, matrices, weights):
+        work[cell.name] += len(matrices)
+        return original(cell, h, k, ell, matrices, weights)
+
+    monkeypatch.setattr(UnitCell, "_F_uc_domains", count)
+    result = crystal.evaluate_kinematic(*hkl)
+    for cell in terminations.values():
+        assert work[cell.name] == 2
+    assert_allclose(result.bulk, reference.bulk, rtol=2e-12, atol=2e-11)
+    assert_allclose(result.total, reference.total, rtol=2e-12, atol=2e-11)
+    for part in result.components:
+        expected = next(c for c in reference.components if c.name == part.name)
+        assert_allclose(part.amplitude, expected.amplitude, rtol=2e-12, atol=2e-11)
+
+
+def test_translated_strain_groups_preserve_signed_small_weights():
+    """Strained copies retain their fractional-cell phases and signed weights."""
+    cell = layered_cell(4)
+    cell.setReferenceUnitCell(layered_cell(a=3.9, c=5.1))
+    cell.setEnergy(10000)
+    cell.coherentDomainMatrix = [
+        np.column_stack((np.diag([1., 1., strain]), [i/3., -.21*i, .67*i]))
+        for i, strain in enumerate((1., .96, 1., .96, 1.03))
+    ]
+    cell.coherentDomainOccupancy = np.array([1., -2., 3., 1., -.5]) * 1e-12
+    hkl = _hkl()
+    expected = cell.F_uc(*hkl)
+    assert np.max(abs(expected)) > 1e-12
+    material = _KinematicMaterial([cell], "interface", cell.uc_area)
+    assert_allclose(material.F_uc(*hkl), expected, rtol=2e-12, atol=1e-24)
 
 
 @pytest.mark.parametrize(

@@ -92,16 +92,15 @@ def test_averaged_kinematic_visits_each_motif_placement_once(monkeypatch):
                < len(cell.coherentDomainMatrix)
                for component in expanded.uc_surface_list for cell in component.cells)
     expected = expanded.evaluate_kinematic(*_hkl())
-    original = UnitCell.F_uc
+    original = UnitCell._F_uc_domains
     calls = []
 
-    def check_domains(cell, *hkl):
-        matrices = cell.coherentDomainMatrix
-        assert len({m.tobytes() for m in matrices}) == len(matrices)
+    def check_domains(cell, h, k, ell, matrices, weights):
+        assert len({m[:, :3].tobytes() for m in matrices}) == len(matrices)
         calls.append(len(matrices))
-        return original(cell, *hkl)
+        return original(cell, h, k, ell, matrices, weights)
 
-    monkeypatch.setattr(UnitCell, "F_uc", check_domains)
+    monkeypatch.setattr(UnitCell, "_F_uc_domains", check_domains)
     actual = source.evaluate_kinematic(*_hkl())
     assert calls
     assert_allclose(actual.total, expected.total, rtol=2e-12, atol=2e-10)
