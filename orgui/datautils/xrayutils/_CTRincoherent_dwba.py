@@ -75,6 +75,12 @@ def _shared_grid(shared, state_boundaries):
     never merge optical media using a distance or optical-contrast tolerance.
     Resolvable state splits retain the piecewise-constant reference shares.
     """
+    if shared.periodic_layers:
+        # A state boundary one float away from a bulk interface has no
+        # distinct slab center. Drop it before deciding to add a bulk repeat.
+        cell = shared.boundaries[:shared.periodic_layers + 1]
+        adjacent = np.r_[np.nextafter(cell, -np.inf), np.nextafter(cell, np.inf)]
+        state_boundaries = np.setdiff1d(state_boundaries, adjacent)
     boundaries = np.union1d(shared.boundaries, state_boundaries)
     boundaries, layers = shared._extend_bulk_grid(boundaries)
     optical = np.isin(boundaries, shared.boundaries)

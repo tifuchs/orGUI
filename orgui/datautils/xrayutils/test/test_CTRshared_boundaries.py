@@ -21,7 +21,7 @@ def test_shared_preparation_coincident_boundaries_and_reuse(direction):
     boundaries = profile.boundaries.copy()
     if direction is not None:
         boundaries = np.nextafter(boundaries, direction)
-    shifted = StratifiedProfile(profile.values, boundaries)
+    shifted = replace(profile, boundaries=boundaries)
     # Both source profiles are valid; only their naive union is problematic.
     _validated_boundaries(shifted.values, shifted.boundaries)
     original_shares = atomic.reference_shares.copy()
@@ -121,6 +121,20 @@ def test_shared_resolvable_slivers_keep_optics_and_state_shares():
                        shares[:, 1, :])
     assert_array_equal(prepared._atomic_model.layer_reference_shares[:, -2, :],
                        layers[:, 1, :])
+
+
+def test_resolvable_split_in_periodic_cell_keeps_pristine_repeat():
+    """A two-ULP split needs a fresh repeat below the explicit state."""
+    edges = np.array([10., 11., 12.])
+    shared = StratifiedProfile(
+        np.array([[9., .02, 0.], [10.5, .01, 0.], [11.5, .02, 0.],
+                  [13., 0., 0.]]), edges, periodic_layers=2)
+    split = np.nextafter(np.nextafter(11., np.inf), np.inf)
+    result = ensemble._shared_grid(shared, [split])
+    assert_array_equal(result.boundaries, [8., 9., 10., 11., split, 12.])
+    assert result.periodic_layers == 2
+    assert_array_equal(result.values[1:3, 1:], shared.values[1:3, 1:])
+    _validated_boundaries(result.values, result.boundaries)
 
 
 def test_shared_grid_retains_resolvable_state_slivers():

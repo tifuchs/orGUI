@@ -7,17 +7,18 @@ import numpy as np
 import pytest
 
 from .. import CTRcalc, CTRfilm, CTRuc
+from ..CTRoptics import sample_electric_field
 from ..CTRutil import generate_surface_termination_cells
 from ._poisson_oracle import flat_height_crystal, poisson_crystal
 
 
-def _cell(name="cell", crystallinity=1.0):
+def _cell(name="cell", crystallinity=1.0, *, second_element="O"):
     cell = CTRuc.UnitCell(
         [3.0, 3.0, 4.0], [90.0, 90.0, 90.0],
         name=name, crystallinity=crystallinity,
     )
     cell.addAtom("C", [0.13, 0.17, 0.0], 0.11, 0.19, 1.0, layer=1)
-    cell.addAtom("O", [0.31, 0.29, 0.5], 0.14, 0.23, 1.0, layer=2)
+    cell.addAtom(second_element, [0.31, 0.29, 0.5], 0.14, 0.23, 1.0, layer=2)
     cell.layerpos = {1.0: 0.0, 2.0: 0.5}
     cell.setEnergy(10000.0)
     return cell
@@ -381,9 +382,10 @@ def test_layer_order_follows_transformed_atoms(transform):
 
 
 @pytest.mark.parametrize("attenuation", [0., 0.03])
-def test_bulk_layer_dwba_independent_homogeneous_reference(attenuation):
-    """Weight the two motifs and their complex forward-density shares separately."""
-    cell = _cell()
+@pytest.mark.parametrize("second_element", ["C", "O"], ids=["homogeneous", "periodic"])
+def test_bulk_layer_dwba_independent_reference(attenuation, second_element):
+    """Weight the atomic motifs and their planar reference integrals separately."""
+    cell = _cell(second_element=second_element)
     crystal = CTRcalc.SXRDCrystal(cell)
     prepared = _prepare(crystal)
     baseline = crystal.dwba.evaluate_prepared(prepared, bulk_attenuation=attenuation)
@@ -400,8 +402,29 @@ def test_bulk_layer_dwba_independent_homogeneous_reference(attenuation):
     cell.setLayerCrystallinity(2, 0.7)
     with crystal.dwba.batch():
         result = crystal.dwba.evaluate_prepared(prepared, bulk_attenuation=attenuation)
-    expected = (0.2*atomic[0] + 0.7*atomic[1]
-                - np.dot([0.2, 0.7], forward)/forward.sum()*baseline.F_reference)
+    if second_element == "C":
+        assert prepared.reference.profile.periodic_layers == 0
+        reference = forward[:, None] / forward.sum() * baseline.F_reference
+    else:
+        assert prepared.reference.profile.periodic_layers == 2
+        # Integrate the s-polarized field product across each slab of the
+        # top cell in Angstrom. Only point 0 has a specular reference.
+        period = cell.a[2]
+        nodes, weights = np.polynomial.legendre.leggauss(32)
+        centers = np.array([0., period / 2])
+        z = centers[:, None] + nodes * period / 4
+        i, f = prepared.field_i_index[0], prepared.field_f_index[0]
+        ei = sample_electric_field(prepared.field_i, z)[..., i]
+        ef = sample_electric_field(prepared.field_f, z)[..., f]
+        product = ei * ef * np.exp(attenuation * z / period)
+        ratio = (prepared.field_i.bloch_multiplier[i]
+                 * prepared.field_f.bloch_multiplier[f] * np.exp(-attenuation))
+        # Each slab carries its atom's forward factor, uniformly in depth.
+        reference = np.zeros((2, 2), complex)
+        reference[:, 0] = forward * (product @ weights) / (2 * (1 - ratio))
+        np.testing.assert_allclose(reference.sum(axis=0), baseline.F_reference,
+                                   rtol=0., atol=1e-11)
+    expected = 0.2 * (atomic[0] - reference[0]) + 0.7 * (atomic[1] - reference[1])
     np.testing.assert_allclose(result.F_h, expected, atol=1e-11)
     np.testing.assert_array_equal(result.F_reference, baseline.F_reference)
     np.testing.assert_array_equal(result.unperturbed_amplitude,
