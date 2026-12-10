@@ -113,13 +113,16 @@ contrast. sigma is the RMS width of the tanh derivative, in Angstrom.
     return np.where(same, 0.0, r), np.where(same, 1.0, t)
 
 
-def _interface_fields(values, boundaries, widths, energy, angles, polarization):
+def _interface_fields(values, boundaries, widths, energy, angles, polarization,
+                      periodic_layers=0):
     """Compose physical interface S matrices; never subdivide the profile."""
     n, edges, k0, alpha, shape = _layered_solver_inputs(
         values, energy, angles, polarization, boundaries
     )
     n = _effective_indices(n, _slab_rtol(), widths)
-    field = _field_from_inputs(n, edges, k0, alpha, shape, polarization)
+    field = _field_from_inputs(
+        n, edges, k0, alpha, shape, polarization, periodic_layers
+    )
     if not np.any(widths):
         return field
     if polarization != "s":
@@ -150,6 +153,8 @@ def _interface_fields(values, boundaries, widths, energy, angles, polarization):
             t[j], tt[j] = 1+r[j], 1-r[j]
     # R[j] is the load in medium j at its upper reference plane.
     load = np.zeros_like(k)
+    if periodic_layers:
+        load[-1] = field.A_minus[-1] / field.A_plus[-1]
     denominator = np.empty_like(r)
     for j in range(count-1, -1, -1):
         denominator[j] = 1-rr[j]*load[j+1]
@@ -199,17 +204,29 @@ class _AnalyticWaterReference:
     shares: np.ndarray
     fingerprint: bytes
 
+    periodic_layers: int = 0
+
     uses_slab_solver = True
 
     def solve(self, angles, polarization):
         """Return constant-medium fields with analytic interface amplitudes."""
-        return _interface_fields(self.values, self.boundaries, self.widths,
-                                 self.energy, angles, polarization)
+        return _interface_fields(
+            self.values,
+            self.boundaries,
+            self.widths,
+            self.energy,
+            angles,
+            polarization,
+            self.periodic_layers,
+        )
 
     def reference_density(self, z):
         """Return the declared onset-only reference, in electrons/Angstrom^3."""
         z = np.asarray(z)
-        indices = np.searchsorted(self.boundaries, z)
+        grid = StratifiedProfile(
+            self.values, self.boundaries, periodic_layers=self.periodic_layers
+        )
+        indices = grid._rows_at(z)
         result = ((self.shares[:, indices, 0]+1j*self.shares[:, indices, 1])
                   / _scale(self.energy)).copy()
         fractions = ((z[..., None] > self.centers) if not self.sigma else
@@ -251,8 +268,10 @@ def _make_analytic(profile, shares, records):
         value.flags.writeable = False
     fingerprint = b"analytic-water-v1" + b"".join(x.tobytes() for x in arrays)
     spec = _AnalyticWaterReference(index, *arrays[:3], sigma, water._E,
-                                   *arrays[3:], fingerprint)
-    return StratifiedProfile(profile.values, profile.boundaries, spec), shares
+                                   *arrays[3:], fingerprint, profile.periodic_layers)
+    return StratifiedProfile(
+        profile.values, profile.boundaries, spec, profile.periodic_layers
+    ), shares
 
 
 def _water_contrast(prepared, record, record_index, *, cache=None):

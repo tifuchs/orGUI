@@ -57,6 +57,8 @@ class LayeredElectricField:
     angle_shape: tuple
     _A_plus_over_kz: np.ndarray
     _A_minus_over_kz: np.ndarray
+    periodic_layers: int = 0
+    bloch_multiplier: object = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,30 @@ class StratifiedProfile:
     values: np.ndarray
     boundaries: np.ndarray
     continuous: object = None
+    # Rows 1..periodic_layers span one inward-repeating cell above boundary 0.
+    periodic_layers: int = 0
+
+    def _rows_at(self, z):
+        """Locate points on the explicit grid or in a translated bulk cell."""
+        if not self.periodic_layers:
+            return np.searchsorted(self.boundaries, z)
+        bottom = self.boundaries[0]
+        period = self.boundaries[self.periodic_layers] - bottom
+        z = np.where(z < bottom, bottom + np.mod(z - bottom, period), z)
+        return np.searchsorted(self.boundaries, z, side="right")
+
+    def _extend_bulk_grid(self, edges):
+        """Include a pristine reference period below any newly inserted edges."""
+        if not self.periodic_layers:
+            return edges, 0
+        cell = self.boundaries[:self.periodic_layers + 1]
+        inserted = np.setdiff1d(edges[edges < cell[-1]], cell)
+        if not len(inserted):
+            return edges, self.periodic_layers
+        period = cell[-1] - cell[0]
+        count = max(1, int(np.ceil((cell[0] - inserted.min()) / period)) + 1)
+        deeper = cell[:-1] - np.arange(1, count + 1)[:, None] * period
+        return np.union1d(edges, deeper), self.periodic_layers
 
     @property
     def z(self):
@@ -148,7 +174,7 @@ class StratifiedProfile:
             return np.asarray(field.r_S).reshape(angles.shape)
         return _specular_reflection(
             self.values, energy_eV, alpha, polarization, boundaries=self.boundaries,
-            slab_skip_rtol=slab_skip_rtol)
+            slab_skip_rtol=slab_skip_rtol, periodic_layers=self.periodic_layers)
 
 
 def optical_profile(unit_cell, include_coherent_domains=True):
@@ -617,11 +643,14 @@ def stratify_profile(profile, delta_tolerance=None, beta_tolerance=None):
         profile, boundaries, delta_tolerance, beta_tolerance)
 
 
-def _stratify_at_boundaries(profile, boundaries, delta_tolerance, beta_tolerance):
+def _stratify_at_boundaries(profile, boundaries, delta_tolerance, beta_tolerance,
+                            periodic_layers=0):
     """Simplify an already validated layered profile without moving its edges."""
     if delta_tolerance is None:
         return StratifiedProfile(
-            np.ascontiguousarray(profile.copy()), boundaries
+            np.ascontiguousarray(profile.copy()),
+            boundaries,
+            periodic_layers=periodic_layers,
         )
     if beta_tolerance is None:
         beta_tolerance = delta_tolerance
@@ -629,7 +658,9 @@ def _stratify_at_boundaries(profile, boundaries, delta_tolerance, beta_tolerance
         raise ValueError("delta and beta tolerances must be non-negative.")
     if len(profile) <= 3:
         return StratifiedProfile(
-            np.ascontiguousarray(profile.copy()), boundaries
+            np.ascontiguousarray(profile.copy()),
+            boundaries,
+            periodic_layers=periodic_layers,
         )
 
     values = [profile[0].copy()]
@@ -640,7 +671,7 @@ def _stratify_at_boundaries(profile, boundaries, delta_tolerance, beta_tolerance
         stop = start
         delta_min = delta_max = profile[start, 1]
         beta_min = beta_max = profile[start, 2]
-        while stop < last_finite:
+        while stop < last_finite and start > periodic_layers:
             candidate = stop + 1
             next_delta_min = min(delta_min, profile[candidate, 1])
             next_delta_max = max(delta_max, profile[candidate, 1])
@@ -672,6 +703,7 @@ def _stratify_at_boundaries(profile, boundaries, delta_tolerance, beta_tolerance
     return StratifiedProfile(
         np.ascontiguousarray(np.asarray(values, dtype=np.float64)),
         np.ascontiguousarray(np.asarray(inherited_boundaries, dtype=np.float64)),
+        periodic_layers=periodic_layers,
     )
 
 
@@ -763,7 +795,14 @@ def _layered_solver_inputs(profile, energy_eV, alpha, polarization, boundaries):
 
 
 def solve_electric_field(
-    profile, energy_eV, alpha, polarization="s", boundaries=None, *, slab_skip_rtol=None
+    profile,
+    energy_eV,
+    alpha,
+    polarization="s",
+    boundaries=None,
+    *,
+    slab_skip_rtol=None,
+    periodic_layers=0,
 ):
     """Solve the layered electric field with Renaud signed wavevectors.
 
@@ -780,6 +819,7 @@ def solve_electric_field(
     Such an inhomogeneous propagating wave can grow along the surface normal
     even though both materials absorb.
 
+    :param int periodic_layers: Number of finite substrate-side slabs per repeat.
     :param numpy.ndarray profile:
         ``(N, 3)`` optical profile with z in Angstrom, delta, and beta.
     :param float energy_eV:
@@ -801,7 +841,8 @@ def solve_electric_field(
         profile, energy_eV, alpha, polarization, boundaries
     )
     n = _effective_indices(n, _slab_rtol(slab_skip_rtol))
-    return _field_from_inputs(n, z_interfaces, k0, angles, angle_shape, polarization)
+    return _field_from_inputs(n, z_interfaces, k0, angles, angle_shape, polarization,
+                              periodic_layers)
 
 
 def _effective_indices(n, rtol, widths=None):
@@ -819,9 +860,11 @@ def _effective_indices(n, rtol, widths=None):
     )
 
 
-def _field_from_inputs(n, z_interfaces, k0, angles, angle_shape, polarization):
+def _field_from_inputs(n, z_interfaces, k0, angles, angle_shape, polarization,
+                       periodic_layers=0):
     result = _CTRcalc_cpp.solve_layered_electric_field(
-        n, z_interfaces, k0, angles, polarization, get_ctr_threads()
+        n, z_interfaces, k0, angles, polarization, get_ctr_threads(),
+        **({"periodic_layers": periodic_layers} if periodic_layers else {}),
     )
     (
         kz,
@@ -832,7 +875,10 @@ def _field_from_inputs(n, z_interfaces, k0, angles, angle_shape, polarization):
         z_reference,
         r_S,
         t_S,
-    ) = result
+    ) = result[:8]
+    multiplier = None
+    if periodic_layers:
+        multiplier = _readonly_contiguous(result[8].reshape(angle_shape))
     if not angle_shape:
         kz = kz[:, 0]
         A_plus = A_plus[:, 0]
@@ -861,6 +907,8 @@ def _field_from_inputs(n, z_interfaces, k0, angles, angle_shape, polarization):
         t_S=t_S,
         polarization=polarization,
         angle_shape=angle_shape,
+        periodic_layers=periodic_layers,
+        bloch_multiplier=multiplier,
         _A_plus_over_kz=_readonly_contiguous(A_plus_over_kz),
         _A_minus_over_kz=_readonly_contiguous(A_minus_over_kz),
     )
@@ -893,6 +941,11 @@ def sample_electric_field(field, z):
     kz = np.ascontiguousarray(field.kz.reshape(len(field.n), points))
     A_plus = np.ascontiguousarray(field.A_plus.reshape(len(field.n), points))
     A_minus = np.ascontiguousarray(field.A_minus.reshape(len(field.n), points))
+    if field.periodic_layers:
+        bottom = field.z_interfaces[-1]
+        period = field.z_interfaces[-1-field.periodic_layers] - bottom
+        repeats = np.maximum(0., np.ceil((bottom - z_flat) / period))
+        z_flat = z_flat + repeats * period
     E, _ = _CTRcalc_cpp.sample_layered_electric_field(
         kz,
         A_plus,
@@ -902,6 +955,8 @@ def sample_electric_field(field, z):
         z_flat,
         field.polarization,
     )
+    if field.periodic_layers:
+        E *= np.asarray(field.bloch_multiplier).reshape(1, -1) ** repeats[:, None]
     result = E.reshape(z_shape + field.angle_shape)
     if result.ndim == 0:
         return complex(result)
@@ -909,15 +964,19 @@ def sample_electric_field(field, z):
 
 
 def _specular_reflection(
-    profile, energy_eV, alpha, polarization, boundaries=None, *, slab_skip_rtol=None
+    profile, energy_eV, alpha, polarization, boundaries=None, *, slab_skip_rtol=None,
+    periodic_layers=0,
 ):
     """Return complex surface reflection at glancing angles in radians."""
     n, z_interfaces, k0, angles, shape = _layered_solver_inputs(
         profile, energy_eV, alpha, polarization, boundaries
     )
+    if periodic_layers:
+        n = _effective_indices(n, _slab_rtol(slab_skip_rtol))
     reflection = _CTRcalc_cpp.solve_layered_reflection(
         n, z_interfaces, k0, angles, polarization, get_ctr_threads(),
         _slab_rtol(slab_skip_rtol),
+        **({"periodic_layers": periodic_layers} if periodic_layers else {}),
     )
     if not shape:
         return complex(reflection[0])

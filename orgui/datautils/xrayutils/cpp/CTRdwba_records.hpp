@@ -48,6 +48,8 @@ py::tuple unitcell_F_DWBA_records_uncached(
     const Array1D &bulk_weight,
     const Array1D &bulk_repeat_coordinate,
     const Array1D &bulk_repeat,
+    const py::ssize_t periodic_layers,
+    const ComplexArray1D &bloch_i, const ComplexArray1D &bloch_f,
     const CTRThreadPolicy threads
 #if DWBA_REUSE_FINITE
     , DWBAFiniteCache *finite_cache
@@ -127,6 +129,13 @@ py::tuple unitcell_F_DWBA_records_uncached(
     const auto media = kzi_info.shape[0];
     const auto incident_fields = kzi_info.shape[1];
     const auto exit_fields = kzf_info.shape[1];
+    if (periodic_layers < 0 || periodic_layers > media - 2 ||
+        (periodic_layers && (bloch_i.ndim() != 1 || bloch_f.ndim() != 1 ||
+            bloch_i.size() != incident_fields || bloch_f.size() != exit_fields))) {
+        throw py::value_error("periodic substrate and field dimensions differ");
+    }
+    const auto *lambda_i = bloch_i.data();
+    const auto *lambda_f = bloch_f.data();
     const auto records = reference_share_info.shape[0];
     const auto atoms = basis_info.shape[0];
     const auto finite_instances = finite_position_info.shape[0];
@@ -484,8 +493,31 @@ py::tuple unitcell_F_DWBA_records_uncached(
 #if DWBA_REUSE_FINITE
     }
 #endif
+    // A translated atom on an interface belongs to its upper medium even if
+    // repeated floating-point subtraction places it a few ulps below it.
+    const double edge_epsilon = periodic_layers ? 64 * std::numeric_limits<double>::epsilon()
+        * std::max({1., std::abs(interface_data[media-2]), std::abs(repeat_data[2])}) : 0.;
     py::ssize_t terminal_repeat = 0;
-    if (semi_infinite && bulk_instances > 0 && !homogeneous_bulk_only) {
+    const auto first_period_medium = media - 1 - periodic_layers;
+    std::vector<py::ssize_t> first_tail_repeat;
+    if (periodic_layers && semi_infinite) {
+        const double cut = interface_data[first_period_medium - 1];
+        const double period = cut - interface_data[media - 2];
+        if (std::abs(period - repeat_data[2]) > 1.e-9 * period)
+            throw py::value_error("optical and atomic normal repeat lengths differ");
+        first_tail_repeat.resize(bulk_instances);
+        // Different atoms of the crystallographic motif can straddle the
+        // optical cut. Enter the tail separately for each atomic orbit.
+        for (py::ssize_t atom = 0; atom < bulk_instances; ++atom) {
+            const double height = bulk_position_data[3 * atom + 2];
+            auto start = static_cast<py::ssize_t>(std::floor((height + edge_epsilon - cut) / repeat_data[2])) + 1;
+            start = std::max<py::ssize_t>(0, start);
+            first_tail_repeat[atom] = start;
+            terminal_repeat = std::max(terminal_repeat, start);
+        }
+    }
+
+    if (!periodic_layers && semi_infinite && bulk_instances > 0 && !homogeneous_bulk_only) {
         double maximum_z = -std::numeric_limits<double>::infinity();
         for (py::ssize_t instance = 0; instance < bulk_instances; ++instance) {
             maximum_z = std::max(maximum_z, bulk_position_data[instance * 3 + 2]);
@@ -544,9 +576,10 @@ py::tuple unitcell_F_DWBA_records_uncached(
 #endif
     for (py::ssize_t repeat = 0; repeat < explicit_repeats; ++repeat) {
         for (py::ssize_t instance = 0; instance < bulk_instances; ++instance) {
+            if (!first_tail_repeat.empty() && repeat >= first_tail_repeat[instance]) continue;
             const double z = bulk_position_data[instance * 3 + 2]
                 - repeat * repeat_data[2];
-            const auto medium = homogeneous_bulk_only ? media - 1 : medium_for_z(z);
+            const auto medium = homogeneous_bulk_only ? media - 1 : medium_for_z(z + edge_epsilon);
             const auto atom = static_cast<std::size_t>(bulk_atom_data[instance]);
             register_pair(atom_scattering_state[atom], medium);
         }
@@ -554,7 +587,11 @@ py::tuple unitcell_F_DWBA_records_uncached(
     if (semi_infinite) {
         for (py::ssize_t instance = 0; instance < bulk_instances; ++instance) {
             const auto atom = static_cast<std::size_t>(bulk_atom_data[instance]);
-            register_pair(atom_scattering_state[atom], media - 1);
+            const auto medium = periodic_layers ? medium_for_z(bulk_position_data[instance*3+2]
+                - first_tail_repeat[instance] * repeat_data[2] + edge_epsilon) : media - 1;
+            if (periodic_layers && (medium < first_period_medium || medium == media - 1))
+                throw py::value_error("first periodic bulk atom lies outside the represented period");
+            register_pair(atom_scattering_state[atom], medium);
         }
     }
 
@@ -662,15 +699,18 @@ py::tuple unitcell_F_DWBA_records_uncached(
 #if DWBA_REUSE_FINITE
     }
 #endif
-    const auto append_bulk = [&](py::ssize_t repeat, bool terminal) {
+    const auto append_bulk = [&](py::ssize_t explicit_repeat, bool terminal) {
         for (py::ssize_t instance = 0; instance < bulk_instances; ++instance) {
+            if (!terminal && !first_tail_repeat.empty() && explicit_repeat >= first_tail_repeat[instance])
+                continue;
+            const auto repeat = terminal && periodic_layers ? first_tail_repeat[instance] : explicit_repeat;
             const double position[3] = {
                 bulk_position_data[instance * 3] - repeat * repeat_data[0],
                 bulk_position_data[instance * 3 + 1] - repeat * repeat_data[1],
                 bulk_position_data[instance * 3 + 2] - repeat * repeat_data[2],
             };
-            const auto medium = terminal || homogeneous_bulk_only
-                ? media - 1 : medium_for_z(position[2]);
+            const auto medium = (terminal && !periodic_layers) || homogeneous_bulk_only
+                ? media - 1 : medium_for_z(position[2] + edge_epsilon);
             const auto atom = static_cast<std::size_t>(bulk_atom_data[instance]);
             const auto factor = pair_lookup[
                 atom_scattering_state[atom] * static_cast<std::size_t>(media)
@@ -782,6 +822,22 @@ py::tuple unitcell_F_DWBA_records_uncached(
                 compute_lateral(q, lateral_phases, varying_sums);
                 range_work.lateral_exponentials += lateral_positions.size();
             }
+            complex128 tail_sum(1.);
+            if (periodic_layers && semi_infinite) {
+                const auto incident = lambda_i[field_i_index_data[point]];
+                const auto exit = lambda_f[field_f_index_data[point]];
+                const double lateral = -Qx * repeat_data[0] - Qy * repeat_data[1];
+                const auto ratio = incident * exit * std::exp(complex128(-attenuation, lateral));
+                auto denominator = 1. - ratio;
+                if (std::abs(denominator) < 1.e-5) {
+                    const double phase = std::remainder(std::arg(incident) + std::arg(exit) + lateral, 2 * pi);
+                    denominator = -complex_expm1({std::log(std::abs(incident))
+                                                  + std::log(std::abs(exit)) - attenuation, phase});
+                }
+                if (std::abs(denominator) <= 16 * std::numeric_limits<double>::epsilon())
+                    throw std::domain_error("periodic substrate has an exact Bragg pole");
+                tail_sum = 1. / denominator;
+            }
             complex128 numerator(0.0, 0.0);
             for (int channel = 0; channel < 4; ++channel) {
 #if DWBA_REUSE_FINITE
@@ -831,7 +887,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
                 }
                 for (std::size_t index = 0; index < motifs.size(); ++index) {
                     const auto &motif = motifs[index];
-                    if (motif.record == -1 && channel != 0) {
+                    if (!periodic_layers && motif.record == -1 && channel != 0) {
                         continue;
                     }
                     const auto geometry = geometry_index(motif.medium, channel, point);
@@ -883,7 +939,9 @@ py::tuple unitcell_F_DWBA_records_uncached(
                 }
 #endif
             }
-            if (semi_infinite && bulk_instances > 0) {
+            if (periodic_layers && semi_infinite) {
+                atomic_out[point] += numerator * tail_sum;
+            } else if (semi_infinite && bulk_instances > 0) {
                 const py::ssize_t medium = media - 1;
                 const int channel = 0;
                 const auto geometry = geometry_index(medium, channel, point);
@@ -908,7 +966,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
 
             if (semi_infinite && specular_data[point] != 0) {
                 for (py::ssize_t record = 0; record < records; ++record) {
-                    for (py::ssize_t medium = 1; medium < media; ++medium) {
+                    for (py::ssize_t medium = 1; medium < media - (periodic_layers ? 1 : 0); ++medium) {
                         const auto share_offset = (record * media + medium) * 2;
                         const complex128 density = (
                             k0 * k0 / (2.0 * pi * classical_electron_radius)
@@ -949,6 +1007,8 @@ py::tuple unitcell_F_DWBA_records_uncached(
                                         * complex_expm1(iq * thickness) / iq;
                                 }
                             }
+                            if (periodic_layers && medium >= first_period_medium && semi_infinite)
+                                phi *= tail_sum;
                             reference_out[record * points + point] +=
                                 reference_area * density * coefficient * phi;
                         }
@@ -986,7 +1046,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
             polarization_f, reference_delta_beta, reference_area, semi_infinite,
             attenuation, basis, f_factors, finite_positions,
             finite_atom_index, finite_record_index, finite_weight, bulk_positions,
-            bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat, threads);
+            bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat, periodic_layers, bloch_i, bloch_f, threads);
     }
     if (pending) finite_cache->data = std::move(pending);
 #endif

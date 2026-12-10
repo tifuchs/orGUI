@@ -1,0 +1,214 @@
+\chapter{Electric fields and DWBA for a periodic bulk}
+\label{chap:periodic-bulk}
+
+Consider SrTiO$_3$(001) beneath a film. Even in the pristine substrate, SrO
+and TiO$_2$ have different optical densities. Ending a sequence of these
+slabs at an arbitrary depth introduces a reflecting interface. A
+semi-infinite periodic reference instead requires one ordered period, its
+physical termination, and a radiation condition. This chapter derives that
+extension for isotropic reciprocal slabs. The current native DWBA bulk sum
+uses the homogeneous terminal medium of Chapter~\ref{chap:specular}.
+
+\section{One period selects the transmitted field}
+
+Let $b$ be the upper cut of the first complete pristine cell. Keep the film,
+reconstruction and any partial cell above $b$ explicit. The translation into
+the crystal is $-\bm c=(-\bm c_\parallel,-c_z)$ with $c_z>0$. In the depth
+coordinate $x=b-z$, the first cell runs from $0$ to $c_z$. Its $J$ slabs,
+in order from top to bottom, have thicknesses $d_j$ in \AA{},
+$\sum_jd_j=c_z$. Assign atoms on a cut to just one cell using the same
+half-open intervals as in Eq.~\eqref{eq:medium-assignment}.
+
+For either the incident or reciprocal exit solve, suppress the beam index
+and take $k_j=k_{z,j}$ from Eq.~\eqref{eq:renaud-kz} on the radiation branch.
+At the top of a slab let $T^+,T^-$ be the inward and outward tangential
+electric amplitudes in the solver normalization. The continuous interface
+state $v=(u,g)^{\mathsf T}$ consists of the tangential electric field and a
+scaled tangential magnetic field. In the native admittance convention,
+\begin{equation}
+ u=T^++T^-,\qquad g=Y_j(T^+-T^-),\qquad
+ Y_{j,s}=-k_j,\qquad Y_{j,p}=-n_j^2/k_j .
+ \label{eq:periodic-state}
+\end{equation}
+For inward displacement $\ell$, the two amplitudes acquire factors
+$\exp(+\ii k_j\ell)$ and $\exp(-\ii k_j\ell)$, respectively. Substituting
+into Eq.~\eqref{eq:periodic-state} gives
+\begin{equation}
+ v(x+\ell)=P_j(\ell)v(x),\qquad
+ P_j(\ell)=
+ \begin{pmatrix}
+ \cos(k_j\ell)&\ii\sin(k_j\ell)/Y_j\\
+ \ii Y_j\sin(k_j\ell)&\cos(k_j\ell)
+ \end{pmatrix}.
+ \label{eq:periodic-step}
+\end{equation}
+Each entry has an analytic limit at $k_j=0$ obtained with
+$\sin(k_j\ell)=k_j\ell\,\operatorname{sinc}(k_j\ell)$.
+Tangential continuity makes the state at the bottom of one slab the input to
+the next. The transfer across one period is therefore
+\begin{equation}
+ M=P_J(d_J)\cdots P_1(d_1),\qquad
+ Mv_B=\lambda_B v_B,\qquad
+ \lambda_B^2-(\operatorname{tr} M)\lambda_B+1=0 .
+ \label{eq:periodic-eigen}
+\end{equation}
+The quadratic follows from $\det P_j=1$. The eigenvector $v_B$ reproduces
+the field at equivalent cuts, multiplied by $\lambda_B$ per inward step.
+This construction is the unit-cell translation method of
+\href{https://doi.org/10.1364/JOSA.67.000423}{Yeh, Yariv and Hong,
+\emph{JOSA} \textbf{67}, 423 (1977)}.
+
+For real lateral wavevector and absorbing slabs choose the decaying mode
+$|\lambda_B|<1$. In a lossless stop band it is also the decaying mode.
+In a lossless pass band both roots have unit modulus. Select the mode with
+inward time-averaged Poynting flux, proportional in this normalization to
+$\operatorname{Re}(u^*g)$. At a band edge define the solution by continuation
+from positive absorption. For a real launch angle in absorbing water the
+lateral wavevector can be complex. Continue the physical outgoing solution
+from the lossless launch geometry, as for the water ambient in
+Chapter~\ref{chap:mapping}.
+
+\section{Matching and reconstructing the electric field}
+
+Let $U$ propagate the state from the cut $b$ up through the finite layers
+to the incident normalization plane. It is the inverse of their ordered
+inward propagator. Write $(u_t,g_t)^{\mathsf T}=Uv_B$ and let $Y_0$ be the
+ambient admittance. Resolving this state into the two ambient branches and
+setting the incident amplitude to one gives
+\begin{equation}
+ a_B=\frac{2}{u_t+g_t/Y_0},\qquad
+ r_{\rm tan}=\frac{u_t-g_t/Y_0}{u_t+g_t/Y_0},\qquad
+ r_0=\begin{cases}r_{\rm tan}&s,\\-r_{\rm tan}&p.\end{cases}
+ \label{eq:periodic-match}
+\end{equation}
+Thus $a_B v_B$ is the physical state at $b$ regardless of the eigenvector's
+normalization. The reflected amplitude is referenced to the same ambient
+plane as the incident wave. Keep that plane fixed when comparing cuts.
+
+Let $x_j=\sum_{l<j}d_l$ and $0\leq\ell<d_j$. The depth-dependent state
+with the lateral plane wave factored out is
+\begin{equation}
+ \boxed{v(m c_z+x_j+\ell)=
+ \lambda_B^m P_j(\ell) P_{j-1}(d_{j-1})\cdots P_1(d_1)\,a_B v_B .}
+ \label{eq:periodic-field}
+\end{equation}
+The empty product at the top of slab 1 is the identity. For example, a cell
+beginning with SrO has $M=P_{\rm TiO_2}P_{\rm SrO}$. Inside TiO$_2$ its
+field includes propagation through the full SrO slab. Reversing the physical
+termination can change $v_B$ and the reflection phase even when the two
+period matrices have the same eigenvalues.
+
+At each first-cell slab top recover $T_j^\pm=(u\pm g/Y_j)/2$. Inside the
+slab write $D^\pm=T_j^\pm\exp(\pm\ii k_j\ell)$. The tangential field is
+$D^++D^-$. For $s$ polarization it is the entire electric field, directed
+perpendicular to the incidence plane. For $p$, taking its tangential axis
+along the beam's lateral wavevector, $\bm k\cdot\bm E=0$ gives the outward
+normal component $E_z=-(k_\parallel/k_j)(D^+-D^-)$ in the same tangential
+normalization. At criticality take the field limit using the continuous
+state. For the electric-vector contraction in
+Chapter~\ref{chap:unit-cells} use $A_j^\pm=T_j^\pm$ for $s$ and
+$A_j^+=T_j^+$, $A_j^-=-T_j^-$ for $p$. Use the slab top $z_j=b-x_j$
+as the phase reference in Eq.~\eqref{eq:channel-coefficient}. Apply
+Eq.~\eqref{eq:periodic-field} separately to the incident wave and to the
+reciprocal wave launched from the detector. Reciprocity uses the same complex
+indices for both fields and their bilinear product in the matrix element.
+
+\section{From the first-cell contrast to the bulk structure factor}
+
+Write $\lambda_i,\lambda_f$ for the two inward multipliers. First evaluate
+the DWBA matrix element of the cell at $b$ in electrons per reference
+lateral cell. Using the globally phased coefficients $\Cchan_{j,\nu}$ of
+Eq.~\eqref{eq:channel-coefficient}, this is
+\begin{align}
+ B_{\bm h}^{\rm at}
+   &=\sum_{u,j,\nu}\mathcal A_{u,j}^{\nu},\\
+ B_{\bm 0}^{\rm slab}
+   &= A_{\rm ref}\sum_{j,\nu}\overline\rho_{f,j}\Cchan_{j,\nu}
+         \Phiint(Q_{z,j}^{\nu};z_j-d_j,z_j),\\
+ B_{\bm h}
+   &=B_{\bm h}^{\rm at}-\mathbf 1_{\bm h=\bm 0}\,B_{\bm 0}^{\rm slab}.
+ \label{eq:periodic-motif}
+\end{align}
+Here $\mathcal A_{u,j}^{\nu}$ is Eq.~\eqref{eq:atomic-channel} restricted
+to first-cell atoms in slab $j$. This retains the occupancy, lateral-area
+scale, polarization factor, form factor and Debye--Waller factor at the
+local channel momentum. All four incident/exit branch pairs can contribute
+inside a periodic substrate. The integral $\Phiint$ of
+Eq.~\eqref{eq:phi-finite} uses those same fields over the physical slab
+width. The symbol $B_{\bm 0}^{\rm slab}$ denotes the complex reference
+integral before subtraction.
+
+Under translation by $-m\bm c$, the two normal field envelopes at equivalent
+points acquire $\lambda_i^m$ and $\lambda_f^m$ by
+Eq.~\eqref{eq:periodic-field}. The lateral Fourier phase acquires
+$\exp(-\ii m\bm h\cdot\bm c_\parallel)$. The slab integration variable
+translates by the same normal displacement as the atoms. Consequently every
+term in the translated contrast acquires the same multiplier,
+\begin{equation}
+ B_{\bm h}^{(m)}=\Gamma_{\bm h}^m B_{\bm h},\qquad
+ \Gamma_{\bm h}=\lambda_i\lambda_f
+                  \ee^{-\ii\bm h\cdot\bm c_\parallel}.
+ \label{eq:periodic-ratio}
+\end{equation}
+The normal translation phase is already in the Bloch multipliers. For a
+co-polarized specular scan the two solves have the same normal propagation
+and $\Gamma_{\bm 0}=\lambda_i^2$, including its phase.
+Summing $N$ cells embedded in these semi-infinite fields gives
+\begin{equation}
+ F_{\bm h}^{(N)}=B_{\bm h}\frac{1-\Gamma_{\bm h}^N}{1-\Gamma_{\bm h}},
+ \qquad
+ \boxed{F_{\bm h,\rm bulk}^{\rm DWBA}=
+ \frac{B_{\bm h}}{1-\Gamma_{\bm h}}}\quad (|\Gamma_{\bm h}|<1).
+ \label{eq:periodic-sum}
+\end{equation}
+For a lossless propagating solution take the limiting-absorption value.
+At $\Gamma_{\bm h}=1$ a nonzero motif has a bulk Bragg pole in first order.
+Near unity evaluate the denominator as
+$-\operatorname{expm1}(\log\Gamma_{\bm h})$ using a logarithmic phase
+reduced near zero. Optical multiple reflection is included in the fields.
+Repeated scattering by the residual atomic contrast is beyond first order.
+
+If orGUI's optional empirical bulk attenuation is enabled, let $\eta$ be
+its dimensionless exponent per repeat. Retain the existing first-cell
+weights $\exp(\eta s_a)$ for the atom with packed repeat coordinate $s_a$,
+and $\exp(\eta z/c_z)$ inside the slab reference integral at the existing
+crystallographic origin. Both weights acquire $\exp(-m\eta)$ in cell $m$.
+Use those weighted numerators and replace $\Gamma_{\bm h}$ by
+$\ee^{-\eta}\Gamma_{\bm h}$ in the sum. The refractive indices already
+supply optical absorption in $\lambda_i,\lambda_f$.
+
+Add the explicit film and interface amplitudes to
+Eq.~\eqref{eq:periodic-sum} at the common phase origin. In the specular
+co-polarized channel, Eq.~\eqref{eq:specular-reflectivity} combines the
+resulting perturbation with the $r_0$ of Eq.~\eqref{eq:periodic-match}.
+The same two first-cell field solutions serve every bulk repeat. At each
+geometry the optical work is linear in $J$ and the atom sum visits one
+crystallographic motif.
+
+\section{Limits and numerical checks}
+
+\begin{enumerate}
+\item \emph{Homogeneous limit.} Set every $n_j=n$. The physical mode is
+$(1,Y)^{\mathsf T}$, so $T^-=0$ and
+$\lambda_{i,f}=\exp(\ii k_{z,i,f}c_z)$. Then
+$\Gamma_{\bm h}=\exp(-\ii\bm Q^{++}\cdot\bm c)$.
+On the specular rod the finite-slab integrals telescope after division by
+$1-\Gamma_{\bm 0}$, yielding the half-space integral in
+Eq.~\eqref{eq:bulk-reference}. This checks the phase sign and the reference
+normalization independently of the layered example.
+\item \emph{Move one whole repeat across the cut.} Keep the same sample and
+ambient phase origin. Treat the first cell explicitly and attach the
+periodic tail at $b-c_z$ with the proper lateral registry. Its first motif
+is now $\Gamma_{\bm h} B_{\bm h}$. The identity
+$B_{\bm h}+\Gamma_{\bm h}B_{\bm h}/(1-\Gamma_{\bm h})
+=B_{\bm h}/(1-\Gamma_{\bm h})$ and Eq.~\eqref{eq:periodic-eigen} require
+invariance of both the complex DWBA amplitude and $r_0$.
+\item \emph{Independent finite-stack check.} For an absorbing two-slab
+cell with unequal indices, increase the number of explicit repeats in an
+ordinary backed stack until its complex amplitudes converge. Compare $r_0$,
+both electric fields at several depths within the first cell, and the
+atomic and slab-reference contributions individually. Use unequal incident
+and exit angles on a genuine rod and equal angles on the specular rod.
+For a continuum identical to the prepared slabs, the specular perturbation
+vanishes and the total amplitude must equal $r_0$.
+\end{enumerate}

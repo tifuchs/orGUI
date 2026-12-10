@@ -96,7 +96,8 @@ def test_signed_planar_response_matches_perturbed_slab_amplitude(pol):
 
     def reflection(values):
         return CTRoptics.solve_electric_field(
-            values, 10000.0, angles, pol, boundaries=profile.boundaries
+            values, 10000.0, angles, pol, boundaries=profile.boundaries,
+            periodic_layers=profile.periodic_layers
         ).r_S
 
     direct = reflection(edited) - reflection(profile.values)

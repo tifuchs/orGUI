@@ -208,7 +208,8 @@ def _capture(crystal, digest, water_slice_width):
     return (
         records,
         model,
-        StratifiedProfile(_array(profile.values), _array(profile.boundaries)),
+        StratifiedProfile(_array(profile.values), _array(profile.boundaries),
+                          periodic_layers=profile.periodic_layers),
         frozen_water,
         native_profile,
     )
@@ -235,6 +236,7 @@ def _with_frozen_water(base, edited, atomic):
             reference,
             values=edited.values,
             boundaries=edited.boundaries,
+            periodic_layers=edited.periodic_layers,
             widths=_array(np.zeros_like(edited.boundaries)),
             shares=shares,
             fingerprint=digest.digest(),

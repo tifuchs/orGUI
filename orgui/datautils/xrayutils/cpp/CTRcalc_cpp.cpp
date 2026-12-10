@@ -1274,12 +1274,52 @@ void validate_layered_optics(
     }
 }
 
+// One downward translation through the last complete crystalline cell.
+// The two columns propagate the continuous tangential (E,H) state.
+struct BlochMode {
+    complex128 multiplier, field, derivative;
+};
+
+BlochMode periodic_mode(const complex128 *n, const double *edges, const complex128 *kz,
+                        py::ssize_t media, py::ssize_t layers, bool p,
+                        const complex128 *previous = nullptr) {
+    complex128 a = 1., c = 0., b = 0., d = 1.;
+    for (auto j = media - 1 - layers; j < media - 1; ++j) {
+        const double width = edges[j - 1] - edges[j];
+        propagate_optical_state(a, c, n[j], kz[j], width, p, false);
+        propagate_optical_state(b, d, n[j], kz[j], width, p, false);
+    }
+    const auto half_trace = (a + d) * 0.5;
+    const auto split = std::sqrt((a - d) * (a - d) * 0.25 + b * c);
+    auto large = half_trace + split;
+    if (std::abs(half_trace - split) > std::abs(large)) large = half_trace - split;
+    auto eigenmode = [&](complex128 lambda) {
+        BlochMode v{lambda, b, lambda - a};
+        if (std::norm(lambda - d) + std::norm(c) > std::norm(b) + std::norm(lambda - a))
+            v = {lambda, lambda - d, c};
+        const double scale = std::max(std::abs(v.field), std::abs(v.derivative));
+        if (scale == 0.) return BlochMode{lambda, 1., optical_admittance(n[media-2], kz[media-2], p)};
+        return BlochMode{lambda, v.field / scale, v.derivative / scale};
+    };
+    const auto small = 1. / large;
+    if (previous)
+        return eigenmode(std::abs(*previous - small) <= std::abs(*previous - large) ? small : large);
+    auto mode = eigenmode(small);
+    // In an undamped pass band the radiation condition selects inward flux.
+    if (std::abs(std::abs(large) - 1.) < 1.e-12) {
+        if ((std::conj(mode.field) * mode.derivative).real() < 0.)
+            mode = eigenmode(large);
+    }
+    return mode;
+}
+
 // Propagate one angle from the substrate to the incident interface.
 // DWBA also uses the normalized surface state to reconstruct the internal fields.
 complex128 surface_reflection(
     const complex128 *n_data, const double *interface_data, py::ssize_t media,
     double k0, double angle, bool p_polarized, complex128 *layer_kz,
-    complex128 &field_top, complex128 &derivative_top
+    complex128 &field_top, complex128 &derivative_top,
+    py::ssize_t periodic_layers, BlochMode &mode
 ) {
     const complex128 parallel_over_k0 = n_data[0] * std::cos(angle);
     for (py::ssize_t medium = 1; medium < media; ++medium) {
@@ -1289,7 +1329,28 @@ complex128 surface_reflection(
     layer_kz[0] = -k0 * n_data[0] * std::sin(angle);
 
     const complex128 terminal_kz = layer_kz[media - 1];
-    if (p_polarized) {
+    if (periodic_layers) {
+        if (parallel_over_k0.imag() == 0.) {
+            mode = periodic_mode(n_data, interface_data, layer_kz, media, periodic_layers, p_polarized);
+        } else {
+            // Continue the real-tangential-momentum radiation root. A real
+            // angle in absorbing water can produce an inward wave with |lambda| > 1.
+            // Only recompute the wavevectors of the pristine repeat along this path.
+            std::vector<complex128> trial_kz(media);
+            constexpr int steps = 8;
+            for (int step = 0; step < steps; ++step) {
+                const complex128 lateral(parallel_over_k0.real(), parallel_over_k0.imag() * step / steps);
+                for (auto j = media - 1 - periodic_layers; j < media - 1; ++j)
+                    trial_kz[j] = outgoing_layer_kz(n_data[j], lateral, k0);
+                mode = periodic_mode(n_data, interface_data, trial_kz.data(), media, periodic_layers,
+                                     p_polarized, step ? &mode.multiplier : nullptr);
+            }
+            mode = periodic_mode(n_data, interface_data, layer_kz, media, periodic_layers,
+                                 p_polarized, &mode.multiplier);
+        }
+        field_top = mode.field;
+        derivative_top = mode.derivative;
+    } else if (p_polarized) {
         field_top = -terminal_kz / (n_data[media - 1] * n_data[media - 1]);
         derivative_top = complex128(1.0, 0.0);
     } else {
@@ -1317,6 +1378,10 @@ complex128 surface_reflection(
     const complex128 normalization = 2.0 / (
         field_top + derivative_top / incident_admittance
     );
+    if (periodic_layers) {
+        mode.field *= normalization;
+        mode.derivative *= normalization;
+    }
     field_top *= normalization;
     derivative_top *= normalization;
     const complex128 tangential_reflection = 0.5 * (
@@ -1393,10 +1458,12 @@ struct OpticalRunStack {
     std::vector<complex128> indices;
     std::vector<double> interfaces;
 
-    OpticalRunStack(const ComplexArray1D &input_n, const Array1D &input_edges, double rtol)
+    OpticalRunStack(const ComplexArray1D &input_n, const Array1D &input_edges,
+                    double rtol, py::ssize_t periodic_layers)
         : n(input_n.data()), edges(input_edges.data()), media(input_n.size()),
-          keep(retained_media(n, media, rtol)) {
+          keep(retained_media(n, media - periodic_layers, rtol)) {
         if (keep.empty()) return;
+        for (auto i = media - periodic_layers; i < media; ++i) keep.push_back(i);
         for (auto i : keep) {
             indices.push_back(n[i]);
             if (i < media - 1) interfaces.push_back(edges[i]);
@@ -1414,10 +1481,13 @@ py::array_t<complex128> solve_layered_reflection(
     const Array1D &alpha,
     const std::string &polarization,
     std::optional<int> threads,
-    double slab_skip_rtol
+    double slab_skip_rtol,
+    py::ssize_t periodic_layers
 ) {
+    if (periodic_layers < 0 || periodic_layers > refractive_indices.size() - 2)
+        throw py::value_error("invalid number of periodic substrate slabs");
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
-    const OpticalRunStack stack(refractive_indices, z_interfaces, slab_skip_rtol);
+    const OpticalRunStack stack(refractive_indices, z_interfaces, periodic_layers ? 0. : slab_skip_rtol, periodic_layers);
     const auto media = stack.media;
     const auto points = alpha.shape(0);
     const auto *angles = alpha.data();
@@ -1428,8 +1498,9 @@ py::array_t<complex128> solve_layered_reflection(
         std::vector<complex128> layer_kz(media);
         for (py::ssize_t point = begin; point < end; ++point) {
             complex128 field, derivative;
+            BlochMode mode{};
             r[point] = surface_reflection(stack.n, stack.edges, media, k0, angles[point],
-                                          p_polarized, layer_kz.data(), field, derivative);
+                                          p_polarized, layer_kz.data(), field, derivative, periodic_layers, mode);
         }
     });
     return reflection;
@@ -1442,8 +1513,11 @@ py::tuple solve_layered_electric_field(
     const Array1D &alpha,
     const std::string &polarization,
     std::optional<int> threads,
-    double slab_skip_rtol
+    double slab_skip_rtol,
+    py::ssize_t periodic_layers
 ) {
+    if (periodic_layers < 0 || periodic_layers > refractive_indices.size() - 2)
+        throw py::value_error("invalid number of periodic substrate slabs");
     validate_layered_optics(refractive_indices, z_interfaces, k0, alpha, polarization);
     const auto media = refractive_indices.shape(0);
     const auto points = alpha.shape(0);
@@ -1454,9 +1528,11 @@ py::tuple solve_layered_electric_field(
     auto A_minus_over_kz = py::array_t<complex128>({media, points});
     auto reflection = py::array_t<complex128>(points);
     auto transmission = py::array_t<complex128>(points);
+    auto bloch = py::array_t<complex128>(periodic_layers ? points : 0);
+    auto *multipliers = bloch.mutable_data();
     auto z_reference = py::array_t<double>(media);
 
-    const OpticalRunStack stack(refractive_indices, z_interfaces, slab_skip_rtol);
+    const OpticalRunStack stack(refractive_indices, z_interfaces, periodic_layers ? 0. : slab_skip_rtol, periodic_layers);
     const ComplexArray1D effective = slab_skip_rtol > 0.0 && !stack.keep.empty()
         ? effective_refractive_indices(refractive_indices, slab_skip_rtol)
         : refractive_indices;
@@ -1483,9 +1559,10 @@ py::tuple solve_layered_electric_field(
         std::vector<complex128> derivative_reference(media);
         for (py::ssize_t point = begin; point < end; ++point) {
             complex128 field_top, derivative_top;
+            BlochMode mode{};
             reflection_data[point] = surface_reflection(
                 stack.n, stack.edges, stack.media, k0, alpha_data[point], p_polarized,
-                layer_kz.data(), field_top, derivative_top
+                layer_kz.data(), field_top, derivative_top, periodic_layers, mode
             );
             // DWBA needs waves referenced to each original interface. Expand
             // the run wavevectors in place before the forward field pass.
@@ -1499,7 +1576,7 @@ py::tuple solve_layered_electric_field(
             derivative_reference[0] = derivative_top;
             complex128 field_at_interface = field_top;
             complex128 derivative_at_interface = derivative_top;
-            for (py::ssize_t interface = 0; interface < media - 1; ++interface) {
+            for (py::ssize_t interface = 0; !periodic_layers && interface < media - 1; ++interface) {
                 field_reference[interface + 1] = field_at_interface;
                 derivative_reference[interface + 1] = derivative_at_interface;
                 if (interface + 1 < media - 1) {
@@ -1518,6 +1595,19 @@ py::tuple solve_layered_electric_field(
                 }
             }
 
+            if (periodic_layers) {
+                multipliers[point] = mode.multiplier;
+                // Reconstruct from the matched interior state, avoiding
+                // cancellation of exponentially growing evanescent branches.
+                field_reference.back() = mode.field;
+                derivative_reference.back() = mode.derivative;
+                for (auto j = media - 2; j > 0; --j) {
+                    propagate_optical_state(mode.field, mode.derivative, n_data[j], layer_kz[j],
+                                            interface_data[j-1] - interface_data[j], p_polarized, true);
+                    field_reference[j] = mode.field;
+                    derivative_reference[j] = mode.derivative;
+                }
+            }
             for (py::ssize_t medium = 0; medium < media; ++medium) {
                 const complex128 medium_kz = layer_kz[medium];
                 kz_data[medium * points + point] = medium_kz;
@@ -1552,6 +1642,8 @@ py::tuple solve_layered_electric_field(
             }
             plus_data[point] = complex128(1.0, 0.0);
             minus_data[point] = reflection_data[point];
+            transmission_data[point] = field_reference[media - 1];
+            if (periodic_layers) continue;
             plus_data[(media - 1) * points + point] = field_reference[media - 1];
             minus_data[(media - 1) * points + point] = complex128(0.0, 0.0);
             if (terminal_kz != complex128(0.0, 0.0)) {
@@ -1568,6 +1660,8 @@ py::tuple solve_layered_electric_field(
             transmission_data[point] = field_reference[media - 1];
         }
     });
+    if (periodic_layers) return py::make_tuple(kz, A_plus, A_minus, A_plus_over_kz,
+        A_minus_over_kz, z_reference, reflection, transmission, bloch);
     return py::make_tuple(
         kz,
         A_plus,
@@ -1798,13 +1892,13 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
     module.def("solve_layered_reflection", &solve_layered_reflection,
                py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
                py::arg("alpha"), py::arg("polarization"), py::arg("threads") = py::none(),
-               py::arg("slab_skip_rtol") = 0.0,
+               py::arg("slab_skip_rtol") = 0.0, py::arg("periodic_layers") = 0,
                "Return complex specular amplitudes at glancing angles in radians.");
     module.def("effective_refractive_indices", &effective_refractive_indices);
     module.def("solve_layered_electric_field", &solve_layered_electric_field,
                py::arg("refractive_indices"), py::arg("z_interfaces"), py::arg("k0"),
                py::arg("alpha"), py::arg("polarization"), py::arg("threads") = py::none(),
-               py::arg("slab_skip_rtol") = 0.0);
+               py::arg("slab_skip_rtol") = 0.0, py::arg("periodic_layers") = 0);
     module.def("sample_layered_electric_field", &sample_layered_electric_field);
     module.def("_structural_optical_profile", &structural_optical_profile);
     module.def(
@@ -1854,7 +1948,8 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
         py::arg("bulk_weight"),
         py::arg("bulk_repeat_coordinate"),
         py::arg("bulk_repeat"),
-        py::arg("finite_cache") = nullptr);
+        py::arg("finite_cache") = nullptr, py::arg("periodic_layers") = 0,
+        py::arg("bloch_i") = ComplexArray1D(0), py::arg("bloch_f") = ComplexArray1D(0));
     module.def("_dwba_motif_work", []() {
         py::dict result;
         result["finite_cache_hits"] = dwba_motif_work.finite_cache_hits;

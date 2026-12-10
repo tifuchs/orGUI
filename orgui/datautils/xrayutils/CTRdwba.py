@@ -423,15 +423,46 @@ def _combine_tagged(values, shares, z_tolerance=0.6, density_count=None):
     return np.ascontiguousarray(combined), np.ascontiguousarray(combined_shares)
 
 
-def _stratify_tagged(profile, shares, delta_tolerance, beta_tolerance):
+def _periodic_bulk_rows(values, shares, period, components, intervals):
+    """Keep one complete pristine optical period below all finite material (Ã…)."""
+    z = values[:, 0]
+    top = z.max()
+    # Recover one period of the native repeated bulk inventory. Use actual
+    # structural planes, including coincident rows and their separate shares.
+    take = z > top - period + 1.e-10 * period
+    cell, tagged = _combine_tagged(values[take], shares[:, take])
+    if len(cell) < 2 or (np.ptp(cell[:, 1]) <= _OPTICAL_DELTA_TOLERANCE
+                         and np.ptp(cell[:, 2]) <= _OPTICAL_BETA_TOLERANCE):
+        return values, shares, 0.
+    lowest = min([cell[0, 0], *(v[:, 0].min() for v in components),
+                  *(np.min(z - w / 2) for _, z, w, _ in intervals)])
+    cycles = max(2, int(np.ceil((cell[0, 0] - lowest) / period)) + 2)
+    ghost = cell[-1:].copy()
+    ghost[:, 0] -= (cycles + 1) * period
+    rows = np.tile(cell, (cycles + 1, 1))
+    rows[:, 0] -= np.repeat(np.arange(cycles, -1, -1), len(cell)) * period
+    tags = np.tile(tagged, (1, cycles + 1, 1))
+    return (
+        np.vstack((ghost, rows)),
+        np.concatenate((tagged[:, -1:], tags), axis=1),
+        period,
+    )
+
+
+def _stratify_tagged(profile, shares, delta_tolerance, beta_tolerance, period=0.):
     profile = np.asarray(profile, dtype=np.float64)
     shares = np.asarray(shares, dtype=np.float64)
     boundaries = profile_boundaries(profile)
+    periodic_layers = 0
+    if period:
+        periodic_layers = int(np.argmin(abs(boundaries - boundaries[0] - period)))
+        if abs(boundaries[periodic_layers] - boundaries[0] - period) > 1.e-9 * period:
+            raise ValueError("Periodic substrate has inconsistent slab boundaries")
     if delta_tolerance is None or len(profile) <= 3:
         return (
             StratifiedProfile(
                 np.ascontiguousarray(profile.copy()),
-                np.ascontiguousarray(boundaries),
+                np.ascontiguousarray(boundaries), periodic_layers=periodic_layers,
             ),
             np.ascontiguousarray(shares.copy()),
         )
@@ -449,7 +480,7 @@ def _stratify_tagged(profile, shares, delta_tolerance, beta_tolerance):
         stop = start
         delta_min = delta_max = profile[start, 1]
         beta_min = beta_max = profile[start, 2]
-        while stop < last_finite:
+        while stop < last_finite and start > periodic_layers:
             candidate = stop + 1
             next_delta_min = min(delta_min, profile[candidate, 1])
             next_delta_max = max(delta_max, profile[candidate, 1])
@@ -482,6 +513,7 @@ def _stratify_tagged(profile, shares, delta_tolerance, beta_tolerance):
         StratifiedProfile(
             np.ascontiguousarray(np.asarray(values, dtype=np.float64)),
             np.ascontiguousarray(np.asarray(inherited_boundaries, dtype=np.float64)),
+            periodic_layers=periodic_layers,
         ),
         np.ascontiguousarray(np.stack(tagged, axis=1)),
     )
@@ -1421,8 +1453,10 @@ class DWBAState:
             )
         return tuple(result)
 
-    def _atomic_model_snapshot(self, *, raw_structure=False, already_stacked=False):
-        if not raw_structure and self._batch_depth and self._batch_snapshot is not None:
+    def _atomic_model_snapshot(self, *, raw_structure=False, already_stacked=False,
+                               tolerances=None):
+        cacheable = self._batch_depth and tolerances is None and not raw_structure
+        if cacheable and self._batch_snapshot is not None:
             if self._crystal._stack_policy is not None:
                 # Batches prohibit model mutation, but must not let a cached
                 # snapshot conceal invalid strict geometry if a caller does
@@ -1450,7 +1484,7 @@ class DWBAState:
                     model.reference_shares, model.layer_reference_shares)
                 + geometry + repr(descriptors).encode("utf-8"))
             snapshot = records, model, profile
-            if self._batch_depth:
+            if cacheable:
                 self._batch_snapshot = snapshot
             return snapshot
         records = self._live_records(already_stacked=already_stacked)
@@ -1470,7 +1504,17 @@ class DWBAState:
         assembly_count = len(assembly_layout)
         bulk_slots = [(slot, layer) for slot, (owner, layer) in enumerate(layout)
                       if owner == 0]
-        if not self._crystal.uc_surface_list:
+        period = 0.
+        water = next((r.cell for r in records if r.role == "water"), None)
+        bare = not self._crystal.uc_surface_list
+        uniform_bulk = len(bulk_slots) == 1
+        if (bare or water is not None) and not uniform_bulk:
+            one = records[0].cell.optical_profile_asbulk(noUC=1)
+            uniform_bulk = (np.ptp(one[:, 1]) <= _OPTICAL_DELTA_TOLERANCE
+                            and np.ptp(one[:, 2]) <= _OPTICAL_BETA_TOLERANCE)
+        bare_water = (len(records) == 2 and water is not None
+                      and uniform_bulk)
+        if bare and uniform_bulk:
             profile = homogeneous_bulk_profile(records[0].cell)
             shares = np.zeros((slot_count, 2, 2), dtype=np.float64)
             for slot, layer in bulk_slots:
@@ -1484,7 +1528,7 @@ class DWBAState:
                 shares[slot, 0] = partial.values[0, 1:]
             stratified = profile
         else:
-            if len(records) == 2 and records[-1].role == "water":
+            if bare_water:
                 bulk_profile = homogeneous_bulk_profile(records[0].cell).values[:1]
             else:
                 bulk_profile = self._cell_profile(records[0].cell, kind="bulk")
@@ -1495,7 +1539,7 @@ class DWBAState:
                 cell = _masked_layer_cell(records[0].cell, layer)
                 partial = (
                     homogeneous_bulk_profile(cell).values[:1]
-                    if len(records) == 2 and records[-1].role == "water"
+                    if bare_water
                     else self._cell_profile(records[0].cell, layer=layer, kind="bulk")
                 )
                 bulk_shares[slot] = partial[:, 1:]
@@ -1515,6 +1559,24 @@ class DWBAState:
                 if len(values):
                     component_values.append(values)
                     component_shares.append(tagged)
+            if not raw_structure and not uniform_bulk:
+                repeat = float(records[0].cell.a[2])
+                # optical_profile_asbulk emits complete unit cells, starting
+                # with the surface cell. Preserve any basis planes outside its
+                # first normal period as an explicit termination.
+                first_cell = bulk_profile[:len(bulk_slots), 0]
+                cap = bulk_profile[:, 0] >= first_cell.min() + repeat - 1.e-10 * repeat
+                if np.any(cap):
+                    component_values.append(bulk_profile[cap])
+                    component_shares.append(bulk_shares[:, cap])
+                    bulk_profile, bulk_shares = bulk_profile[~cap], bulk_shares[:, ~cap]
+                component_values[0], component_shares[0], period = _periodic_bulk_rows(
+                    bulk_profile,
+                    bulk_shares,
+                    repeat,
+                    component_values[1:],
+                    plane_intervals,
+                )
             structural, shares = _combine_tagged(
                 np.concatenate(component_values, axis=0),
                 np.concatenate(component_shares, axis=1),
@@ -1569,20 +1631,21 @@ class DWBAState:
                 from ._CTRwater_dwba import _with_water_reference
                 water = next(record.cell for record in records
                              if record.role == "water")
-                if water.optical_reference != "erf" or water.basis[2] == 0:
+                if period or water.optical_reference != "erf" or water.basis[2] == 0:
                     # Reuse exactly the dry solid reference. Molecular water
                     # must not restore every repeated solid-cell boundary.
                     structural, shares = _stratify_tagged(
                         structural, shares, _OPTICAL_DELTA_TOLERANCE,
-                        _OPTICAL_BETA_TOLERANCE,
+                        _OPTICAL_BETA_TOLERANCE, period,
                     )
                 stratified, shares = _with_water_reference(structural, shares, records)
                 from ._CTRwater_continuous import _make_continuous
                 stratified, shares = _make_continuous(stratified, shares, records)
             else:
+                delta_tol, beta_tol = tolerances or (
+                    _OPTICAL_DELTA_TOLERANCE, _OPTICAL_BETA_TOLERANCE)
                 stratified, shares = _stratify_tagged(
-                    structural, shares, _OPTICAL_DELTA_TOLERANCE,
-                    _OPTICAL_BETA_TOLERANCE,
+                    structural, shares, delta_tol, beta_tol, period,
                 )
         if not np.allclose(
             shares.sum(axis=0), stratified.values[:, 1:], rtol=2e-14, atol=1e-18
@@ -1612,7 +1675,7 @@ class DWBAState:
             layer_reference_layout=layout,
         )
         snapshot = records, model, stratified
-        if self._batch_depth:
+        if cacheable:
             self._batch_snapshot = snapshot
         return snapshot
 
@@ -1637,6 +1700,8 @@ class DWBAState:
             dtype=np.float64,
         )
         fingerprint = _hash_arrays(values, boundaries, energy_bytes, simplification)
+        if profile.periodic_layers:
+            fingerprint += np.int64(profile.periodic_layers).tobytes()
         if profile.continuous is not None:
             fingerprint += profile.continuous.fingerprint
         cached = self._reference_cache.get(fingerprint)
@@ -1650,7 +1715,9 @@ class DWBAState:
         if slab_solver:
             n = _effective_indices(n, rtol, getattr(profile.continuous, "widths", None))
         reference = PreparedOpticalReference(
-            profile=StratifiedProfile(values, boundaries),
+            profile=StratifiedProfile(
+                values, boundaries, periodic_layers=profile.periodic_layers
+            ),
             n=_readonly_array(n, np.complex128),
             slab_skip_rtol=rtol,
             energy_eV=energy_eV,
@@ -1683,6 +1750,10 @@ class DWBAState:
             t_S=complex(np.asarray(field.t_S)[index]),
             polarization=field.polarization,
             angle_shape=(),
+            periodic_layers=field.periodic_layers,
+            bloch_multiplier=(
+                field.bloch_multiplier[index] if field.periodic_layers else None
+            ),
             _A_plus_over_kz=_readonly_array(
                 np.asarray(field._A_plus_over_kz)[:, index]
             ),
@@ -1708,15 +1779,23 @@ class DWBAState:
             A_plus=stack("A_plus"),
             A_minus=stack("A_minus"),
             r_S=_readonly_array(
-                np.asarray([field.r_S for field in fields], dtype=np.complex128)
-                .reshape(shape)
+                np.asarray(
+                    [field.r_S for field in fields], dtype=np.complex128
+                ).reshape(shape)
             ),
             t_S=_readonly_array(
-                np.asarray([field.t_S for field in fields], dtype=np.complex128)
-                .reshape(shape)
+                np.asarray(
+                    [field.t_S for field in fields], dtype=np.complex128
+                ).reshape(shape)
             ),
             polarization=first.polarization,
             angle_shape=shape,
+            periodic_layers=first.periodic_layers,
+            bloch_multiplier=(
+                _readonly_array([f.bloch_multiplier for f in fields]).reshape(shape)
+                if first.periodic_layers
+                else None
+            ),
             _A_plus_over_kz=stack("_A_plus_over_kz"),
             _A_minus_over_kz=stack("_A_minus_over_kz"),
         )
@@ -1777,6 +1856,7 @@ class DWBAState:
                 polarization,
                 boundaries=reference.profile.boundaries,
                 slab_skip_rtol=reference.slab_skip_rtol,
+                periodic_layers=reference.profile.periodic_layers,
             )
             if not np.array_equal(solved.n, reference.n):
                 raise RuntimeError("The solved field does not use its frozen n0.")
@@ -1984,8 +2064,9 @@ class DWBAState:
                 field_f.n, reference.n
             ):
                 raise RuntimeError("The exit field does not share the frozen n0.")
-            if np.any(np.asarray(field_i.A_minus)[-1] != 0.0) or np.any(
-                np.asarray(field_f.A_minus)[-1] != 0.0
+            if not reference.profile.periodic_layers and (
+                np.any(np.asarray(field_i.A_minus)[-1] != 0.0)
+                or np.any(np.asarray(field_f.A_minus)[-1] != 0.0)
             ):
                 raise RuntimeError(
                     "The terminal substrate must satisfy A_i_minus=A_f_minus=0."
@@ -2725,6 +2806,10 @@ class DWBAState:
                 packed["bulk_repeat_coordinate"],
                 packed["bulk_repeat"],
                 self._batch_native if self._batch_depth and self._batch_reuse else None,
+                **(dict(periodic_layers=prepared.field_i.periodic_layers,
+                        bloch_i=np.ravel(prepared.field_i.bloch_multiplier),
+                        bloch_f=np.ravel(prepared.field_f.bloch_multiplier))
+                   if prepared.field_i.periodic_layers else {}),
             )
         return atomic, reference
 

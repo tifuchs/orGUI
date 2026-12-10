@@ -237,8 +237,11 @@ def test_continuous_dwba_against_fine_slabs(pol, terraces, kind, monkeypatch):
     shares = _scale(10000.0) * np.stack((density.real, density.imag), axis=-1)
     shares[:, 0] = prepared._atomic_model.reference_shares[:, -1]
     shares[:, -1] = prepared._atomic_model.reference_shares[:, 0]
-    profile = StratifiedProfile(values, edges)
-    fields = solve_electric_field(values, 10000.0, angles, pol, boundaries=edges)
+    # Refining the grid splits the pristine repeat into more optical slabs.
+    layers = np.searchsorted(edges, spec.boundaries[spec.periodic_layers])
+    profile = StratifiedProfile(values, edges, periodic_layers=layers)
+    fields = solve_electric_field(values, 10000.0, angles, pol, boundaries=edges,
+                                  periodic_layers=layers)
     ref = replace(
         prepared.reference, profile=profile, n=n[::-1].copy(), continuous=None
     )

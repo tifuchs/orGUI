@@ -35,7 +35,12 @@ class _SlabErfReference(_WaterReference):
     def solve(self, angles, polarization):
         """Return the waves on the rendered density profile at angles in radians."""
         return solve_electric_field(
-            self.values, self.water._E, angles, polarization, boundaries=self.boundaries
+            self.values,
+            self.water._E,
+            angles,
+            polarization,
+            boundaries=self.boundaries,
+            periodic_layers=self.periodic_layers,
         )
 
 
@@ -75,6 +80,7 @@ def _owned_profile_reference(atomic, base, grid):
         values=grid.values,
         boundaries=grid.boundaries,
         shares=atomic.reference_shares[:, ::-1],
+        periodic_layers=grid.periodic_layers,
         fingerprint=b"shared-profile" + spec.fingerprint,
     )
     if isinstance(spec, _AnalyticWaterReference):

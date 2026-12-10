@@ -76,11 +76,12 @@ def test_terrace_local_cap_matches_common_field_derivative(pol):
     z = np.r_[edges[0] - 1, (edges[1:] + edges[:-1]) / 2, edges[-1] + 1]
 
     def values(profile):
-        return profile.values[np.searchsorted(profile.boundaries, z), 1:]
+        return profile.values[profile._rows_at(z), 1:]
 
     def amplitude(optics):
         return solve_electric_field(
-            np.column_stack((z, optics)), 10000.0, angles, pol, boundaries=edges
+            np.column_stack((z, optics)), 10000.0, angles, pol, boundaries=edges,
+            periodic_layers=mean.periodic_layers
         ).r_S
 
     def response(direction):

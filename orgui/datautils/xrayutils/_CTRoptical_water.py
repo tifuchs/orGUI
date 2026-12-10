@@ -183,6 +183,7 @@ def freeze_water(records, model, profile, step):
         edges = _merge_edges(
             profile.boundaries, np.concatenate([candidates, *features])
         )
+        edges, layers = profile._extend_bulk_grid(edges)
         z = np.r_[edges[0] - 1.0, (edges[:-1] + edges[1:]) / 2, edges[-1] + 1.0]
         model = _regrid_model(model, profile, z)
         # Conservatively average each frozen local column over the final grid.
@@ -206,7 +207,8 @@ def freeze_water(records, model, profile, step):
         # Native atom shares keep their original sharp solid interfaces.
         # The frozen liquid replaces its own tagged contribution exactly once.
         solid = np.delete(model.reference_shares[:, ::-1], i, axis=0).sum(axis=0)
-        profile = StratifiedProfile(np.column_stack([z, solid + total[:, :2]]), edges)
+        profile = StratifiedProfile(np.column_stack([z, solid + total[:, :2]]), edges,
+                                    periodic_layers=layers)
     frozen = FrozenWater(
         kind,
         None,

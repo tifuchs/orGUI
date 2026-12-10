@@ -64,9 +64,11 @@ def _readonly(array):
     return array
 
 
-def _profile(z, optics, edges):
+def _profile(z, optics, edges, periodic_layers=0):
     return CTRoptics.StratifiedProfile(
-        _readonly(np.column_stack([z, optics])), _readonly(edges)
+        _readonly(np.column_stack([z, optics])),
+        _readonly(edges),
+        periodic_layers=periodic_layers,
     )
 
 
@@ -91,15 +93,22 @@ def _propagation_profile(total, baseline):
     edges = total.boundaries[:keep]
     z = np.r_[total.z[:keep], edges[-1] + max(1.0, abs(edges[-1]) * 1e-12)]
     return _profile(
-        z, np.vstack([total.values[:keep, 1:], total.values[-1:, 1:]]), edges
+        z,
+        np.vstack([total.values[:keep, 1:], total.values[-1:, 1:]]),
+        edges,
+        total.periodic_layers,
     )
 
 
 def _identity(profile):
     # Solver and phase depend on the true boundaries and optical constants.
     continuous = profile.continuous
-    return (profile.boundaries.tobytes(), profile.values[:, 1:].tobytes(),
-            continuous.fingerprint if continuous is not None else None)
+    return (
+        profile.periodic_layers,
+        profile.boundaries.tobytes(),
+        profile.values[:, 1:].tobytes(),
+        continuous.fingerprint if continuous is not None else None,
+    )
 
 
 def _state_key(state):
@@ -153,7 +162,10 @@ def _render_state(state, modifiers, step):
         [*(shape.edges(step) for shape, _, _ in pieces), *wet_edges],
         baseline.boundaries,
     )
-    row = np.searchsorted(baseline.boundaries, z)
+    if baseline.periodic_layers:
+        edges, _ = baseline._extend_bulk_grid(edges)
+        edges, z = _grid([], edges)
+    row = baseline._rows_at(z)
     rho = np.zeros(len(z))
     optical = np.zeros((len(z), 2))
     for film, gain in gains:
@@ -169,7 +181,9 @@ def _render_state(state, modifiers, step):
         optical += change[:, :2]
         liquid_rho = change[:, 2]
     return (
-        _profile(z, baseline.values[row, 1:] + optical, edges),
+        _profile(
+            z, baseline.values[row, 1:] + optical, edges, baseline.periodic_layers
+        ),
         _readonly(rho),
         _readonly(optical),
         _readonly(liquid_rho),
@@ -183,19 +197,23 @@ def _native_with_edits(native, baseline, total):
         return native
     if spec is None:
         return total
-    delta = total.values[:, 1:] - baseline.values[
-        np.searchsorted(baseline.boundaries, total.z), 1:
-    ]
+    delta = total.values[:, 1:] - baseline.values[baseline._rows_at(total.z), 1:]
     jumps = np.any(np.diff(delta, axis=0) != 0, axis=1)
     if not np.any(jumps):
         return native
     edges, z = _grid([total.boundaries[jumps]], native.boundaries)
-    rows = np.searchsorted(native.boundaries, z)
-    extra = delta[np.searchsorted(total.boundaries, z)]
+    edges, layers = native._extend_bulk_grid(edges)
+    edges, z = _grid([], edges)
+    rows = native._rows_at(z)
+    extra = delta[total._rows_at(z)]
     optical = native.values[rows, 1:] + extra
-    changes = dict(boundaries=edges, shares=spec.shares[:, rows],
-                   fingerprint=spec.fingerprint + hashlib.blake2b(
-                       edges.tobytes() + extra.tobytes(), digest_size=20).digest())
+    changes = dict(
+        boundaries=edges,
+        shares=spec.shares[:, rows],
+        periodic_layers=layers,
+        fingerprint=spec.fingerprint
+        + hashlib.blake2b(edges.tobytes() + extra.tobytes(), digest_size=20).digest(),
+    )
     if hasattr(spec, "widths"):
         widths = np.zeros_like(edges)
         widths[np.searchsorted(edges, native.boundaries)] = spec.widths
@@ -208,7 +226,7 @@ def _native_with_edits(native, baseline, total):
         optical[1:-1] = (
             np.column_stack([1 - index.real, -index.imag])[1:-1] + extra[1:-1]
         )
-    grid = _profile(z, optical, edges)
+    grid = _profile(z, optical, edges, layers)
     return replace(grid, continuous=replace(spec, values=grid.values, **changes))
 
 
@@ -223,14 +241,17 @@ def _common_profile(group, states):
     if not edited:
         return group.common
     edges, z = _grid([s.total.boundaries for s, _ in edited], group.common.boundaries)
-    optical = group.common.values[
-        np.searchsorted(group.common.boundaries, z), 1:
-    ].copy()
+    if group.common.periodic_layers:
+        edges, _ = group.common._extend_bulk_grid(edges)
+        edges, z = _grid([], edges)
+    optical = group.common.values[group.common._rows_at(z), 1:].copy()
     for state, weight in edited:
         optical += (
             weight * state.extra_optics[np.searchsorted(state.total.boundaries, z)]
         )
-    return _propagation_profile(_profile(z, optical, edges), group.common)
+    return _propagation_profile(
+        _profile(z, optical, edges, group.common.periodic_layers), group.common
+    )
 
 
 class OpticalProfileModel(OpticalModifierParameters):

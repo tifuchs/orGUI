@@ -42,6 +42,7 @@ class ContinuousElectricField:
     solver: str
     _sample: object = field(repr=False)
     _waves: object = field(repr=False, default=None)
+    bloch_multiplier: np.ndarray | None = None
 
     def __post_init__(self):
         for name in ("r_S", "t_S", "alpha"):
@@ -175,6 +176,7 @@ def solve_continuous_field(
     constant_permittivity=None,
     slab_skip_rtol=None,
     _segment_propagator=None,
+    _periodic_field=None,
 ):
     """Solve Maxwell's planar s or p field for a supplied dielectric profile.
 
@@ -228,10 +230,27 @@ def solve_continuous_field(
     kt = k0 * n_ambient * np.sin(angles)
     count = len(angles)
     p = polarization == "p"
-    initial = np.r_[np.ones(count, complex), 1j * kb / (n_substrate**2 if p else 1)]
+    down, up = np.ones(count, complex), np.zeros(count, complex)
+    multiplier = None
+    if _periodic_field is not None:
+        # Match E (s) or H (p) and its Maxwell derivative to the two
+        # travelling branches at the bottom of a pristine slab period.
+        down, up = _periodic_field.A_plus[-1], _periodic_field.A_minus[-1]
+        scale = np.maximum(abs(down), abs(up))
+        down, up = down / scale, up / scale
+        multiplier = _periodic_field.bloch_multiplier
+        period = (_periodic_field.z_interfaces[-1-_periodic_field.periodic_layers]
+                  - _periodic_field.z_interfaces[-1])
+    initial = np.r_[down + up, 1j * kb * (down - up) / (n_substrate**2 if p else 1)]
 
     def rhs(z, y):
         """Return the first-order Maxwell system at physical z."""
+        # DOP853 samples both endpoints. Take their one-sided permittivity
+        # inside this interval when a sharp solid interface coincides with it.
+        if z <= left:
+            z = np.nextafter(left, right)
+        elif z >= right:
+            z = np.nextafter(right, left)
         eps = complex(epsilon(z))
         first, second = y[:count], y[count:]
         if p:
@@ -315,7 +334,7 @@ def solve_continuous_field(
     r = reflected / incident * np.exp(2j * kt * (upper - z_reference))
     # In the Renaud p basis magnetic amplitudes have the same reflection sign.
     t = (
-        normalization
+        normalization * down
         * np.exp(-1j * kb * (lower - z_reference))
         * (n_ambient / n_substrate if p else 1)
     )
@@ -323,6 +342,9 @@ def solve_continuous_field(
     def states(z):
         """Evaluate matched field states with the angle axis first."""
         flat = z.ravel()
+        if multiplier is not None:
+            repeats = np.maximum(0., np.ceil((lower - flat) / period))
+            flat = np.maximum(lower, flat + repeats * period)
         y = np.empty((2 * count, flat.size), complex)
         below, above = flat < lower, flat > upper
         y[:, below] = initial[:, None] * np.tile(
@@ -340,12 +362,16 @@ def solve_continuous_field(
         for index in np.unique(indices):
             selected = inside[indices == index]
             y[:, selected] = solutions[index](flat[selected])
+        if multiplier is not None:
+            y *= np.tile(multiplier, 2)[:, None] ** repeats
         y *= np.tile(normalization, 2)[:, None]
         return y
 
     def permittivity(z):
         """Sample the profile with homogeneous asymptotes outside bounds."""
         flat = z.ravel()
+        if multiplier is not None:
+            flat = np.where(flat < lower, lower + np.mod(flat - lower, period), flat)
         try:
             eps = np.broadcast_to(epsilon(flat), flat.shape).astype(complex).copy()
         except (TypeError, ValueError):
@@ -403,6 +429,7 @@ def solve_continuous_field(
         "numerical",
         sample,
         waves,
+        multiplier,
     )
 
 

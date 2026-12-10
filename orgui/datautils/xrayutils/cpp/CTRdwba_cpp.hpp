@@ -713,7 +713,9 @@ py::tuple unitcell_F_DWBA_records(
     const Array1D &bulk_weight,
     const Array1D &bulk_repeat_coordinate,
     const Array1D &bulk_repeat,
-    DWBAFiniteCache *finite_cache = nullptr
+    DWBAFiniteCache *finite_cache = nullptr, py::ssize_t periodic_layers = 0,
+    const ComplexArray1D &bloch_i = ComplexArray1D(0),
+    const ComplexArray1D &bloch_f = ComplexArray1D(0)
 ) {
     const auto threads = resolve_ctr_threads();
     // Keep dense single-channel scans on the branch-free instantiation. The
@@ -730,7 +732,7 @@ py::tuple unitcell_F_DWBA_records(
         attenuation, basis, f_factors, finite_positions,
         finite_atom_index, finite_record_index, finite_weight, bulk_positions,
         bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat,
-        threads, finite_cache);
+        periodic_layers, bloch_i, bloch_f, threads, finite_cache);
     }
     return unitcell_F_DWBA_records_uncached(
         Q_parallel, is_specular, reference_refractive_indices, field_i_index,
@@ -742,5 +744,5 @@ py::tuple unitcell_F_DWBA_records(
         polarization_f, reference_delta_beta, reference_area, semi_infinite,
         attenuation, basis, f_factors, finite_positions,
         finite_atom_index, finite_record_index, finite_weight, bulk_positions,
-        bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat, threads);
+        bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat, periodic_layers, bloch_i, bloch_f, threads);
 }

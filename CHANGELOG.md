@@ -7,6 +7,10 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- XRR and DWBA now propagate through a repeating layered substrate. This
+  removes fringes from the artificial bottom interface and sums the bulk
+  DWBA amplitude over the same infinite crystal.
+
 - XRR and DWBA merge optically identical slabs during propagation. Use
   `slab_skipping(rtol)` to fit with a relative tolerance on both delta and beta.
 

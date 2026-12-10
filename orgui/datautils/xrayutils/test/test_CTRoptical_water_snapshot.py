@@ -136,16 +136,22 @@ def test_coincident_tanh_water_only_smooths_liquid_against_maxwell_equations():
     for pol in ("s", "p"):
         # Integrate the original continuous water plus sharp solid permittivity.
         # The native tanh closed form instead smooths their combined jump here.
+        periodic = solve_electric_field(
+            state.profile.values, native.energy, angles, pol, state.profile.boundaries,
+            periodic_layers=state.profile.periodic_layers)
+        lower = state.profile.boundaries[0]
+        interfaces = np.union1d(native.boundaries, state.profile.boundaries[
+            state.profile.boundaries < native.boundaries[0]])
         expected = solve_continuous_field(
             native.epsilon,
-            native.bounds(),
-            1 - complex(*profile.values[0, 1:]),
+            (lower, native.bounds()[1]),
+            periodic.n[-1],
             1 - complex(*profile.values[-1, 1:]),
             native.energy,
             angles,
             pol,
             z_reference=state.profile.boundaries[-1],
-            interfaces=native.boundaries,
+            interfaces=interfaces, _periodic_field=periodic,
         )
         fitted = solve_electric_field(
             state.profile.values,
@@ -153,6 +159,7 @@ def test_coincident_tanh_water_only_smooths_liquid_against_maxwell_equations():
             angles,
             pol,
             boundaries=state.profile.boundaries,
+            periodic_layers=state.profile.periodic_layers,
         )
         np.testing.assert_allclose(
             abs(fitted.r_S) ** 2, abs(expected.r_S) ** 2, atol=2e-8, rtol=2e-6

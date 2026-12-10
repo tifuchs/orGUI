@@ -2103,12 +2103,18 @@ class SXRDCrystal(_IncCrystal):
         if self._uses_optical_profile() or self._has_smooth_water():
             return self._live_optical_profile()._native_reference()
         if delta_tolerance == 1e-9 and beta_tolerance in (None, 1e-9):
+            if not self.uc_surface_list and len(self.uc_bulk.layers) == 1:
+                return homogeneous_bulk_profile(self.uc_bulk)
             return self._live_optical_profile()._native_reference()
         if self._has_height_boundary():
             from .CTRoptics import _stratify_at_boundaries
             profile = self.dwba._atomic_model_snapshot()[2]
             return _stratify_at_boundaries(
-                profile.values, profile.boundaries, delta_tolerance, beta_tolerance)
+                profile.values, profile.boundaries, delta_tolerance, beta_tolerance,
+                periodic_layers=profile.periodic_layers)
+        if len(self.uc_bulk.layers) > 1:
+            return self.dwba._atomic_model_snapshot(
+                tolerances=(delta_tolerance, beta_tolerance))[2]
         return stratify_profile(
             self.optical_profile(), delta_tolerance, beta_tolerance
         )
@@ -2116,8 +2122,6 @@ class SXRDCrystal(_IncCrystal):
     def _optical_reference_profile(
         self, delta_tolerance=1e-9, beta_tolerance=None
     ):
-        if not self.uc_surface_list and not self._uses_optical_profile():
-            return homogeneous_bulk_profile(self.uc_bulk)
         return self.stratified_optical_profile(
             delta_tolerance, beta_tolerance
         )
@@ -2164,6 +2168,7 @@ class SXRDCrystal(_IncCrystal):
             alpha,
             polarization,
             boundaries=profile.boundaries,
+            periodic_layers=profile.periodic_layers,
         )
 
     def specular_reflectivity(

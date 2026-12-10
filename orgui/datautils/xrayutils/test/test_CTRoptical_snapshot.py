@@ -29,6 +29,7 @@ def test_freeze_bulk_and_asymmetric_film_on_physical_boundaries():
                 angles,
                 pol,
                 boundaries=state.profile.boundaries,
+                periodic_layers=state.profile.periodic_layers,
             ).r_S
             assert_allclose(
                 abs(r) ** 2,
@@ -117,7 +118,8 @@ def test_frozen_sharp_water_preserves_onsets_and_edited_native_fields():
             base.continuous.solve(angles, pol).r_S,
         )
         expected = solve_electric_field(
-            values, 10000.0, angles, pol, boundaries=grid.boundaries
+            values, 10000.0, angles, pol, boundaries=grid.boundaries,
+            periodic_layers=grid.periodic_layers
         )
         assert_allclose(after.continuous.solve(angles, pol).r_S, expected.r_S)
         assert not np.allclose(before.continuous.solve(angles, pol).r_S, expected.r_S)

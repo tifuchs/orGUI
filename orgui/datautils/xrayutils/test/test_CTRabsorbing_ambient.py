@@ -75,26 +75,38 @@ def test_outgoing_root_across_total_reflection_in_absorbing_ambient(pol, beta):
 
 
 def test_sharp_wet_film_reproduces_independent_abeles_matrix_reference():
-    # Refl1D 1.0.1 Abeles amplitude with complex incident normal momentum,
-    # using signed real and imaginary contrasts relative to the incident water.
+    """Track an independent Abeles eigenmode into complex lateral momentum."""
     crystal = _wet_flat(0, 2)
     angles = np.deg2rad(np.arange(1, 9) * 0.04)
     result = crystal.dwba.evaluate_from_glancing(0, 0, angles, angles)
-    assert_allclose(
-        abs(result.unperturbed_amplitude) ** 2,
-        [
-            0.07109106564579538,
-            0.005902882741692425,
-            0.0016447761812925985,
-            0.0015399830046797102,
-            0.0011682021687457376,
-            0.0006178715558882963,
-            0.00022044959448519136,
-            0.00007419042919586345,
-        ],
-        rtol=1e-7,
-        atol=1e-12,
-    )
+    profile = crystal.stratified_optical_profile()
+    n = 1 - profile.delta - 1j * profile.beta
+    widths = np.diff(profile.boundaries)
+    k0 = 2 * np.pi * 10 / HC_KEV_ANGSTROM
+    expected = []
+    for angle in angles:
+        parallel = n[-1] * np.cos(angle)
+        previous = None
+        for fraction in np.linspace(0., 1., 33):
+            kx = parallel.real + 1j * fraction * parallel.imag
+            q = k0 * np.sqrt(n[1:-1]**2 - kx**2)
+            phase = q * widths
+            matrices = np.moveaxis(np.array([
+                [np.cos(phase), -np.sin(phase) / q],
+                [q * np.sin(phase), np.cos(phase)],
+            ]), -1, 0)
+            cell = np.linalg.multi_dot(list(matrices[:profile.periodic_layers]))
+            roots, vectors = np.linalg.eig(cell)
+            j = np.argmin(abs(roots) if previous is None else abs(roots - previous))
+            previous = roots[j]
+        state = vectors[:, j]
+        for matrix in matrices:
+            state = np.linalg.solve(matrix, state)
+        incident_derivative = 1j * k0 * n[-1] * np.sin(angle) * state[0]
+        expected.append(
+            (incident_derivative - state[1]) / (incident_derivative + state[1])
+        )
+    assert_allclose(result.unperturbed_amplitude, expected, rtol=2e-8, atol=1e-12)
 
 
 def test_tanh_matching_with_lossier_ambient_agrees_with_maxwell_integration():

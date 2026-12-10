@@ -11,7 +11,7 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 from .CTRcontinuous import solve_continuous_field
-from .CTRoptics import StratifiedProfile
+from .CTRoptics import StratifiedProfile, solve_electric_field
 from ._CTRwater_dwba import _scale
 from ._CTRwater import _integration_breaks, _step_density_function
 
@@ -27,6 +27,7 @@ class _WaterReference:
     fingerprint: bytes
     # Extra optical contrast (delta + i beta) has no atomic subtraction row.
     optical_overlay: np.ndarray | None = None
+    periodic_layers: int = 0
 
     def __post_init__(self):
         density = (self.shares[..., 0] + 1j*self.shares[..., 1]) / _scale(
@@ -94,6 +95,13 @@ class _WaterReference:
         bottom = 1 - complex(*self.values[0, 1:])
         top = 1 - complex(*self.values[-1, 1:])
         angles = np.asarray(alpha, dtype=float)
+        periodic_field = None
+        if self.periodic_layers:
+            stop = self.periodic_layers + 1
+            values = np.vstack((self.values[:stop], self.values[-1:]))
+            periodic_field = solve_electric_field(
+                values, self.water._E, angles.reshape(-1), polarization,
+                self.boundaries[:stop], periodic_layers=self.periodic_layers)
         field = solve_continuous_field(
             self.epsilon,
             self.bounds(),
@@ -107,7 +115,7 @@ class _WaterReference:
                 self.boundaries, _integration_breaks(self.water, *self.bounds())
             ]) if self.water.adsorption and self.water.basis[4] else self.boundaries,
             constant_permittivity=self._constant_permittivity,
-            rtol=rtol,
+            rtol=rtol, _periodic_field=periodic_field,
         )
         return field._with_angle_shape(angles.shape)
 
@@ -146,6 +154,7 @@ def _make_continuous(profile, shares, records):
         shares.copy(),
         profile.values.copy(),
         fingerprint,
+        periodic_layers=profile.periodic_layers,
     )
     for value in (spec.boundaries, spec.shares, spec.values):
         value.flags.writeable = False
@@ -158,7 +167,9 @@ def _make_continuous(profile, shares, records):
     updated[water_index] = values[:, 1:] - np.delete(updated, water_index, axis=0).sum(
         axis=0
     )
-    return StratifiedProfile(values, profile.boundaries, spec), updated
+    return StratifiedProfile(
+        values, profile.boundaries, spec, profile.periodic_layers
+    ), updated
 
 
 def _channel_atoms(
@@ -250,6 +261,13 @@ def _evaluate_continuous(
         np.add.at(atomic, packed["finite_record_index"][selection], finite)
     low, high = spec.bounds()
     repeat = packed["bulk_repeat"]
+    denominator = None
+    if spec.periodic_layers:
+        ratio = (fi.bloch_multiplier[ii] * ff.bloch_multiplier[jf]
+                 * np.exp(-bulk_attenuation - 1j * (prepared.Q_parallel @ repeat[:2])))
+        denominator = 1 - ratio
+        if np.any(abs(denominator) < 1e-14):
+            raise ValueError("Semi-infinite bulk has an exact Bragg pole.")
     base = packed["bulk_positions"]
     repeats = max(0, int(np.ceil((np.max(base[:, 2]) - low) / repeat[2])))
     for j in range(repeats + 1):
@@ -268,7 +286,9 @@ def _evaluate_continuous(
             fi,
             ff,
         )
-        if j == repeats:
+        if j == repeats and spec.periodic_layers:
+            amplitude /= denominator
+        elif j == repeats:
             # Reuse the field solver's radiation branch, including a complex
             # tangential wavevector in absorbing water. A bare principal sqrt
             # can select the opposite branch for a less absorbing substrate.
@@ -379,6 +399,17 @@ def _evaluate_continuous(
                 product *= 0.0
             density = spec.reference_density(z)
             density[0] *= np.exp(bulk_attenuation * z / repeat[2])
+            if spec.periodic_layers:
+                # The first full cell contributes its entire periodic tail.
+                cut = spec.boundaries[spec.periodic_layers]
+                tail = (z >= spec.boundaries[0]) & (z < cut)
+                repeated = np.einsum(
+                    "z,zp->p", density[0, tail] * w[tail], product[tail]
+                )
+                ref_integral[0, selected] += (
+                    (1 / denominator[selected] - 1) * repeated * prepared.reference_area
+                )
+                density[0, z < spec.boundaries[0]] = 0.
             integral = (
                 np.einsum("rz,zp->rp", density * w, product) * prepared.reference_area
             )
@@ -405,28 +436,29 @@ def _evaluate_continuous(
         raise RuntimeError("Continuous DWBA quadrature did not converge.")
     reference += current[0]
     atomic[spec.water_index] += current[1]
-    # Homogeneous lower half-space, with only transmitted branches.
-    # Use the substrate side of the matching plane, which can coincide with
-    # a solid discontinuity. The field is continuous but its local kappa is not.
-    below = np.nextafter(low, -np.inf)
-    zi, pi, _ = fi.plane_waves(np.array(below))
-    zf, pf, _ = ff.plane_waves(np.array(below))
-    q = -(zi[ii[selected]] + zf[jf[selected]]) - 1j * bulk_attenuation / repeat[2]
-    ei, ni = fi.sample(np.array(low))
-    ef, nf = ff.sample(np.array(low))
-    tangent_sign = -1 if prepared.polarization_i == "p" else 1
-    prod = (
-        tangent_sign * ei[ii[selected]] * ef[jf[selected]]
-        + ni[ii[selected]] * nf[jf[selected]]
-    )
-    if prepared.polarization_i != prepared.polarization_f:
-        prod *= 0.0
-    density = spec.reference_density(below)
-    density[0] *= np.exp(bulk_attenuation * low / repeat[2])
-    density[spec.water_index] = 0.0
-    reference[:, selected] += (
-        density[:, None] * prod / (1j * q) * prepared.reference_area
-    )
+    if not spec.periodic_layers:
+        # Homogeneous lower half-space, with only transmitted branches.
+        # Use the substrate side of the matching plane, which can coincide with
+        # a solid discontinuity. The field is continuous but its local kappa is not.
+        below = np.nextafter(low, -np.inf)
+        zi, pi, _ = fi.plane_waves(np.array(below))
+        zf, pf, _ = ff.plane_waves(np.array(below))
+        q = -(zi[ii[selected]] + zf[jf[selected]]) - 1j * bulk_attenuation / repeat[2]
+        ei, ni = fi.sample(np.array(low))
+        ef, nf = ff.sample(np.array(low))
+        tangent_sign = -1 if prepared.polarization_i == "p" else 1
+        prod = (
+            tangent_sign * ei[ii[selected]] * ef[jf[selected]]
+            + ni[ii[selected]] * nf[jf[selected]]
+        )
+        if prepared.polarization_i != prepared.polarization_f:
+            prod *= 0.0
+        density = spec.reference_density(below)
+        density[0] *= np.exp(bulk_attenuation * low / repeat[2])
+        density[spec.water_index] = 0.0
+        reference[:, selected] += (
+            density[:, None] * prod / (1j * q) * prepared.reference_area
+        )
     atomic[spec.water_index] += reference[spec.water_index]
     if integral_cache is not None:
         # These depend on the frozen optics and live water, not on atomic

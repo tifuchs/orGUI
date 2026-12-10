@@ -76,6 +76,7 @@ def _shared_grid(shared, state_boundaries):
     Resolvable state splits retain the piecewise-constant reference shares.
     """
     boundaries = np.union1d(shared.boundaries, state_boundaries)
+    boundaries, layers = shared._extend_bulk_grid(boundaries)
     optical = np.isin(boundaries, shared.boundaries)
     kept = []
     for index, boundary in enumerate(boundaries):
@@ -92,8 +93,8 @@ def _shared_grid(shared, state_boundaries):
                     boundaries[:-1] + np.diff(boundaries) / 2,
                     boundaries[-1] + 1]
     values = np.column_stack((centers, shared.values[
-        np.searchsorted(shared.boundaries, centers), 1:]))
-    return StratifiedProfile(values, boundaries)
+        shared._rows_at(centers), 1:]))
+    return StratifiedProfile(values, boundaries, periodic_layers=layers)
 
 
 def _shared_preparation(state, common, atomic_model, profile):
@@ -113,7 +114,7 @@ def _shared_preparation(state, common, atomic_model, profile):
         )
     grid = _shared_grid(shared, profile.boundaries)
     centers = grid.values[:, 0]
-    state_indices = np.searchsorted(profile.boundaries, centers)
+    state_indices = profile._rows_at(centers)
     reference = state._reference(grid)
     # Stored shares run from ambient to substrate, opposite to profile z.
     indices = (len(profile.values) - 1 - state_indices)[::-1]
@@ -133,7 +134,7 @@ def _shared_preparation(state, common, atomic_model, profile):
 def _regrid_model(model, profile, centers):
     """Rebin planar density shares exactly, with ambient-first array ordering."""
     indices = (len(profile.values) - 1
-               - np.searchsorted(profile.boundaries, centers))[::-1]
+               - profile._rows_at(centers))[::-1]
     shares = np.ascontiguousarray(model.reference_shares[:, indices, :])
     layers = np.ascontiguousarray(model.layer_reference_shares[:, indices, :])
     return replace(model, reference_shares=shares, layer_reference_shares=layers,

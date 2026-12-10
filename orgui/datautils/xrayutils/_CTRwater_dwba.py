@@ -25,11 +25,20 @@ def _with_water_reference(values, shares, records):
         center = water.reference_position  # also validates a homogeneous ambient
         heights, _ = getattr(water, "_placements", None) or ([0.0], [1.0])
         boundaries.extend(center + np.asarray(heights))
+        if (isinstance(values, StratifiedProfile) and values.periodic_layers
+                and water.optical_reference == "erf" and water.basis[2] != 0):
+            low, _ = water.transition_extent()
+            if low < old_boundaries[values.periodic_layers]:
+                boundaries.append(low)
     boundaries = np.unique(boundaries)
+    layers = 0
+    if isinstance(values, StratifiedProfile):
+        boundaries, layers = values._extend_bulk_grid(boundaries)
     centers = np.r_[
         boundaries[0] - 1, 0.5 * (boundaries[:-1] + boundaries[1:]), boundaries[-1] + 1
     ]
-    indices = np.searchsorted(old_boundaries, centers)
+    indices = (values._rows_at(centers) if layers else
+               np.searchsorted(old_boundaries, centers))
     tagged = shares[:, indices].copy()
     for i, record in water_records:
         water = record.cell
@@ -42,7 +51,9 @@ def _with_water_reference(values, shares, records):
         tagged[i, :, 0] = fraction * density.real
         tagged[i, :, 1] = fraction * density.imag
     return StratifiedProfile(
-        np.column_stack((centers, tagged.sum(axis=0))), boundaries
+        np.column_stack((centers, tagged.sum(axis=0))),
+        boundaries,
+        periodic_layers=layers,
     ), tagged
 
 

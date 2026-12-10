@@ -115,9 +115,17 @@ Debye--Waller factor, and reference-position phase.  Every transformed atom is
 assigned to the optical medium containing its physical surface-normal
 coordinate; an atom exactly on an interface belongs to the upper medium.
 The ``++``, ``+-``, ``-+``, and ``--`` amplitudes are summed coherently.  Bulk
-repeats crossing finite graded media are evaluated explicitly.  Once a full
-repeat lies in the terminal substrate, its closed-form lattice tail contains
-only ``++`` because :math:`A_i^-=A_f^-=0` there.
+repeats crossing finite graded media are evaluated explicitly.  A homogeneous substrate contributes only the ``++`` channel. For a layered
+crystalline substrate, XRR and DWBA match the explicit stack to the outgoing
+Bloch field of one complete optical repeat. Both travelling waves can be
+present in each slab. The atomic amplitude of the repeat is multiplied by
+:math:`1/(1-\\Gamma)`, where :math:`\\Gamma` is the product of the incident
+and reciprocal exit Bloch multipliers and the in-plane translation phase.
+This preserves the substrate termination and eliminates reflection from an
+artificial bottom interface. The numerical erf-water solver uses the same periodic load at its
+lower Maxwell matching plane. Near a strong substrate Bragg peak, inspect the
+size of the scattered amplitude relative to the unperturbed amplitude. When
+they are comparable, first-order DWBA can predict a reflectivity above unity.
 
 Atomic ``UnitCell``, ``Film``, ``EpitaxyInterface``, and ``PoissonSurface``
 components participate in this calculation.  Their stacking-generated cells,
@@ -130,7 +138,8 @@ changed projected areas, and in-plane strain transforms are rejected explicitly.
 At a specular point, the kernel subtracts the Fourier amplitude of each
 record's share of the same piecewise-constant :math:`\delta+i\beta` reference
 used by the electric-field solver.  Finite layers use a stable finite-slab
-integral and the substrate uses the terminal half-space integral.  This planar
+integral. A periodic substrate sums those same slab integrals over all repeats
+with the bulk multiplier. A homogeneous substrate uses its half-space integral.  This planar
 reference amplitude is exactly zero for non-specular points; no near-specular
 interpolation is applied.
 
