@@ -7,6 +7,12 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- CTR fits reuse convolution weights and skip unused source points. Gaussian
+  convolution now extends five standard deviations to either side. Pass
+  `gaussian_cutoff=None` to `set_resolution` or `fit_resolution` for the full
+  grid. Use `cache_entries` to set the convolution memory budget and
+  `quadrature_order` to adjust the sample count in sampling mode.
+
 - XRR and DWBA now propagate through a repeating layered substrate. This
   removes fringes from the artificial bottom interface and sums the bulk
   DWBA amplitude over the same infinite crystal.

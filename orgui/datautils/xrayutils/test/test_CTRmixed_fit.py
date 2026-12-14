@@ -152,6 +152,115 @@ def test_wide_kernel_stream_matches_cached_plan_and_pickles():
     np.testing.assert_allclose(restored @ intensity, sparse @ intensity)
 
 
+@pytest.mark.parametrize("budget", [0, 1, 1000])
+def test_compact_windows_keep_original_trapezoids_and_row_order(budget):
+    """Removing unused nodes must not bridge gaps in the integration weights."""
+    rod = _rod()
+    source = np.array([-4., -.5, .01, .11, .16, .29, .42, .48, .49, .6, 2.])
+    models = _resolutions()
+    coords, kernel = CTRresolution._pointwise_resolution_plan(
+        rod, models, "convolve", source, budget, gaussian_cutoff=0.5
+    )
+    nodes = np.union1d(source, rod.l)
+    assert coords[2].size < nodes.size
+    assert hasattr(kernel, "nnz") == (budget == 1000)
+    expected = []
+    for i, (center, label) in enumerate(zip(rod.l, rod.resolution_labels)):
+        model = models[label]
+        width = model.width(1., 0., center, rod.angles[i])
+        if width == 0:
+            expected.append(1 + center**2)
+            continue
+        weights = model.weights(nodes - center, width)
+        weights[abs(nodes - center) > 0.5 * width / np.sqrt(8 * np.log(2))] = 0
+        expected.append(
+            np.trapezoid(weights * (1 + nodes**2), nodes) / np.trapezoid(weights, nodes)
+        )
+    np.testing.assert_allclose(kernel @ (1 + coords[2]**2), expected, rtol=1e-14)
+    np.testing.assert_allclose(kernel @ np.ones_like(coords[2]), 1.)
+
+
+def test_measured_convolution_reuses_weights_and_allows_full_gaussian_tails():
+    """A large peak beyond five sigma can still matter near a minimum."""
+    ell = np.array([5.5, 0., 1., -1.])
+    rod = CTRplotutil.CTR((1, 0), ell, np.ones(4), np.ones(4))
+    opt = CTRopt.CTROptimizer(FitCrystal(), CTRplotutil.CTRCollection([rod]))
+    model = CTRresolution.GaussianResolution(np.sqrt(8 * np.log(2)))
+    opt.set_resolution(model, "convolve")
+    opt.prepareFit()
+    kernel = opt._measured_kernels[rod.ctr_id][2]
+    # The peak is 5.5 sigma from L=0 and 4.5 sigma from L=1.
+    assert kernel.getrow(1).nnz == 3
+    assert kernel.getrow(2).nnz == 4
+    opt.flat_prediction([1.2])
+    assert opt._measured_kernels[rod.ctr_id][2] is kernel
+    opt.CTRs[0].l[0] = 7.
+    opt.flat_prediction()
+    assert opt._measured_kernels[rod.ctr_id][2] is not kernel
+    intensity = np.array([1e8, 1., 1., 1.])
+    limited = opt._convolve_measured(rod, intensity, None)
+    assert limited[1] == pytest.approx(1.)
+    opt.set_resolution(model, "convolve", gaussian_cutoff=None, cache_entries=0)
+    full = opt._convolve_measured(rod, intensity, None)
+    assert full[1] > limited[1]
+    np.testing.assert_allclose(
+        full, CTRresolution.fast_convolve_intensity(1., 0., ell, intensity, model)
+    )
+
+
+def test_fitted_width_changes_invalidate_measured_kernel():
+    """Repeated widths reuse the plan and a new width changes the convolution."""
+    rod = _rod()
+    rod._select_points([0, 1])
+    opt = CTRopt.CTROptimizer(FitCrystal(), CTRplotutil.CTRCollection([rod]))
+    opt.fit_resolution(
+        CTRresolution.GaussianResolution(.1), [0.] * 3, [1.] * 3,
+        "convolve", gaussian_cutoff=1.,
+    )
+    opt.prepareFit()
+    initial = opt._measured_kernels[rod.ctr_id][2]
+    assert initial.nnz == 2
+    opt.flat_prediction([.1, 0., 0., 1.2])
+    assert opt._measured_kernels[rod.ctr_id][2] is initial
+    opt.flat_prediction([1., 0., 0., 1.2])
+    assert opt._measured_kernels[rod.ctr_id][2].nnz == 4
+
+
+def test_sample_order_and_invalid_options():
+    """Sample count is independent of the convolution memory budget."""
+    rod = _rod()
+    opt = CTRopt.CTROptimizer(FitCrystal(), CTRplotutil.CTRCollection([rod]))
+    opt.set_resolution(_resolutions(), "sample", quadrature_order=3)
+    opt.prepareFit()
+    assert opt._pointwise_plans[0][0][2].size == 3 * rod.l.size
+    expected = opt.flat_prediction()
+    for name, value in [
+        ("gaussian_cutoff", 0), ("gaussian_cutoff", np.inf),
+        ("gaussian_cutoff", np.nan), ("cache_entries", -1),
+        ("cache_entries", 1.5), ("quadrature_order", 2),
+    ]:
+        with pytest.raises(ValueError, match=name):
+            opt.set_resolution(None, **{name: value})
+    np.testing.assert_array_equal(opt.flat_prediction(), expected)
+
+
+def test_default_gaussian_window_matches_dense_full_grid():
+    """A narrow Gaussian should fit the budget without distorting a smooth rod."""
+    rod = _rod()
+    model = CTRresolution.GaussianResolution(.01)
+    source = np.linspace(0., 1., 1001)
+    args = rod, model, "convolve", source, 500
+    (_, _, nodes), kernel = CTRresolution._pointwise_resolution_plan(*args)
+    (_, _, full), reference = CTRresolution._pointwise_resolution_plan(
+        *args, gaussian_cutoff=None
+    )
+    radius = 5 * model.delta_l_0 / np.sqrt(8 * np.log(2))
+    assert kernel.nnz == np.count_nonzero(abs(rod.l[:, None] - full) <= radius)
+    assert not hasattr(reference, "nnz")
+    np.testing.assert_allclose(kernel @ (1 + nodes**2), reference @ (1 + full**2),
+                               rtol=1e-9)
+
+
 def test_named_constraints_vector_and_portable_order(tmp_path):
     opt = CTRopt.CTROptAngleCorrection(
         FitCrystal(), CTRplotutil.CTRCollection([_rod()])

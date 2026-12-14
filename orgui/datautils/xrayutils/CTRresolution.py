@@ -42,6 +42,9 @@ from scipy.sparse import csr_matrix
 from .CTRplotutil import CTR, CTRCollection, MeasurementReduction
 
 
+_DEFAULT_GAUSSIAN_CUTOFF = 5.0  # Convolution half-width in standard deviations.
+
+
 @dataclass(frozen=True)
 class ResolutionFunction(ABC):
     """Base interface for an L-direction CTR resolution function.
@@ -301,9 +304,8 @@ def _validate_quadrature_order(quadrature_order):
     return int(quadrature_order)
 
 
-def _resolution_geometry_key(ctr):
+def _resolution_geometry_key(ctr, angles):
     """Snapshot mutable observation geometry used by the integration plan."""
-    angles = getattr(ctr, "angles", None)
     angle_key = None if angles is None else (angles.dtype, angles.tobytes())
     return (
         ctr.ctr_id,
@@ -342,20 +344,20 @@ class _ConvolutionRows:
 
     def rows(self):
         """Yield exactly normalized kernel entries for each observation."""
-        for rows, model, widths in self.groups:
-            for row, width in zip(rows, widths):
+        for rows, model, widths, starts, stops in self.groups:
+            for row, width, start, stop in zip(rows, widths, starts, stops):
                 if width == 0:
-                    yield row, [np.searchsorted(self.nodes, self.centers[row])], [1.0]
+                    yield row, [start], [1.0]
                     continue
-                offsets = self.nodes - self.centers[row]
-                weights = model.weights(offsets, width) * self.trapezoid
+                offsets = self.nodes[start:stop] - self.centers[row]
+                weights = model.weights(offsets, width) * self.trapezoid[start:stop]
                 total = weights.sum()
                 if not np.isfinite(total) or total <= 0 or np.any(weights < 0):
                     raise ValueError(
                         f"{self.rod}: invalid resolution kernel at observation {row}"
                     )
                 indices = np.flatnonzero(weights)
-                yield row, indices, weights[indices] / total
+                yield row, start + indices, weights[indices] / total
 
     def __matmul__(self, intensity):
         result = np.empty(self.centers.size)
@@ -365,7 +367,8 @@ class _ConvolutionRows:
 
 
 def _pointwise_resolution_plan(
-    ctr, resolution, calculation, source_grid, cache_entries
+    ctr, resolution, calculation, source_grid, cache_entries, *,
+    gaussian_cutoff=_DEFAULT_GAUSSIAN_CUTOFF, quadrature_order=25,
 ):
     """Build a sparse map from source intensities to measured rows in r.l.u."""
     centers = np.asarray(ctr.l, dtype=np.float64)
@@ -390,7 +393,7 @@ def _pointwise_resolution_plan(
         # Source points for two coincident measurements can have different widths.
         h, k, ell, destinations, weights = [], [], [], [], []
         for rows, model, widths in groups:
-            offsets, coefficients = model.quadrature(widths, 25)
+            offsets, coefficients = model.quadrature(widths, quadrature_order)
             source_l = centers[rows, None] + offsets
             h.append(np.broadcast_to(ctr.harr[rows, None], source_l.shape).ravel())
             k.append(np.broadcast_to(ctr.karr[rows, None], source_l.shape).ravel())
@@ -409,33 +412,75 @@ def _pointwise_resolution_plan(
     nodes = (
         np.unique(centers) if source_grid is None else np.union1d(centers, source_grid)
     )
+    nodes, kernel = _convolution_plan(
+        ctr, nodes, groups, cache_entries, gaussian_cutoff,
+        compact=source_grid is not None,
+    )
+    return (
+        np.full_like(nodes, ctr.harr[0]),
+        np.full_like(nodes, ctr.karr[0]),
+        nodes,
+    ), kernel
+
+
+def _convolution_plan(ctr, nodes, groups, cache_entries, gaussian_cutoff, *,
+                      compact=False):
+    """Map intensity on sorted L nodes to observations in their original order."""
+    centers = np.asarray(ctr.l, dtype=np.float64)
+    # Compute cell widths on the complete grid before discarding unused nodes.
     trapezoid = np.ones_like(nodes)
     if nodes.size > 1:
         trapezoid[0] = (nodes[1] - nodes[0]) / 2
         trapezoid[-1] = (nodes[-1] - nodes[-2]) / 2
         trapezoid[1:-1] = (nodes[2:] - nodes[:-2]) / 2
 
-    rows = _ConvolutionRows(repr(ctr), centers, nodes, trapezoid, groups)
+    windows = []
+    for indices, model, widths in groups:
+        # Widths are in L r.l.u. and Gaussian widths are FWHM. Custom models
+        # may have arbitrary tails, even if they subclass a built-in model.
+        if type(model) is GaussianResolution and gaussian_cutoff is not None:
+            radius = widths * (gaussian_cutoff / np.sqrt(8 * np.log(2)))
+        elif type(model) is BoxResolution:
+            # Round outwards. BoxResolution.weights checks the exact endpoints.
+            radius = np.nextafter(widths / 2, np.inf)
+        else:
+            radius = np.full_like(widths, np.inf)
+        radius = np.where(widths == 0, 0., radius)
+        starts = np.searchsorted(nodes, centers[indices] - radius)
+        stops = np.searchsorted(nodes, centers[indices] + radius, side="right")
+        windows.append((indices, model, widths, starts, stops))
+
+    if compact:
+        # Count overlapping windows without a dense observations x nodes mask.
+        changes = np.zeros(nodes.size + 1, dtype=np.intp)
+        for _, _, _, starts, stops in windows:
+            np.add.at(changes, starts, 1)
+            np.add.at(changes, stops, -1)
+        keep = changes.cumsum()[:-1] > 0
+        if not keep.all():
+            offsets = np.r_[0, keep.cumsum()]
+            windows = [
+                (indices, model, widths, offsets[starts], offsets[stops])
+                for indices, model, widths, starts, stops in windows
+            ]
+            nodes, trapezoid = nodes[keep], trapezoid[keep]
+
+    rows = _ConvolutionRows(repr(ctr), centers, nodes, trapezoid, windows)
+    if cache_entries == 0:
+        return nodes, rows
     columns, values = [None] * centers.size, [None] * centers.size
     count = 0
     shape = centers.size, nodes.size
     for row, indices, weights in rows.rows():
         count += len(indices)
         if count > cache_entries:
-            # Wide kernels integrate a row at a time with the same full support.
-            kernel = rows
-            break
+            return nodes, rows
         columns[row], values[row] = indices, weights
-    else:
-        indptr = np.cumsum([0, *(len(c) for c in columns)])
-        kernel = csr_matrix(
-            (np.concatenate(values), np.concatenate(columns), indptr), shape=shape
-        )
-    return (
-        np.full_like(nodes, ctr.harr[0]),
-        np.full_like(nodes, ctr.karr[0]),
-        nodes,
-    ), kernel
+    indptr = np.cumsum([0, *(len(c) for c in columns)])
+    kernel = csr_matrix(
+        (np.concatenate(values), np.concatenate(columns), indptr), shape=shape
+    )
+    return nodes, kernel
 
 
 def fast_convolve_intensity(h, k, l, intensity, resolution, angles=None):  # noqa: E741

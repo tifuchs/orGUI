@@ -13,6 +13,35 @@ from .test_CTRdissolution import _crystal, _hkl
 from .test_CTRsurface_overlayers import _cap, _capped
 
 
+def test_fit_key_only_digests_large_inputs_and_tracks_live_views(monkeypatch):
+    """A shared grid signature expires when the component sum finishes."""
+    from .. import _CTRfit_cache as cache
+
+    calls = []
+    digest = cache._digest
+
+    def _count(buffer):
+        calls.append(buffer.nbytes)
+        return digest(buffer)
+
+    monkeypatch.setattr(cache, "_digest", _count)
+    small = np.eye(3)
+    key = cache._fingerprint(small)
+    small[0, 1] = .1
+    assert key != cache._fingerprint(small)
+    assert calls == []
+    grid = np.arange(300., dtype=float).reshape(100, 3)
+    h, k, ell = grid.T
+    with cache._native_material_grid(h, k, ell) as signature:
+        assert cache._grid_fingerprint(h, k, ell) is signature
+        assert calls == [h.nbytes] * 3
+    assert signature == cache._fingerprint(h.copy(), k.copy(), ell.copy())
+    assert signature != cache._fingerprint(h, k, ell.reshape(10, 10))
+    assert signature != cache._fingerprint(h, k, ell.view(np.int64))
+    grid[50, 2] += .001
+    assert signature != cache._grid_fingerprint(h, k, ell)
+
+
 @pytest.mark.parametrize("domains", [1, 2])
 def test_fit_prepares_finite_material_once_per_domain_and_trial(monkeypatch, domains):
     from ..CTRfilm import FiniteFilmBoundary

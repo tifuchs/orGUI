@@ -10,6 +10,7 @@ import numpy as np
 
 from ._CTRslabs import _slab_rtol, slab_skipping
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
+from ._CTRfit_cache import _array_key, _fingerprint
 from .CTRfilm import EpitaxyInterface, Film, RoughSurface, _FrozenMaterial
 from .CTRoptics import (
     HC_KEV_ANGSTROM,
@@ -1312,7 +1313,7 @@ class DWBAState:
                 and not any(name in cell.__dict__ for name in (
                     "optical_profile", "optical_profile_asbulk", "split_in_layers",
                     "_crystallinity_labels"))):
-            key = (kind, layer, _hash_arrays(
+            key = (kind, layer, _fingerprint(
                 cell.basis, cell.f, cell.a, cell.alpha, cell.R_mat, cell.R_mat_inv,
                 [cell._E, cell.volume, cell.uc_area], cell._crystallinity_labels(),
                 cell.coherentDomainMatrix, cell.coherentDomainOccupancy,
@@ -1802,19 +1803,19 @@ class DWBAState:
 
     def _fields(self, reference, angles, polarization):
         flat = np.asarray(angles, dtype=np.float64).reshape(-1)
-        block_key = (reference.fingerprint, polarization, flat.tobytes())
-        if (self._batch_depth and self._batch_reuse
-                and block_key in self._batch_field_blocks):
-            self._cache_counters["field_block_hits"] += 1
-            self._batch_field_blocks.move_to_end(block_key)
-            return self._batch_field_blocks[block_key]
+        if self._batch_depth and self._batch_reuse:
+            block_key = (reference.fingerprint, polarization, _array_key(flat))
+            if block_key in self._batch_field_blocks:
+                self._cache_counters["field_block_hits"] += 1
+                self._batch_field_blocks.move_to_end(block_key)
+                return self._batch_field_blocks[block_key]
         _, first_index, inverse_sorted = np.unique(
             flat.view(np.uint64), return_index=True, return_inverse=True
         )
         order = np.argsort(first_index)
         if reference.continuous is not None:
             unique, inverse = np.unique(np.asarray(angles), return_inverse=True)
-            key = (reference.fingerprint, polarization, unique.tobytes())
+            key = (reference.fingerprint, polarization, _array_key(unique))
             if key not in self._field_cache:
                 self._cache_counters["field_misses"] += len(unique)
                 with slab_skipping(reference.slab_skip_rtol):
@@ -1878,13 +1879,13 @@ class DWBAState:
 
     def _geometry_key(self, h, k, l, geometry_rtol, geometry_atol):  # noqa: E741
         return (
-            _hash_arrays(h, k, l, self._orientation),
+            _fingerprint(h, k, l, self._orientation),
             float(self._crystal.uc_bulk._E),
             self._geometry_revision,
             self._ambient_index(),
             float(geometry_rtol),
             float(geometry_atol),
-            _hash_arrays(
+            _fingerprint(
                 self._crystal.uc_bulk.B_mat,
                 self._crystal.uc_bulk.refHKLTransform,
             ),
@@ -2116,12 +2117,12 @@ class DWBAState:
         geometry_atol,
     ):
         return (
-            _hash_arrays(
+            _fingerprint(
                 geometry.hkl_reference,
                 geometry.alpha_i,
                 geometry.alpha_f,
             ),
-            _hash_arrays(
+            _fingerprint(
                 self._crystal.uc_bulk.B_mat,
                 self._crystal.uc_bulk.R_mat,
                 self._crystal.uc_bulk.R_mat_inv,
@@ -2216,19 +2217,20 @@ class DWBAState:
                 atomic_model, profile, grid
             )
         reference = self._reference(profile)
-        key = self._prepared_key(
-            geometry,
-            reference,
-            atomic_model,
-            polarization_i,
-            polarization_f,
-            geometry_rtol,
-            geometry_atol,
-        )
-        if optical is not None:
-            # Equal optical density can hide different molecular masks or
-            # different retained water onset/roughness data.
-            key += (optical.snapshot.source_fingerprint, optical._render_key)
+        if cache:
+            key = self._prepared_key(
+                geometry,
+                reference,
+                atomic_model,
+                polarization_i,
+                polarization_f,
+                geometry_rtol,
+                geometry_atol,
+            )
+            if optical is not None:
+                # Equal optical densities can hide different molecular masks
+                # or retained water onset/roughness data.
+                key += (optical.snapshot.source_fingerprint, optical._render_key)
         if cache and key in self._prepared_cache:
             cached = self._prepared_cache[key]
             if (
@@ -2569,7 +2571,7 @@ class DWBAState:
 
     @staticmethod
     def _packing_key(prepared):
-        return _hash_arrays(
+        return _fingerprint(
             prepared.orientation,
             prepared.B_mat,
             prepared.ref_hkl_transform,
@@ -2577,7 +2579,7 @@ class DWBAState:
         )
 
     def _pack_atomic_records(self, prepared, records):
-        key = self._packing_key(prepared)
+        key = self._packing_key(prepared) if self._batch_depth else None
         if self._batch_depth and key in self._batch_packings:
             return self._batch_packings[key]
 

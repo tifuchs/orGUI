@@ -195,6 +195,10 @@ class CTROptimizer:
         self.scaling = util.get_scale_chi2
         self.resolution = None
         self._resolution_grid = None
+        self._gaussian_cutoff = CTRresolution._DEFAULT_GAUSSIAN_CUTOFF
+        self._resolution_cache_entries = _RESOLUTION_CACHE_ENTRIES
+        self._quadrature_order = 25
+        self._measured_kernels = {}
         self._pointwise_plans = ()
         self._pointwise_key = None
         self.resolution_calculation = "sample"
@@ -203,7 +207,6 @@ class CTROptimizer:
         self.resolution_errors = None
         self.calculated_CTRs = None
         self._resolution_calculated_ctrs = None
-        self._resolution_input_ctrs = None
         self._dwba_enabled = False
         self._dwba_bulk_attenuation = 0.0
         self._prepared = False
@@ -556,7 +559,11 @@ class CTROptimizer:
                     "angle records"
                 )
 
-    def set_resolution(self, resolution, calculation=None, *, grid=None):
+    def set_resolution(
+        self, resolution, calculation=None, *, grid=None,
+        gaussian_cutoff=CTRresolution._DEFAULT_GAUSSIAN_CUTOFF,
+        cache_entries=_RESOLUTION_CACHE_ENTRIES, quadrature_order=25,
+    ):
         """Set the L-direction resolution model used for calculated CTRs.
 
         :param resolution:
@@ -572,6 +579,11 @@ class CTROptimizer:
         :param grid: Optional mapping of full rod IDs to source L nodes in
             reference r.l.u. for kinematic convolution. The integration nodes
             include the measured L centers as well as the supplied nodes.
+        :param gaussian_cutoff: Positive Gaussian convolution half-width in
+            standard deviations. Use ``None`` for the full grid.
+        :param int cache_entries: Maximum number of stored convolution weights
+            shared equally across rods. Zero streams every row.
+        :param int quadrature_order: Positive odd sample count for ``"sample"``.
         :raises TypeError:
             If ``resolution`` is neither ``None`` nor a resolution model.
         """
@@ -594,6 +606,16 @@ class CTROptimizer:
         )
         if calculation not in {"sample", "convolve"}:
             raise ValueError("calculation must be 'sample' or 'convolve'")
+        if gaussian_cutoff is not None:
+            if (not isinstance(gaussian_cutoff, (float, int, np.floating, np.integer))
+                    or isinstance(gaussian_cutoff, bool)
+                    or not np.isfinite(gaussian_cutoff) or gaussian_cutoff <= 0):
+                raise ValueError("gaussian_cutoff must be finite and positive or None")
+            gaussian_cutoff = float(gaussian_cutoff)
+        if (not isinstance(cache_entries, (int, np.integer))
+                or isinstance(cache_entries, bool) or cache_entries < 0):
+            raise ValueError("cache_entries must be a nonnegative integer")
+        quadrature_order = CTRresolution._validate_quadrature_order(quadrature_order)
         if (self._dwba_enabled or self._optical_fit) and (
             grid is not None or isinstance(resolution, Mapping)
         ):
@@ -619,6 +641,10 @@ class CTROptimizer:
         self.resolution = resolution
         self.resolution_calculation = calculation
         self._resolution_grid = grid
+        self._gaussian_cutoff = gaussian_cutoff
+        self._resolution_cache_entries = int(cache_entries)
+        self._quadrature_order = quadrature_order
+        self._measured_kernels.clear()
         self._pointwise_key = None
         self._pointwise_plans = ()
         if self._fit_resolution and (
@@ -645,6 +671,9 @@ class CTROptimizer:
         if calculation != "convolve" and self._resolution_grid is not None:
             raise ValueError("A resolution source grid requires calculation='convolve'")
         self.resolution_calculation = calculation
+        self._measured_kernels.clear()
+        self._pointwise_plans = ()
+        self._pointwise_key = None
         self._invalidate_resolution_cache()
         if self._optical_fit:
             self._require_reprepare()
@@ -672,14 +701,15 @@ class CTROptimizer:
         angles = self.CTRs.calcAnglesZmode(
             vliegangles, fixedangle=fixedangle, fixed=fixed, **keyargs
         )
-        self._resolution_input_ctrs = None
         self._invalidate_resolution_cache()
         if self._optical_fit:
             self._require_reprepare()
         return angles
 
     def fit_resolution(
-        self, resolution, lower_bounds, higher_bounds, calculation="sample"
+        self, resolution, lower_bounds, higher_bounds, calculation="sample", *,
+        gaussian_cutoff=CTRresolution._DEFAULT_GAUSSIAN_CUTOFF,
+        cache_entries=_RESOLUTION_CACHE_ENTRIES, quadrature_order=25,
     ):
         """Include all three resolution widths in the fit parameter array.
 
@@ -696,6 +726,11 @@ class CTROptimizer:
         :param str calculation:
             ``"sample"`` for quadrature sampling or ``"convolve"`` for
             fast convolution on the measured L grid.
+        :param gaussian_cutoff: Positive Gaussian convolution half-width in
+            standard deviations. Use ``None`` for the full grid.
+        :param int cache_entries: Maximum number of stored convolution weights
+            shared equally across rods. Zero streams every row.
+        :param int quadrature_order: Positive odd sample count for ``"sample"``.
         :raises TypeError:
             If ``resolution`` is not a resolution model.
         :raises ValueError:
@@ -714,7 +749,10 @@ class CTROptimizer:
             or np.any(lower_bounds > higher_bounds)
         ):
             raise ValueError("Resolution bounds must be finite and nonnegative")
-        self.set_resolution(resolution, calculation=calculation)
+        self.set_resolution(
+            resolution, calculation=calculation, gaussian_cutoff=gaussian_cutoff,
+            cache_entries=cache_entries, quadrature_order=quadrature_order,
+        )
         self._fit_resolution = True
         self._resolution_bounds = (lower_bounds, higher_bounds)
         self._require_reprepare()
@@ -753,14 +791,48 @@ class CTROptimizer:
             self._prepared = False
         self._invalidate_resolution_cache()
 
-    def _resolution_input_collection(self):
-        """Return the reusable unbroadened input for fast convolution."""
-        if self._resolution_input_ctrs is None:
-            self._resolution_input_ctrs = copy.deepcopy(self.CTRs)
-        return self._resolution_input_ctrs
+    def _convolve_measured(self, ctr, intensity, angles):
+        """Apply the same measured-grid kernel to each new trial intensity."""
+        intensity = CTRresolution._validate_intensity(intensity, ctr.l.shape)
+        key = (CTRresolution._resolution_geometry_key(ctr, angles), self.resolution)
+        cached = self._measured_kernels.get(ctr.ctr_id)
+        if cached is None or cached[0] != key:
+            h, k, ell = CTRresolution._validate_intensity_coordinates(
+                ctr.harr, ctr.karr, ctr.l
+            )
+            widths = CTRresolution._validate_widths(
+                self.resolution.width(h, k, ell, angles), ell.shape
+            )
+            order = np.argsort(ell)
+            _, kernel = CTRresolution._convolution_plan(
+                ctr, ell[order], [(np.arange(ell.size), self.resolution, widths)],
+                self._resolution_cache_entries // len(self.CTRs),
+                self._gaussian_cutoff,
+            )
+            if type(self.resolution) in (
+                CTRresolution.GaussianResolution, CTRresolution.BoxResolution
+            ):
+                self._measured_kernels[ctr.ctr_id] = key, order, kernel
+        else:
+            _, order, kernel = cached
+        return kernel @ intensity[order]
 
     def _uses_pointwise_resolution(self):
         return self._resolution_grid is not None or isinstance(self.resolution, Mapping)
+
+    def _resolution_geometry_changed(self):
+        """Check for in-place geometry edits between parameter-free predictions."""
+        if self._uses_pointwise_resolution():
+            return self._pointwise_key != self._pointwise_geometry_key()
+        if self.resolution_calculation == "convolve":
+            for ctr in self.CTRs:
+                cached = self._measured_kernels.get(ctr.ctr_id)
+                geometry = CTRresolution._resolution_geometry_key(
+                    ctr, getattr(ctr, "angles", None)
+                )
+                if cached is None or cached[0] != (geometry, self.resolution):
+                    return True
+        return False
 
     def _pointwise_geometry_key(self):
         models = (
@@ -771,14 +843,19 @@ class CTROptimizer:
         return (
             self.resolution_calculation,
             tuple((name, id(model)) for name, model in models),
-            tuple(CTRresolution._resolution_geometry_key(ctr) for ctr in self.CTRs),
+            tuple(
+                CTRresolution._resolution_geometry_key(
+                    ctr, getattr(ctr, "angles", None)
+                )
+                for ctr in self.CTRs
+            ),
         )
 
     def _pointwise_predictions(self):
         key = self._pointwise_geometry_key()
         if self._pointwise_key != key:
             plans = []
-            cache_entries = _RESOLUTION_CACHE_ENTRIES // len(self.CTRs)
+            cache_entries = self._resolution_cache_entries // len(self.CTRs)
             for ctr in self.CTRs:
                 grid = (
                     None
@@ -792,6 +869,8 @@ class CTROptimizer:
                         self.resolution_calculation,
                         grid,
                         cache_entries,
+                        gaussian_cutoff=self._gaussian_cutoff,
+                        quadrature_order=self._quadrature_order,
                     )
                 )
             self._pointwise_plans = plans
@@ -807,12 +886,7 @@ class CTROptimizer:
         )
 
     def _update_resolution_cache(self):
-        """Calculate and cache resolution-broadened amplitudes for all CTRs.
-
-        ``sample_structure_factor`` currently returns a collection rather than
-        accepting an output buffer. A flattened-array kernel would avoid this
-        remaining collection allocation in future performance work.
-        """
+        """Calculate and cache resolution-broadened amplitudes for all CTRs."""
         if self.resolution is None:
             self._resolution_calculated_ctrs = None
             return
@@ -825,20 +899,19 @@ class CTROptimizer:
             return
         if self.resolution_calculation == "sample":
             self._resolution_calculated_ctrs = CTRresolution.sample_structure_factor(
-                self.CTRs, self.model, self.resolution
+                self.CTRs, self.model, self.resolution, self._quadrature_order
             )
             return
 
-        input_ctrs = self._resolution_input_collection()
-        # `fast_convolve` squares its input, convolves, and takes one square
-        # root, so feeding it sqrt(F2) applies the resolution to F2 before the
-        # square root without a second collection-building path.
-        for source, calculated in zip(self.CTRs, input_ctrs):
-            calculated.sfI = np.sqrt(
-                self._kinematic_F2(source.harr, source.karr, source.l)
+        amplitudes = []
+        for ctr in self.CTRs:
+            intensity = self._kinematic_F2(ctr.harr, ctr.karr, ctr.l)
+            broadened = self._convolve_measured(
+                ctr, intensity, getattr(ctr, "angles", None)
             )
-        self._resolution_calculated_ctrs = CTRresolution.fast_convolve(
-            input_ctrs, self.resolution
+            amplitudes.append(np.sqrt(broadened))
+        self._resolution_calculated_ctrs = CTRresolution._new_collection(
+            self.CTRs, amplitudes, preserve_measurement_metadata=True
         )
 
     def _append_resolution_bounds(self, bounds):
@@ -1025,14 +1098,7 @@ class CTROptimizer:
             intensity, prefactor = self._dwba_intensity_and_prefactor(
                 ctr, central_angles
             )
-            broadened = CTRresolution.fast_convolve_intensity(
-                ctr.harr,
-                ctr.karr,
-                ctr.l,
-                intensity,
-                self.resolution,
-                central_angles,
-            )
+            broadened = self._convolve_measured(ctr, intensity, central_angles)
         else:
             self._validate_dwba_sampling_geometry(ctr, central_angles)
             sampled_prefactor = {}
@@ -1054,6 +1120,7 @@ class CTROptimizer:
                 intensity_at,
                 self.resolution,
                 central_angles,
+                self._quadrature_order,
             )
             prefactor = sampled_prefactor["central"]
 
@@ -1153,14 +1220,12 @@ class CTROptimizer:
                     return intensity(self._optical_alpha(l_values), reduction)
 
                 values = CTRresolution.sample_intensity(
-                    *coords, sampled, self.resolution, angles
+                    *coords, sampled, self.resolution, angles, self._quadrature_order
                 )
             else:
                 values = intensity(angles["alpha"], reduction)
                 if self.resolution is not None:
-                    values = CTRresolution.fast_convolve_intensity(
-                        *coords, values, self.resolution, angles
-                    )
+                    values = self._convolve_measured(ctr, values, angles)
             predictions.append(values)
         return predictions
 
@@ -1325,10 +1390,7 @@ class CTROptimizer:
                 and self.resolution is not None
                 and (
                     self._resolution_calculated_ctrs is None
-                    or (
-                        self._uses_pointwise_resolution()
-                        and self._pointwise_key != self._pointwise_geometry_key()
-                    )
+                    or self._resolution_geometry_changed()
                 )
             ):
                 self._update_resolution_cache()

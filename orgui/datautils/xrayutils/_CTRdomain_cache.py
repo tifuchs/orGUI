@@ -6,6 +6,7 @@ from typing import Protocol, TypeVar
 import numpy as np
 
 from ._CTRdomains import DomainEvent, _walk_sources
+from ._CTRfit_cache import _array_key
 
 
 T = TypeVar("T")
@@ -62,11 +63,6 @@ class DomainAmplitudeProvider(Protocol):
         zero, requests a semi-infinite bulk amplitude.
         """
         ...
-
-
-def _array_key(value):
-    array = np.asarray(value)
-    return array.shape, array.dtype.str, array.tobytes()
 
 
 class _OccurrenceAmplitudes:

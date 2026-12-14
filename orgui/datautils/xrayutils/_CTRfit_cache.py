@@ -3,13 +3,21 @@
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from hashlib import sha256
 from operator import index
 from threading import Lock
 
 import numpy as np
 
 from ._CTRthreads import ctr_threads, get_ctr_threads
+
+try:
+    # The existing native buffer binding is independent of reconstruction state.
+    from ._reciprocal_reconstruction_cpp import xxh3_128 as _digest
+except ImportError:
+    from hashlib import sha256
+
+    def _digest(buffer):
+        return sha256(buffer).digest()
 
 
 _fit_cache = ContextVar("orgui_ctr_fit_cache", default=None)
@@ -38,14 +46,21 @@ def _rod_preparations(model):
     return batch[1] if batch is not None and batch[0] is model else None
 
 
+def _array_key(value):
+    """Snapshot small numeric inputs directly and bound the cost of large keys."""
+    array = np.asarray(value)
+    # Most transforms and occupancies fit in a few cache lines. Keep their
+    # exact bytes. Large mutable grids need a fresh content key on each call.
+    if array.nbytes <= 256:
+        content = array.tobytes()
+    else:
+        content = _digest(np.ascontiguousarray(array).view(np.uint8))
+    return array.shape, array.dtype.str, content
+
+
 def _fingerprint(*values):
-    """Hash ordered numeric arrays, including their original shape and dtype."""
-    digest = sha256()
-    for value in values:
-        array = np.asarray(value)
-        digest.update(repr((array.dtype.str, array.shape)).encode("ascii"))
-        digest.update(np.ascontiguousarray(array).view(np.uint8))
-    return digest.digest()
+    """Return an ordered, hashable snapshot of the numerical inputs."""
+    return tuple(map(_array_key, values))
 
 
 def _grid_fingerprint(h, k, ell):

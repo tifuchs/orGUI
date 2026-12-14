@@ -9,6 +9,8 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- CTR fits reuse convolution weights and skip unused source points. Gaussian convolution now extends five standard deviations to either side. Pass ``gaussian_cutoff=None`` to ``set_resolution`` or ``fit_resolution`` for the full grid. Use ``cache_entries`` to set the convolution memory budget and ``quadrature_order`` to adjust the sample count in sampling mode.
+
 - XRR and DWBA now propagate through a repeating layered substrate. This removes fringes from the artificial bottom interface and sums the bulk DWBA amplitude over the same infinite crystal.
 
 - XRR and DWBA merge optically identical slabs during propagation. Use ``slab_skipping(rtol)`` to fit with a relative tolerance on both delta and beta.

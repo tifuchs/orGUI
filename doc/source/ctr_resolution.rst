@@ -108,6 +108,40 @@ that point; the same applies to delta when ``delta_l_2`` is nonzero. H and K
 remain fixed. This implementation therefore models only out-of-plane L
 resolution.
 
+Controlling resolution cost during fitting
+------------------------------------------
+
+Both ``set_resolution`` and ``fit_resolution`` accept the following options.
+For example, to convolve a fixed Gaussian with an FWHM of 0.015 L r.l.u.
+and store up to two million weights, use
+
+.. code-block:: python
+
+   optimizer.set_resolution(
+       CTRresolution.GaussianResolution(0.015),
+       calculation="convolve",
+       gaussian_cutoff=5.0,
+       cache_entries=2_000_000,
+   )
+
+* ``gaussian_cutoff`` sets the half-width in standard deviations for
+  Gaussian convolution. The default is five on either side of each center,
+  about 2.12 times the local FWHM. The optimizer normalizes each row after
+  truncation. Near a very strong Bragg peak, check convergence against
+  ``gaussian_cutoff=None``, which restores full-grid convolution. Boxes retain
+  their exact support. The standalone ``fast_convolve`` functions still use
+  the full grid.
+* ``cache_entries`` defaults to 8,000,000 convolution weights across all rods
+  (about 96 MB for values and 32-bit column indices). Each rod gets an equal
+  share. A rod that exceeds its share computes one row at a time with the
+  same cutoff. Use zero to stream all rows. On an explicit source grid the
+  optimizer computes trapezoidal weights before dropping nodes outside every
+  window, so gaps between windows do not change the integration weights.
+* For ``calculation="sample"``, ``quadrature_order`` sets the number of samples
+  per observation. It must be a positive odd integer and defaults to 25.
+  Check convergence at higher orders when fitting sharp features. The
+  convolution cutoff and weight budget have no effect in this mode.
+
 DWBA resolution during fitting
 ------------------------------
 
@@ -127,7 +161,7 @@ where P is the central conventional polarization factor for F data and
 their uncertainties are not broadened or converted.
 
 ``calculation="convolve"`` evaluates that intensity at the existing measured
-points and applies :func:`fast_convolve_intensity`. Point-aligned six-circle
+points and applies the optimizer's convolution kernel. Point-aligned six-circle
 records in radians are sufficient, so no scan rule is required. Like
 ``fast_convolve``, this mode cannot recover unresolved detail between measured
 L points.
