@@ -4588,7 +4588,8 @@ class SkellamSurface(RoughSurface):
 
     def _profile_candidates(self):
         candidates = super()._profile_candidates()
-        if self.underlying_film is not None:
+        # Finite boundaries resolve exhaustion across the complete crystal.
+        if self.underlying_film is not None and not self._has_finite_boundary():
             available = self.underlying_film._layers_to_create
             if candidates.layer_numbers[0] + 1 < -available:
                 raise ValueError(

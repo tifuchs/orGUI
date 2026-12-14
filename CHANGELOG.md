@@ -224,7 +224,10 @@ Other user-visible changes:
   without boundary metadata retain legacy surface corrections. This changes
   the default physical model for newly constructed surfaces. It removes finite
   Film inventories, including their mixed-interface populations, while protecting
-  the semi-infinite bulk. Exhausted probability, material inventories, realized
+  the semi-infinite bulk. With a finite boundary,
+  `SkellamSurface.terrace_distribution()` now returns the parent distribution
+  even when its support extends below the underlying Film.
+  Exhausted probability, material inventories, realized
   height moments and numerical tail certificates are exposed explicitly. Native
   kinematic and DWBA calculations support coherent/incoherent mixing. DWBA now
   evaluates bare-bulk states correctly on shared multilayer optical fields.

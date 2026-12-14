@@ -250,6 +250,24 @@ def test_default_native_boundary_and_unpublished_api_removal():
                        height_support=HeightSupport())
 
 
+def test_skellam_terraces_allow_support_beyond_finite_film():
+    """The surface reports the parent law even when its support exceeds the film."""
+    profile = RecenteredSkellamProfile(t=1., k_up=.125, k_down=.125)
+    crystal = _native(SkellamSurface, profile, width=13)
+    crystal.apply_stacking()
+    surface = crystal["surface"]
+    heights, probabilities, tail = surface.terrace_distribution()
+
+    # The two-layer fixture has a 6 Angstrom repeat. H = n + 1 for layer n.
+    lower, upper = profile.support()
+    displacements = np.arange(lower + 1, upper + 2)
+    masses = profile.probability(displacements)
+    active = masses > 0
+    assert_allclose(heights, surface.below_H + 3. * displacements[active])
+    assert_allclose(probabilities, masses[active] / masses[active].sum())
+    assert 0 <= tail <= profile.tail_probability
+
+
 def test_native_boundary_retains_overlayer_and_protects_bulk():
     crystal = _native(SkellamSurface, RecenteredSkellamProfile(offset=-50))
     overlayer = Film(
