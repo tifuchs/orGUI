@@ -674,6 +674,76 @@ struct FactorBuffer {
     std::vector<double> pending;
 };
 
+// The motif includes the first placement's translation. All other shifts
+// below are relative to it, in fractional coordinates of the local cell.
+struct TranslationSum {
+    struct Shift {
+        double x, y, z, weight;
+    };
+    std::vector<Shift> shifts;
+    std::optional<Shift> period;
+
+    complex128 operator()(double h, double k, double l) const {
+        constexpr double pi = 3.141592653589793238462643383279502884;
+        const auto cycles = [&](const Shift &s) { return h * s.x + k * s.y + l * s.z; };
+        if (period) {
+            // Sum exp(+2*pi*i*j*x), j=0..n-1. Reducing to the nearest
+            // Bragg point keeps the denominator accurate for tiny offsets.
+            const double n = static_cast<double>(shifts.size());
+            const double step = cycles(*period);
+            const double x = pi * (step - std::nearbyint(step));
+            const double weight = shifts[0].weight;
+            if (x == 0.) return {weight * n, 0.};
+            const double scale = weight * (std::sin(n * x) / std::sin(x));
+            const double phase = (n - 1.) * x;
+            return {scale * std::cos(phase), scale * std::sin(phase)};
+        }
+        complex128 sum(shifts[0].weight, 0.);
+        for (std::size_t d = 1; d < shifts.size(); ++d) {
+            const double phase = 2. * pi * cycles(shifts[d]);
+            sum += shifts[d].weight * complex128(std::cos(phase), std::sin(phase));
+        }
+        return sum;
+    }
+};
+
+std::optional<TranslationSum> translated_domains(
+    const double *matrices, const double *weights, py::ssize_t domains, py::ssize_t atoms
+) {
+    // A single atom only benefits from the closed form for long uniform runs.
+    if (domains < 2 || !atoms || (atoms == 1 && domains < 8)) return std::nullopt;
+    TranslationSum sum;
+    sum.shifts.reserve(domains);
+    // An arbitrary starting height can round the first difference away from
+    // the true period. Estimate it over the whole stack, then verify every row.
+    if (domains >= 8) {
+        const double intervals = static_cast<double>(domains - 1);
+        const auto *last = matrices + 12 * (domains - 1);
+        sum.period = TranslationSum::Shift{(last[3] - matrices[3]) / intervals,
+                                           (last[7] - matrices[7]) / intervals,
+                                           (last[11] - matrices[11]) / intervals, weights[0]};
+    }
+    for (py::ssize_t d = 0; d < domains; ++d) {
+        const auto *m = matrices + 12 * d;
+        for (int row = 0; row < 3; ++row) {
+            const auto *a = matrices + 4 * row;
+            if (!std::equal(a, a + 3, m + 4 * row)) return std::nullopt;
+        }
+        sum.shifts.push_back({m[3] - matrices[3], m[7] - matrices[7],
+                              m[11] - matrices[11], weights[d]});
+        if (sum.period && d > 0) {
+            const auto &step = *sum.period;
+            // Require the original translations to be reproduced exactly.
+            if (weights[d] != step.weight || m[3] != matrices[3] + d * step.x ||
+                m[7] != matrices[7] + d * step.y || m[11] != matrices[11] + d * step.z) {
+                sum.period.reset();
+            }
+        }
+    }
+    if (!sum.period && atoms == 1) return std::nullopt;
+    return sum;
+}
+
 template <bool surface>
 py::array_t<complex128>
 unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten,
@@ -698,6 +768,12 @@ unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten
     const double *ref = apply_reference_transform ? ref_hkl_transform.data() : nullptr;
     const double *b = b_mat.data();
     py::gil_scoped_release release;
+    std::optional<TranslationSum> translations;
+    if constexpr (surface) {
+        translations = translated_domains(coherent_domain_matrix.data(),
+                                          coherent_domain_occupancy.data(), domains, atom_count);
+    }
+    const auto motif_domains = translations ? 1 : domains;
     const auto matrices = effective_domain_matrices(inputs);
     std::vector<FactorRow> rows;
     std::vector<KinematicAtom> atoms;
@@ -706,13 +782,13 @@ unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten
         const auto species = register_species(rows, f_factors.data() + i * f_factors.shape(1));
         const double *a = basis.data() + i * basis.shape(1);
         atoms.push_back({species, a[4], a[5], a[6]});
-        for (py::ssize_t d = 0; d < domains; ++d) {
+        for (py::ssize_t d = 0; d < motif_domains; ++d) {
             const auto &m = matrices[d].value;
             const auto *v = coherent_domain_matrix.data() + 12 * d;
             const double x = m[0][0] * a[1] + m[0][1] * a[2] + m[0][2] * a[3] + v[3];
             const double y = m[1][0] * a[1] + m[1][1] * a[2] + m[1][2] * a[3] + v[7];
             const double z = m[2][0] * a[1] + m[2][1] * a[2] + m[2][2] * a[3] + v[11];
-            positions.push_back({x, y, z, coherent_domain_occupancy.data()[d],
+            positions.push_back({x, y, z, translations ? 1. : coherent_domain_occupancy.data()[d],
                                  surface ? 1.0 : std::exp(atten * z)});
         }
     }
@@ -813,8 +889,8 @@ unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten
                                                  dw_denominator) *
                                         atom.occupancy;
                 }
-                for (py::ssize_t d = 0; d < domains; ++d) {
-                    const auto &pos = positions[i * domains + d];
+                for (py::ssize_t d = 0; d < motif_domains; ++d) {
+                    const auto &pos = positions[i * motif_domains + d];
                     for (py::ssize_t j = 0; j < count; ++j) {
                         const double phase =
                             two_pi * (block.h[j] * pos.x + block.k[j] * pos.y + block.l[j] * pos.z);
@@ -835,7 +911,10 @@ unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten
             }
             for (py::ssize_t j = 0; j < count; ++j) {
                 const double re = block.real[j], im = block.imag[j];
-                if (apply_bulk_lattice_sum) {
+                if (translations) {
+                    out[first + j] = complex128(re, im) *
+                        (*translations)(block.h[j], block.k[j], block.l[j]);
+                } else if (apply_bulk_lattice_sum) {
                     const double phase = -two_pi * block.l[j];
                     const double dr = 1.0 - lattice_factor * std::cos(phase);
                     const double di = -lattice_factor * std::sin(phase);
@@ -847,7 +926,8 @@ unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten
             }
         }
     };
-    for_kinematic_ranges(points, atom_count, domains, policy, calculate);
+    const auto shift_work = translations ? (translations->period ? 2 : domains - 1) : 0;
+    for_kinematic_ranges(points, atom_count + shift_work, motif_domains, policy, calculate);
     for (std::size_t s = 0; s < rows.size(); ++s) {
         if (!factors[s].pending.empty()) {
             form_factor_cache().insert_or_get(grid, rows[s], std::move(factors[s].pending));

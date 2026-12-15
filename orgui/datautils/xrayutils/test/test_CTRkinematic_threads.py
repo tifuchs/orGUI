@@ -53,6 +53,55 @@ def test_point_partition_preserves_kinematic_amplitude(name, count):
             np.testing.assert_array_equal(result, serial)
 
 
+@pytest.mark.parametrize("mode", ["signed", "periodic", "irregular", "rotated"])
+def test_translated_finite_domains_match_individual_atom_sums(mode):
+    """Check complex phases in a skew frame, including signed film corrections."""
+    kernel = _CTRcalc_cpp.unitcell_F_uc
+    args = list(_kernel_args("unitcell_F_uc", 517))
+    axes = np.array([[3., .5, -.25], [0., 4., .125], [0., 0., 6.]])
+    args[7:9] = axes, np.linalg.inv(axes)
+    count = 19
+    domains = np.repeat(args[-3][1:2], count, axis=0)
+    domains[:, 2, 2] = .975
+    domains[:, :, 3] = (
+        [.125, -.5, 1.25] + np.arange(count)[:, None] * [.25, -.125, 1.5]
+    )
+    weights = np.full(count, -.75)
+    if mode == "signed":
+        weights[::2] = .25
+    if mode == "irregular":
+        domains[-1, 2, 3] += .001
+    if mode == "rotated":
+        domains[-1, 0, 0] = 1.
+    expected = sum(
+        kernel(*args[:-3], domains[d:d+1], weights[d:d+1], 1.) for d in range(count)
+    )
+    with ctr_threads(1):
+        result = kernel(*args[:-3], domains, weights, 1.)
+    np.testing.assert_allclose(result, expected, rtol=2e-12, atol=1e-10)
+    with ctr_threads(4, force=True):
+        threaded = kernel(*args[:-3], domains, weights, 1.)
+    np.testing.assert_array_equal(threaded, result)
+
+
+def test_periodic_single_atom_at_and_near_bragg_and_extinction():
+    """Check the finite sum and its limit with positive and negative local L."""
+    count = 128
+    ell = np.array([0., -2., 1., 1. + 1e-12, -1. - 1e-11, .5, 1. / count])
+    args = list(_kernel_args("unitcell_F_uc", len(ell)))
+    args[:3] = np.zeros_like(ell), np.zeros_like(ell), ell
+    args[3:5] = args[3][:1], args[4][:1]
+    domains = np.repeat(args[-3][:1], count, axis=0)
+    domains[:, 2, 3] = np.arange(count) + .25
+    kernel = _CTRcalc_cpp.unitcell_F_uc
+    first = kernel(*args[:-3], domains[:1], np.ones(1), 1.)
+    expected = first * np.exp(2j * np.pi * np.outer(ell, np.arange(count))).sum(axis=1)
+    actual = kernel(*args[:-3], domains, np.ones(count), 1.)
+    np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=1e-11)
+    np.testing.assert_allclose(actual[:3], count * first[:3], rtol=1e-14)
+    np.testing.assert_allclose(actual[-2:], 0., atol=1e-12)
+
+
 def test_kinematic_schedule_limits_small_scans_and_tiles_long_scans():
     schedule = _CTRcalc_cpp._kinematic_point_schedule
     with ctr_threads(24):

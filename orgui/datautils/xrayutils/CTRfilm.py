@@ -3321,6 +3321,9 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
         }
         self._film_termination_ucs = {}
         self._termination_views = {}
+        # One generation returns every layer. Share the bank only within this
+        # binding so later atom, domain and lattice edits always take effect.
+        film_banks = {}
         for layer, surface_uc in self.termination_cells.items():
             atom_layers = set(np.asarray(surface_uc.basis[:, 7], dtype=float))
             if atom_layers != {float(layer)}:
@@ -3347,19 +3350,21 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
                     "Each surface termination c axis must be a positive integer "
                     "multiple of the underlying Film c axis"
                 )
-            film_slab = film_uc.supercell((1, 1, int(np.rint(repeats_z))))
-            if film_uc._inc_motif is not None:
-                # The selected translation is in fractional primitive-cell
-                # coordinates. Reference terminations may span several repeats.
-                transform, scale = film_uc._inc_motif
-                transform = transform.copy()
-                transform[:, 3] = film_slab.R_mat_inv @ film_uc.R_mat @ transform[:, 3]
-                film_slab._inc_motif = (transform, scale)
-            film_terminations = generate_surface_termination_cells(
-                film_slab,
-                film_layer_ids,
-            )
-            reference_uc = film_terminations[layer]
+            repeats_z = int(np.rint(repeats_z))
+            if repeats_z not in film_banks:
+                film_slab = film_uc.supercell((1, 1, repeats_z))
+                if film_uc._inc_motif is not None:
+                    # Convert the primitive fractional shift to slab coordinates.
+                    transform, scale = film_uc._inc_motif
+                    transform = transform.copy()
+                    transform[:, 3] = (
+                        film_slab.R_mat_inv @ film_uc.R_mat @ transform[:, 3]
+                    )
+                    film_slab._inc_motif = (transform, scale)
+                film_banks[repeats_z] = generate_surface_termination_cells(
+                    film_slab, film_layer_ids
+                )
+            reference_uc = film_banks[repeats_z][layer]
             _recover_termination_planes(surface_uc, reference_uc)
             view = surface_uc.split_in_layers()[float(layer)]
             _carry_motif(surface_uc, (view,), film_geometry=True)
@@ -3388,14 +3393,16 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
         # iDW column holds the Film row index, which both transforms carry
         # through unchanged.
         self._film_termination_sources = {}
+        tagged_banks = {}
         for layer, ref in self._film_termination_ucs.items():
             repeats_z = int(np.rint(ref.a[2] / film_uc.a[2]))
-            probe = copy.deepcopy(film_uc)
-            probe.basis[:, 4] = np.arange(probe.basis.shape[0])
-            tagged = generate_surface_termination_cells(
-                probe.supercell((1, 1, repeats_z)),
-                film_layer_ids,
-            )[layer]
+            if repeats_z not in tagged_banks:
+                probe = copy.deepcopy(film_uc)
+                probe.basis[:, 4] = np.arange(probe.basis.shape[0])
+                tagged_banks[repeats_z] = generate_surface_termination_cells(
+                    probe.supercell((1, 1, repeats_z)), film_layer_ids
+                )
+            tagged = tagged_banks[repeats_z][layer]
             source_rows = np.rint(tagged.basis[:, 4]).astype(np.intp)
             # Fractional z: z_ref = z_film / repeats_z + (iz / repeats_z +
             # termination layer shift).
@@ -4166,6 +4173,12 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
         )
 
     def setFitParameters(self, x):
+        """Update the surface parameters and rebuild legacy termination cells."""
+        self._set_surface_parameters(x)
+        self._refresh_legacy_terminations()
+
+    def _set_surface_parameters(self, x):
+        """Update the source cells before a single surface geometry refresh."""
         abs_rel_no = len(self.parameters["absolute"]) + len(self.parameters["relative"])
         super().setFitParameters(x[:abs_rel_no])
         if self.profile is not None:
@@ -4175,7 +4188,6 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
             fp_no = len(cell.fitparnames)
             cell.setFitParameters(x[cursor : cursor + fp_no])
             cursor += fp_no
-        self._refresh_legacy_terminations()
 
     def setLimits(self, lim):
         abs_rel_no = len(self.parameters["absolute"]) + len(self.parameters["relative"])

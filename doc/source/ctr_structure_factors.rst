@@ -15,6 +15,13 @@ hardware thread count. The context reuses helpers across kernel calls.
 With ``force=True``, each participating thread takes one contiguous range.
 See :ref:`ctr-native-threads` for process and environment settings.
 
+For finite cells whose coherent placements share the same linear transform,
+the native kernel can evaluate the motif once per point and sum the
+translation phases separately. Uniformly weighted periodic stacks of eight
+or more placements use a finite geometric series with an explicit limit at
+Bragg positions. This also works when atomic positions change between fit
+trials. The change in summation order can affect floating-point rounding.
+
 For repeated kinematic objectives, wrap the fit loop in ``ctr_fitting``.
 It caches complex bulk, film, interface, surface and water structure factors
 at each evaluated HKL grid. The cache compares the realized atomic basis,

@@ -1712,7 +1712,14 @@ class SXRDCrystal(_IncCrystal):
 
         lower = 0
         for uc, noparam in zip([self.uc_bulk] + self.uc_surface_list, uc_numberpars):
-            uc.setFitParameters(x_ucs[lower : noparam + lower])
+            values = x_ucs[lower : noparam + lower]
+            if (changed and type(uc) in (PoissonSurface, SkellamSurface)
+                    and uc in changed and "setFitParameters" not in vars(uc)):
+                # _refresh_lattice_geometry binds this surface after the linked
+                # film and surface lattice lengths (angstroms) have both landed.
+                uc._set_surface_parameters(values)
+            else:
+                uc.setFitParameters(values)
             lower = noparam + lower
 
         for i, par in enumerate(self.parameters["coupled"]):

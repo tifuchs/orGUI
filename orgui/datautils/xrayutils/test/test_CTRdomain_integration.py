@@ -310,7 +310,8 @@ def test_file_replays_combined_prediction(tmp_path, extension):
 
 
 @pytest.mark.parametrize("optimizer", [CTROptimizer, CTROptAngleCorrection])
-def test_optimizer_scales_one_mixed_mode_rod(optimizer):
+@pytest.mark.parametrize("cutoff", [5., None])
+def test_optimizer_scales_one_mixed_mode_rod(optimizer, cutoff):
     """Fit one rod scale after averaging orientations, heights and instrument widths."""
     kappa = 0.37
     # Sample a narrow substrate peak between the observations at two L values.
@@ -333,6 +334,9 @@ def test_optimizer_scales_one_mixed_mode_rod(optimizer):
     rows = quadrature * np.exp(
         -4 * np.log(2) * ((nodes - centers[:, None]) / widths[:, None]) ** 2
     )
+    if cutoff is not None:
+        sigma = widths[:, None] / np.sqrt(8 * np.log(2))
+        rows[abs(nodes - centers[:, None]) > cutoff * sigma] = 0
     amplitudes = np.sqrt((rows @ mixed) / rows.sum(axis=1))
     observed = 1.7 * amplitudes + np.array([0.2, -0.5, 0.3, 0.04])
     errors = np.array([0.7, 0.3, 0.8, 0.11])
@@ -353,6 +357,7 @@ def test_optimizer_scales_one_mixed_mode_rod(optimizer):
         {"rocking": GaussianResolution(0.04), "stationary": GaussianResolution(0.055)},
         calculation="convolve",
         grid={rod.ctr_id: source},
+        gaussian_cutoff=cutoff,
     )
     opt.prepareFit()
     assert_allclose(opt.flat_prediction(), scale * amplitudes, rtol=2e-10, atol=1e-8)
