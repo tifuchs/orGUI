@@ -1098,6 +1098,15 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
         return np.copy(self._layer_ids)
 
     @property
+    def structural_support_end(self):
+        """Exclusive upper index in structural layers, including empty slots."""
+        if (not hasattr(self, "_structural_support_end")
+                or np.any(self._basis_created != self.basis)
+                or self._repeat_state_changed()):
+            self.createInterfaceCells()
+        return self._structural_support_end
+
+    @property
     def uc_area(self):
         """Return the lower interface unit-cell area in Angstrom squared.
 
@@ -1873,7 +1882,7 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
                     if active else None
                 )
             self._end_layer_number = self.layer_order[-1]
-
+            self._structural_support_end = stop
             self._basis_created = np.copy(self.basis)
             self._repeat_created = self._repeat_signature()
         else:
@@ -2299,6 +2308,8 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
 
 
 class Film(_LayerStackingMixin, LinearFitFunctions):
+    _endpoint_layers = None  # Also the default for pre-endpoint pickles.
+    _support_end = None
     parameterOrder = "Width/layers"
 
     parameterLookup = {"W": 0}
@@ -2306,15 +2317,22 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
     parameterLookup_inv = dict(map(reversed, parameterLookup.items()))
 
     def __init__(self, unitcell, **kwargs):
-        """Create a Film with an optional nominal width in structural layers.
+        """Create a Film with a nominal width or fixed structural endpoint.
 
         :param UnitCell unitcell: Repeating film material.
         :param float width_layers: Nonnegative nominal W; defaults to zero.
             Fractional values retain the existing layer-rounding convention.
             W is not an exact physical thickness in Angstrom.
-        :raises ValueError: If width_layers is negative or nonfinite.
+        :param int endpoint_layers: Exclusive boundary counted in structural
+            layers from the preceding epitaxial interface's structural zero.
+            Mutually exclusive with width_layers. This discrete choice has
+            no continuous Film width fit parameter.
+        :raises ValueError: For invalid or conflicting widths and endpoints.
         """
         super().__init__()
+        endpoint = kwargs.pop("endpoint_layers", None)
+        if endpoint is not None and "width_layers" in kwargs:
+            raise ValueError("Specify only one of width_layers and endpoint_layers")
         width = float(kwargs.pop("width_layers", 0.0))
         if not np.isfinite(width) or width < 0:
             raise ValueError("Film width_layers must be finite and nonnegative")
@@ -2332,7 +2350,36 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         self.below_loc = 0.0
         self.below_H = 0.0
         self.below_layer = -1.0
+        if endpoint is not None:
+            self._fix_endpoint(endpoint)
         self._initialize_layer_stacking(kwargs)
+
+    @property
+    def endpoint_layers(self):
+        """Fixed exclusive structural index, or None for nominal width."""
+        return self._endpoint_layers
+
+    def _fix_endpoint(self, endpoint):
+        if (isinstance(endpoint, bool)
+                or not isinstance(endpoint, (int, np.integer)) or endpoint < 0):
+            raise ValueError("Film endpoint_layers must be a nonnegative integer")
+        self._endpoint_layers = int(endpoint)
+        # Retain the nested motif's fit parameters, never a continuous W.
+        LinearFitFunctions.__init__(self)
+        self.parameterLookup = {}
+        self.parameterLookup_inv = {}
+        self.parameterOrder = ""
+        self._basis_created = np.array([])
+        self._repeat_created = None
+
+    def _bind_underlying_component(self, component):
+        if self.endpoint_layers is None:
+            return
+        if not isinstance(component, EpitaxyInterface):
+            raise ValueError("Fixed film endpoint requires an epitaxial interface")
+        if len(component.top_layers) != len(self.layer_order):
+            raise ValueError("Film and interface require equal cycle lengths")
+        self._support_end = component.structural_support_end
 
     def domain_children(self):
         """Return the film's source motif before stacking and layer generation."""
@@ -2370,6 +2417,9 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         self._layer_order_indices = np.asarray(order)
         self.layer_ucs = [self._layer_ucs_base[i] for i in order]
         self.layerpos = _unwrapped_layer_positions(self._layerpos_base, order)
+        # A fixed Film has an empty fit basis, so NaN basis sentinels alone
+        # cannot invalidate its geometry after a change of layer order.
+        self._repeat_created = None
 
     def setReferenceUnitCell(self, uc, rotMatrix=np.identity(3)):
         """Set the reference frame on the Film and every generated layer.
@@ -2468,6 +2518,10 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         is converted using the average spacing ``a[2] / n_layers``, and the
         remainder is rounded to an integer layer count. Unequally spaced
         cycles therefore do not interpret width as an exact physical height.
+
+        For a fixed endpoint, subtract the interface's current exclusive
+        support index in structural layers. Placement still starts at the
+        physical support height in Angstrom.
         """
         # `self.layer_ucs[i].basis` is built once, in `set_ucs`, as a numpy
         # *view* into `self.unitcell.basis` (via `UnitCell.split_in_layers`).
@@ -2487,18 +2541,24 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
             uc.stacking_translation = self.unitcell.stacking_translation
 
         n_layers_in_uc = len(self.unitcell.layers)
-        scaled_width = self.basis[0] - n_layers_in_uc * (
-            (self.below_H - self.below_loc) / self.unitcell.a[2]
-        )
-        if scaled_width < 0 and not np.isclose(scaled_width, 0.0):
-            raise ValueError(
-                "Effective film width is shorter than lower-component support"
+        if self.endpoint_layers is not None:
+            if self._support_end is None:
+                raise ValueError("Stack the fixed Film on its interface first")
+            layers_to_create = self.endpoint_layers - self._support_end
+            if layers_to_create < 0:
+                raise ValueError(
+                    f"Film endpoint {self.endpoint_layers} is below interface "
+                    f"support end {self._support_end}"
+                )
+        else:
+            scaled_width = self.basis[0] - n_layers_in_uc * (
+                (self.below_H - self.below_loc) / self.unitcell.a[2]
             )
-        layers_to_create = int(round(scaled_width, 0))
-        if layers_to_create < 0:
-            raise ValueError(
-                "Effective film width is shorter than lower-component support"
-            )
+            if scaled_width < 0 and not np.isclose(scaled_width, 0.0):
+                raise ValueError(
+                    "Effective film width is shorter than lower-component support"
+                )
+            layers_to_create = int(round(scaled_width, 0))
         for i, uc in enumerate(self.layer_ucs):
             uc.coherentDomainMatrix = []
             uc.coherentDomainOccupancy = []
@@ -2592,6 +2652,8 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         unitcell names as kwarg `unitcell`
         """
         if len(np.array(indexarray).shape) < 2:
+            if self.endpoint_layers is not None:
+                raise ValueError("A fixed film endpoint cannot be fitted as a width")
             return super().addFitParameter(indexarray, limits, **kwarg)
 
         return self.unitcell.addFitParameter(indexarray, limits, **kwarg)
@@ -2601,6 +2663,8 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         unitcell names as kwarg `unitcell`
         """
         if len(np.array(indexarray).shape) < 2:
+            if self.endpoint_layers is not None:
+                raise ValueError("A fixed film endpoint cannot be fitted as a width")
             return super().addRelParameter(indexarray, factors, limits, **kwarg)
         return self.unitcell.addRelParameter(indexarray, factors, limits, **kwarg)
 
@@ -2656,6 +2720,8 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
 
     def parametersToDict(self):
         d = super().parametersToDict()
+        if self.endpoint_layers is not None:
+            d["endpoint_layers"] = self.endpoint_layers
         d["unitcells"] = {}
         d["unitcells"]["unitcell"] = self.unitcell.parametersToDict()
         return d
@@ -2665,6 +2731,12 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         self.unitcell.clearParameters()
 
     def parametersFromDict(self, d, override_values=True):
+        if (d.get("endpoint_layers") != self.endpoint_layers
+                or self.endpoint_layers is not None and (
+                    type(d["endpoint_layers"]) is not int or d["absolute"]
+                    or d["relative"] or np.size(d["basis_0"])
+                )):
+            raise ValueError("Fit settings conflict with Film endpoint")
         self.unitcell.parametersFromDict(d["unitcells"]["unitcell"], override_values)
         super().parametersFromDict(d, override_values)
 
@@ -2688,21 +2760,31 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         return super().parameter_list() + self.unitcell.parameter_list()
 
     @classmethod
-    def fromStr(cls, string):
+    def fromStr(cls, string, *, model_version=None):
+        """Read a standalone Film or enforce the enclosing model's version."""
         with util.StringIO(string) as f:
-            # parse header
-            line = next_skip_comment(f).split()
-            # if line[0].lower() != 'type':
-            #    raise ValueError("You must specify a epitaxy type in line 1."
-            #    " Available are %s" % EpitaxyInterface.avail_types)
-            # if line[1].lower() not in EpitaxyInterface.avail_types:
-            #    raise ValueError("Expitaxy type %s is not valid."
-            #    " Must be one of %s" % (line[1], EpitaxyInterface.avail_types))
-            # ep_type = line[1].lower()
-
+            versioned = next_skip_comment(f) == "Termination/layers"
+            if model_version is not None and versioned != (model_version == 2):
+                raise ValueError("Film termination conflicts with model version")
+            endpoint = None
             statistics = dict()
             line = next_skip_comment(f)
-            while "Width" in line or "=" in line:  # parameter header or statistics line
+            if versioned:
+                fields = line.split(maxsplit=1)
+                if len(fields) != 2 or fields[0] not in ("fixed", "nominal"):
+                    raise ValueError("Invalid Film termination record")
+                policy, line = fields
+                if policy == "fixed":
+                    if not re.fullmatch(r"[0-9]+", line):
+                        raise ValueError("Invalid Film endpoint")
+                    endpoint = int(line)
+                for extra in f:
+                    extra = extra.split("//")[0].strip()
+                    if extra.startswith("UnitCell "):
+                        break
+                    if extra and not extra.startswith("layer_transition:"):
+                        raise ValueError("Unexpected or duplicate Film termination")
+            while not versioned and ("Width" in line or "=" in line):
                 if "=" in line:
                     try:
                         splitted = [n.split(",") for n in line.split("=")]
@@ -2712,9 +2794,11 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
                     except Exception:
                         print(f"Cannot read statistics string: {line}")
                 line = next_skip_comment(f)
-            # epitaxy parameters
             sline = line.split()
-            if "+-" in sline:
+            if endpoint is not None:
+                basis = np.array([])
+                errors = None
+            elif "+-" in sline:
                 params = re.findall(r"\(([^)]+)", line)
                 params_array = np.array(
                     [np.array(p.split("+-"), dtype=np.float64) for p in params]
@@ -2739,14 +2823,20 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         uc = UnitCell.fromStr("\n".join(sp_str[uc_pos + 1 :]))
         uc.name = uc_name
 
-        film = cls(uc, layer_transition=_parse_layer_transition(string))
+        film = cls(uc, layer_transition=_parse_layer_transition(string),
+                   endpoint_layers=endpoint)
+        if endpoint is not None:
+            return film
+        if versioned and (basis.shape != (1,) or not np.isfinite(basis[0])
+                          or basis[0] < 0):
+            raise ValueError("Invalid nominal Film width")
         film.statistics = statistics
         film.basis = basis
         film.basis_0 = np.copy(basis)
         film.errors = errors
         return film
 
-    def toStr(self, showErrors=True):
+    def toStr(self, showErrors=True, *, model_version=None):
         """Serialize the Film as plain text.
 
         :param bool showErrors:
@@ -2755,8 +2845,14 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
             Plain-text Film representation.
         :rtype: str
         """
-        # s = "type %s" % self.type
-        s = "\n" + Film.parameterOrder + "\n" + self.filmToStr(showErrors=showErrors)
+        if self.endpoint_layers is not None or model_version == 2:
+            # A comment-skipping legacy reader must also reject the value.
+            s = "\nTermination/layers\n" + (
+                f"fixed {self.endpoint_layers}" if self.endpoint_layers is not None
+                else "nominal " + self.filmToStr(showErrors=showErrors)
+            )
+        else:
+            s = f"\n{Film.parameterOrder}\n" + self.filmToStr(showErrors=showErrors)
         metadata = self._stacking_metadata_to_str()
         if metadata:
             s += "\n" + metadata.rstrip()

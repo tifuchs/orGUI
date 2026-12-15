@@ -425,7 +425,8 @@ class SXRDCrystal(_IncCrystal):
             if not np.array_equal(interface.uc_top.layers, interface.uc_bottom.layers):
                 raise StackValidationError(
                     f"{interface.name}: top/bottom layer identifiers must match")
-            if not np.isfinite(film.basis[0]) or film.basis[0] < 0:
+            if film.endpoint_layers is None and (
+                    not np.isfinite(film.basis[0]) or film.basis[0] < 0):
                 raise StackValidationError(
                     f"{film.name}: W must be finite and nonnegative")
             below = film.unitcell
@@ -437,7 +438,9 @@ class SXRDCrystal(_IncCrystal):
 
     def _validate_stack_support(self):
         previous = None
-        for interface in self.uc_surface_list[::2]:
+        for interface in self.uc_surface_list_ordered:
+            if not isinstance(interface, EpitaxyInterface):
+                continue
             low, high = interface._support_bounds
             if not np.isfinite([low, high]).all() or low >= high:
                 raise StackValidationError(f"{interface.name}: invalid support bounds")
@@ -456,8 +459,117 @@ class SXRDCrystal(_IncCrystal):
                         f"(W={interface.basis[0]:g}, S={interface.basis[1]:g})")
             previous = interface, low, high
 
+    def _has_fixed_films(self):
+        return any(isinstance(film, Film) and film.endpoint_layers is not None
+                   for film in self.uc_surface_list)
+
+    def _film_terminations(self):
+        if not self._has_fixed_films():
+            return None
+        names = self.getUcNames()
+        if len(set(names)) != len(names):
+            raise ValueError("Fixed termination requires unique component names")
+        return {film.name: film.endpoint_layers for film in self.uc_surface_list
+                if isinstance(film, Film)}
+
+    def _check_endpoint_pairs(self, *, preview=False):
+        ordered = self.uc_surface_list_ordered
+        levels = self.uc_stacking_ordered
+        for i, film in enumerate(ordered):
+            if not isinstance(film, Film):
+                continue
+            paired = i > 0 and isinstance(ordered[i - 1], EpitaxyInterface)
+            if film.endpoint_layers is None and not (preview and paired):
+                continue
+            if (not paired or levels[i - 1] == levels[i]
+                    or i > 1 and levels[i - 2] == levels[i - 1]
+                    or i + 1 < len(levels) and levels[i + 1] == levels[i]):
+                raise StackValidationError(
+                    f"{film.name}: fixed endpoint requires an unambiguous "
+                    "interface and Film on consecutive stacking levels"
+                )
+
+    def preview_fixed_terminations(self):
+        """Report the active legacy snapshot's convertible interface/Film pairs.
+
+        Rows give domain IDs, component names, the current fit vector, width,
+        support end, generated count and endpoint in structural layers, and
+        affected fit parameter names. Unpaired and already fixed films are
+        omitted. The input crystal and its parameter vector are preserved.
+        """
+        source = copy.deepcopy(self)
+        names = source.getUcNames()
+        if len(set(names)) != len(names):
+            raise ValueError("Conversion requires unique component names")
+        vector = tuple(source.getInitialParameters())
+        selections = (source.iter_inc_domains(include_zero=True)
+                      if source._has_inc_domains() else [(None, 1.)])
+        rows = []
+        for selection, _ in selections:
+            model = (source if selection is None
+                     else source._materialize_inc(selection))
+            model._check_endpoint_pairs(preview=True)
+            model.apply_stacking()
+            ordered = model.uc_surface_list_ordered
+            for interface, film in zip(ordered, ordered[1:]):
+                if not (isinstance(interface, EpitaxyInterface)
+                        and isinstance(film, Film) and film.endpoint_layers is None):
+                    continue
+                if type(interface) is not EpitaxyInterface or type(film) is not Film:
+                    raise ValueError("Cannot migrate custom interface or Film classes")
+                end = interface.structural_support_end
+                rows.append(dict(
+                    domain=selection, fit_vector=vector, interface=interface.name,
+                    film=film.name, width_layers=float(film.basis[0]),
+                    support_end=end, generated_layers=film._layers_to_create,
+                    endpoint_layers=end + film._layers_to_create,
+                    width_parameters=tuple(p.name for group in film.parameters.values()
+                                           for p in group),
+                ))
+        return rows
+
+    def with_fixed_terminations(self, *, drop_width_parameters=False):
+        """Return a detached crystal preserving the current layer counts.
+
+        Run :meth:`preview_fixed_terminations` first to inspect the mapping.
+        Unpaired films retain nominal width. Fit uncertainties are cleared.
+        A single fixed endpoint cannot replay trials with other terminations.
+
+        :param bool drop_width_parameters: Explicitly discard independent
+            nominal width parameters on converted films. Resolve coupled
+            parameters in the source first.
+        :raises ValueError: For ambiguous pairs, incompatible domains or
+            unresolved width parameters.
+        """
+        rows = self.preview_fixed_terminations()
+        if not rows:
+            raise ValueError("No nominal interface/Film pair to convert")
+        result = copy.deepcopy(self)
+        coupled = {p.name for p in result.parameters["coupled"]}
+        endpoints = {}
+        for row in rows:
+            name, endpoint = row["film"], row["endpoint_layers"]
+            if endpoints.setdefault(name, endpoint) != endpoint:
+                raise ValueError(f"{name}: conflicting domain endpoints")
+            widths = row["width_parameters"]
+            if coupled.intersection(widths):
+                raise ValueError(f"{name}: resolve coupled width parameters {widths}")
+            if widths and not drop_width_parameters:
+                raise ValueError(f"{name}: review width parameters {widths} before "
+                                 "using drop_width_parameters=True")
+        for name, endpoint in endpoints.items():
+            result[name]._fix_endpoint(endpoint)
+        result.fit_metadata_cache = None
+        result.setFitErrors(None)
+        result.apply_stacking()
+        if result._has_height_boundary():
+            result._surface_state_plan()._snapshot()
+        return result
+
     def parametersToDict(self):
         d = dict()
+        if terminations := self._film_terminations():
+            d["film_terminations"] = terminations
         if self._stack_policy is not None:
             d["stack_policy"] = dict(self._stack_policy)
         d["weights_0"] = self.weights_0
@@ -496,6 +608,10 @@ class SXRDCrystal(_IncCrystal):
             modifier.clearParameters()
 
     def parametersFromDict(self, d, override_values=True):
+        if d.get("film_terminations") != self._film_terminations():
+            raise ValueError("Fit settings refer to different Film terminations")
+        if self._has_fixed_films() and set(d["unitcells"]) != set(self.getUcNames()):
+            raise ValueError("Fit settings refer to different components")
         if "inc_domain_keys" in d:
             keys = [tuple(key) for key in json.loads(d["inc_domain_keys"])]
             if keys != list(self._inc_table):
@@ -551,7 +667,7 @@ class SXRDCrystal(_IncCrystal):
             warnings.warn(
                 "Weight values not updated from Parameter values. This can cause a mismatch between weight and fitparameter values!"  # noqa: E501
             )
-        if self._stack_policy is not None:
+        if self._stack_policy is not None or self._has_fixed_films():
             self.apply_stacking()
         if self._has_height_boundary():
             self._surface_state_plan()._snapshot()
@@ -661,6 +777,9 @@ class SXRDCrystal(_IncCrystal):
         lower_layer_maps = {}
         if self._stack_policy is not None:
             lower_layer_maps = self._validate_stack_definition()
+        fixed = self._has_fixed_films()
+        if fixed:
+            self._check_endpoint_pairs()
         self.enable_uc_stacking = True
         height_new = 0.0
         i = 0
@@ -691,7 +810,8 @@ class SXRDCrystal(_IncCrystal):
                         layer_correspondence=lower_layer_maps.get(id(uc)))
                 if hasattr(uc, "stack_on"):
                     stack_kwargs = {"below_state": layer_state_new}
-                    if isinstance(uc, RoughSurface):
+                    if isinstance(uc, RoughSurface) or (
+                            isinstance(uc, Film) and uc.endpoint_layers is not None):
                         stack_kwargs["below_component"] = below_component
                     try:
                         uc.stack_on(below_loc, below_height, below_layer,
@@ -723,7 +843,7 @@ class SXRDCrystal(_IncCrystal):
                 completed_components.append((uc, self.weights[component_index]))
                 i += 1
                 if i == len(self.uc_stacking_ordered):
-                    if self._stack_policy is not None:
+                    if self._stack_policy is not None or fixed:
                         self._validate_stack_support()
                     return
             lower_components.extend(completed_components)
@@ -2279,6 +2399,7 @@ class SXRDCrystal(_IncCrystal):
 
     def _model_to_str(self, showErrors=True, wrapper_config=None):
         self._domain_plan()
+        version = 2 if self._film_terminations() else 1
         s = f"E = {_model_number(self.uc_bulk._E / 1000.0, 5)} keV\n"
         reference = (
             None
@@ -2289,7 +2410,7 @@ class SXRDCrystal(_IncCrystal):
             ]
         )
         metadata = {
-            "version": 1,
+            "version": version,
             "attenuation": float(self.atten),
             "reference": reference,
             "rotation": self.reference_rotation.tolist(),
@@ -2314,8 +2435,9 @@ class SXRDCrystal(_IncCrystal):
                 "modifiers": [_modifier_to_config(mod) for mod in modifiers.values()],
             }
         s += "// CTRModel " + json.dumps(metadata, default=_json_default) + "\n"
-        if self._stack_policy is not None:
+        if self._stack_policy is not None or version == 2:
             self.apply_stacking()
+        if self._stack_policy is not None:
             s += "// StackPolicy " + json.dumps(self._stack_policy) + "\n"
         for i, (no, w, uc) in enumerate(
             zip(self.uc_stacking, self.weights, self.uc_surface_list)
@@ -2336,7 +2458,10 @@ class SXRDCrystal(_IncCrystal):
                     s += _domain_line(
                         "IncoherentComponent", matrix, prob, name, pivot=rows.pivot
                     )
-            s += uc.toStr(showErrors=showErrors) + "\n"
+            if version == 2 and isinstance(uc, Film):
+                s += uc.toStr(showErrors=showErrors, model_version=version) + "\n"
+            else:
+                s += uc.toStr(showErrors=showErrors) + "\n"
 
         s += "# UnitCell bulk\n" + self.uc_bulk.toStr(showErrors=showErrors)
         return s
@@ -2352,7 +2477,8 @@ class SXRDCrystal(_IncCrystal):
         if len(records) > 1:
             raise ValueError("Duplicate CTR model metadata")
         metadata = json.loads(records[0], object_hook=_json_object) if records else {}
-        if records and metadata.get("version") != 1:
+        version = metadata.get("version") if records else 1
+        if type(version) is not int or version not in (1, 2):
             raise ValueError("Unsupported CTR model version")
         if atten is None:
             atten = metadata.get("attenuation", 0.01)
@@ -2423,7 +2549,7 @@ class SXRDCrystal(_IncCrystal):
             elif classname == "EpitaxyInterface":
                 uc = EpitaxyInterface.fromStr(strio.read())
             elif classname == "Film":
-                uc = Film.fromStr(strio.read())
+                uc = Film.fromStr(strio.read(), model_version=version)
             elif classname == "PoissonSurface":
                 uc = PoissonSurface.fromStr(strio.read())
             elif classname == "SkellamSurface":
@@ -2464,7 +2590,9 @@ class SXRDCrystal(_IncCrystal):
                 raise ValueError("Duplicate persisted crystal population")
             xtal.set_inc_domain_occupancies(table)
         xtal._domain_plan()
-        if policy is not None:
+        if version == 2 and not xtal._film_terminations():
+            raise ValueError("Missing fixed Film termination in v2 model")
+        if policy is not None or version == 2:
             xtal.apply_stacking()
         if xtal._has_height_boundary():
             xtal._surface_state_plan()._snapshot()
@@ -2606,45 +2734,84 @@ class SXRDCrystal(_IncCrystal):
         return self._model_to_file(filename, fit_settings=fit_settings)
 
     def _model_to_file(self, filename, *, fit_settings, wrapper=None):
+        import shutil
+
         path = Path(filename)
         ext = path.suffix.lower()
         if ext not in (".xtal", ".xpr"):
             raise ValueError("CTR model filename must end in .xtal or .xpr")
         config = wrapper.to_config() if wrapper is not None else None
         text = self._model_to_str(ext == ".xpr", config)
-        temporary = []
-        try:
-            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
-                temporary.append(Path(staged.name))
-                staged.write(text.encode("utf-8"))
+        version = 2 if self._has_fixed_films() else 1
+        companion = path.with_suffix(".h5")
+        if version == 2:
+            sibling = path.with_suffix(".xtal" if ext == ".xpr" else ".xpr")
+            if sibling.exists() and (fit_settings or companion.exists()):
+                raise ValueError("Use distinct basenames for separate fit companions")
+            if path.exists() and not self.fromFile(path)._has_fixed_films():
+                raise ValueError("Save the converted model under a new basename")
+            if companion.exists() and not fit_settings:
+                raise ValueError("Use fit_settings=True or a new basename to avoid "
+                                 "leaving a stale fit companion")
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            staged = Path(directory) / path.name
+            staged.write_bytes(text.encode("utf-8"))
+            staged_fit = staged.with_suffix(".h5")
             if fit_settings:
-                import shutil
                 import h5py
 
-                companion = path.with_suffix(".h5")
                 state = self if wrapper is None else wrapper
                 payload = json.dumps(state.parametersToDict(), default=_json_default)
                 digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                with tempfile.NamedTemporaryFile(
-                    dir=path.parent, delete=False
-                ) as other:
-                    temporary.append(Path(other.name))
                 if companion.exists():
-                    shutil.copyfile(companion, temporary[1])
-                with h5py.File(temporary[1], "a" if companion.exists() else "w") as h5:
+                    shutil.copyfile(companion, staged_fit)
+                with h5py.File(staged_fit, "a") as h5:
                     if "ctr_model_fit" in h5:
+                        old = h5["ctr_model_fit"].attrs.get("version")
+                        if old != version and (version == 2 or old == 2):
+                            raise ValueError("Use a new basename for a different "
+                                             "CTR fit companion version")
                         del h5["ctr_model_fit"]
                     group = h5.create_group("ctr_model_fit")
-                    group.attrs["version"] = 1
+                    group.attrs["version"] = version
+                    if version == 2:
+                        group.attrs["model_version"] = version
                     group.attrs["sha256"] = digest
                     group.create_dataset(
                         "parameters", data=payload, dtype=h5py.string_dtype("utf-8")
                     )
-                os.replace(temporary[1], companion)
-            os.replace(temporary[0], path)
-        finally:
-            for staged in temporary:
-                staged.unlink(missing_ok=True)
+            if version == 2:
+                restored = self.fromFile(staged, fit_settings=fit_settings,
+                                         forward_model=wrapper is not None)
+                other = getattr(restored, "coherent_model", restored)
+                self._verify_endpoint_snapshot(other)
+            # A failed second replace must not strand the original text
+            # with a different fit. A crash is detected by the digest on load.
+            backup = Path(directory) / "previous.h5"
+            if fit_settings:
+                if companion.exists():
+                    shutil.copyfile(companion, backup)
+                os.replace(staged_fit, companion)
+            try:
+                os.replace(staged, path)
+            except OSError:
+                if fit_settings:
+                    if backup.exists():
+                        os.replace(backup, companion)
+                    else:
+                        companion.unlink()
+                raise
+
+    def _verify_endpoint_snapshot(self, other):
+        if (self._film_terminations() != other._film_terminations()
+                or not np.allclose(self.weights, other.weights,
+                                   rtol=1e-13, atol=1e-14)):
+            raise ValueError("Saved Film termination or weights changed on reload")
+        for (path, source), (key, loaded) in zip(
+                _walk_sources(self), _walk_sources(other), strict=True):
+            if path != key or not np.allclose(
+                    source.basis, loaded.basis, rtol=1e-13, atol=1e-14, equal_nan=True):
+                raise ValueError(f"Saved fit does not reproduce {path} on reload")
 
     def toRODFile(self, filename):
         """Write a crystal in the coherent ROD format."""
@@ -2672,6 +2839,7 @@ class SXRDCrystal(_IncCrystal):
         model = SXRDCrystal.fromStr(text, forward_model=forward_model)
         crystal = getattr(model, "coherent_model", model)
         crystal.name = path.name
+        version = 2 if crystal._has_fixed_films() else 1
         companion = path.with_suffix(".h5")
         if fit_settings is False or (
             fit_settings is None and (not basename or not companion.exists())
@@ -2684,13 +2852,17 @@ class SXRDCrystal(_IncCrystal):
                 if "ctr_model_fit" in h5:
                     group = h5["ctr_model_fit"]
                     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                    if group.attrs["version"] != 1 or group.attrs["sha256"] != digest:
+                    if (group.attrs.get("version") != version
+                            or group.attrs.get("sha256") != digest
+                            or version == 2 and group.attrs.get("model_version") != 2):
                         raise ValueError(
                             f"Stale or unsupported CTR fit companion: {companion}"
                         )
                     state = json.loads(
                         group["parameters"].asstr()[()], object_hook=_json_object
                     )
+                elif version == 2:
+                    raise ValueError("Missing versioned CTR fit companion group")
                 else:
                     from silx.io import dictdump
 
@@ -2703,7 +2875,7 @@ class SXRDCrystal(_IncCrystal):
                 crystal.parametersFromDict(state)
         except Exception as exc:
             if (
-                fit_settings is not None
+                version == 2 or fit_settings is not None
                 or isinstance(exc, ValueError)
                 and "Stale or unsupported" in str(exc)
             ):

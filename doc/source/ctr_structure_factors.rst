@@ -999,6 +999,8 @@ An upper interface subtracts the material already supplied beneath it; do not
 manually subtract its support from the Film width again. For fixed interface
 profile values used in fitting, retain the existing convention of synchronizing
 ``interface.basis_0[:] = interface.basis`` before defining fit parameters.
+For a known terminal layer, use ``endpoint_layers`` instead. See
+:ref:`ctr-fixed-termination` for the distinction and conversion procedure.
 
 The strict API rejects overlapping transition supports. Its conservative
 support combines the exact lower-material replacement window with both
@@ -1144,10 +1146,10 @@ with zero offset remain one uninterrupted crystal at every coupling and skew.
 The same interval map separately locates the statistical Film-width reference.
 Its shift to the fixed structural reference is included in
 ``stacking_loc_absolute``, together with strain displacement and offset. This
-preserves the requested Film inventory when the upper lattice is registered
-correctly. ``stacking_height_absolute`` is the physical top of
+determines how much of a nominal width the interface consumes.
+``stacking_height_absolute`` is the physical top of
 interface support.  Both are in Angstrom.  Film starts at the latter so it does
-not regenerate interface-owned layers.  Its ``W`` remains a nominal width in
+not regenerate interface-owned layers.  In nominal mode ``W`` is a width in
 structural layers: consumed support height is converted using the average
 spacing :math:`a_3/N`, and the remaining count is rounded to an integer.  For
 unequally spaced cycles, ``W`` is not an exact physical-height specification.
@@ -1206,8 +1208,40 @@ change, not a truncation error.
 These changes remove the former lower-reference rounding jumps, including the
 three-layer, width-0.5 case near skew 2/3.  They also correct subtraction and
 direct-bulk origins, so affected predictions can change even away from a
-threshold.  Model parameter values and persistence formats are unchanged;
-recompute affected predictions and reassess saved fits.
+threshold. Recompute affected predictions and reassess saved fits.
+
+.. _ctr-fixed-termination:
+
+Fixed film termination and migration
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``Film(cell_A, name="film_A", endpoint_layers=40)`` to keep the same
+outer layer while refining the width or skew of a buried interface.
+The endpoint :math:`K` is an exclusive integer boundary measured in structural
+layers from that interface's local structural zero. The interface supplies
+layers up to its own exclusive support end :math:`J`, including zero-weight
+slots. Film adds :math:`K-J` layers from the actual support height. A longer
+support therefore leaves fewer layers for Film to generate. Fit bounds must
+keep :math:`J \leq K` and avoid overlapping interface supports.
+
+This fixes the termination for a given layer cycle and registry. Skew can
+still change material amounts and strain can change thickness in Angstrom.
+For fractional growth or dissolution, adjust the surface distribution.
+For example, ``PoissonSurface`` with ``alpha=0`` describes layer completion
+without adding another roughness distribution in Film.
+
+Choose either ``endpoint_layers`` or ``width_layers``. A fixed Film must
+immediately follow an unambiguous ``EpitaxyInterface`` with the same cycle
+length. Its own continuous parameter array is empty. Its unit-cell fit
+parameters remain available. Compare different integer endpoints as
+separate structures.
+
+Existing scripts and unmarked or v1 files retain nominal width.
+Use ``preview_fixed_terminations()`` to inspect the current snapshot
+before creating a copy with ``with_fixed_terminations()``. Simply rounding
+the saved width can select a different terminating layer.
+See :doc:`ctr_film_migration` for a worked conversion, v2 file handling,
+prediction checks and guidance on refitting.
 
 Coordinate model
 ^^^^^^^^^^^^^^^^

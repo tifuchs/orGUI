@@ -9,6 +9,8 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- Use ``Film(..., endpoint_layers=40)`` to keep a film's terminal layer fixed while refining interface width and skew. ``preview_fixed_terminations()`` and ``with_fixed_terminations()`` convert a selected crystal snapshot. Fixed models use v2 ``.xtal``, ``.xpr`` and optional ``.h5`` fit records. Older models keep their nominal width and rounding behavior.
+
 - CTR fits reuse film termination sets during structural updates and share stack geometry across rods within a trial. Native kinematic calculations batch finite cells, skip zero-weight contributions and use a finite geometric series for uniformly repeated layers.
 
 - CTR fits reuse convolution weights and skip unused source points. Gaussian convolution now extends five standard deviations to either side. Pass ``gaussian_cutoff=None`` to ``set_resolution`` or ``fit_resolution`` for the full grid. Use ``cache_entries`` to set the convolution memory budget and ``quadrature_order`` to adjust the sample count in sampling mode.

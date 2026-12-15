@@ -7,6 +7,12 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Use `Film(..., endpoint_layers=40)` to keep a film's terminal layer fixed
+  while refining interface width and skew. `preview_fixed_terminations()`
+  and `with_fixed_terminations()` convert a selected crystal snapshot.
+  Fixed models use v2 `.xtal`, `.xpr` and optional `.h5` fit records.
+  Older models keep their nominal width and rounding behavior.
+
 - CTR fits reuse film termination sets during structural updates and share
   stack geometry across rods within a trial. Native kinematic calculations
   batch finite cells, skip zero-weight contributions and use a finite

@@ -7,6 +7,7 @@ API
    ctr_data_workflow
    ctr_film_dissolution
    ctr_structure_factors
+   ctr_film_migration
    dwba
    ctr_resolution
    wyckoff_fitting

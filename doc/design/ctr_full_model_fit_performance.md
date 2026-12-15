@@ -230,6 +230,8 @@ setup errors with a writable test directory. Two tests were skipped
 rutile interface stress suite reported 27 failures in
 `test_skew_thresholds_converge_without_jumps`. All 27 cases reproduced
 with the original `a09b495` model code and native binary, including the
-same displayed density and complex amplitude differences. The physical
-discontinuity requires separate investigation. These optimizations leave
-the skew convention and the test tolerances unchanged.
+same displayed density and complex amplitude differences. Rounding the
+remaining Film width adds a whole layer at the failing threshold, even
+at zero strain coupling. The [fixed-termination plan](epitaxy_interface_anchor_implementation_plan.md#stage-3-fixed-film-termination-and-file-migration)
+records the diagnosis, migration checks and proposed file versions. These
+optimizations leave the skew convention and test tolerances unchanged.
