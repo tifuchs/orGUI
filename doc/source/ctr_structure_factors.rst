@@ -33,6 +33,12 @@ distribution changes. For a native finite surface, the optimizer prepares the
 probability-weighted material once per eligible placement domain and reuses it
 on all rods in the same parameter trial.
 
+For built-in kinematic stacks the optimizer can also reuse the first rod's
+stack geometry within a single trial. On a component cache miss, the C++
+backend can sum compatible interface, film or surface cells in one call.
+It skips exactly zero domain weights and retains all nonzero weights,
+including negative surface corrections.
+
 .. code-block:: python
 
    from orgui.datautils.xrayutils import ctr_fitting

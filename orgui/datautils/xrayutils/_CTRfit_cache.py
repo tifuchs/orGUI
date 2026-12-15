@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from operator import index
 from threading import Lock
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -85,8 +86,21 @@ class _AmplitudeCache:
     def __init__(self, capacity):
         self.capacity = capacity
         self.entries = OrderedDict()
+        self._last_material = WeakKeyDictionary()
         self.size = 0
         self.lock = Lock()
+
+    def _prefer_batch(self, owner, states):
+        """Keep cell-level reuse when at least half the cells stay fixed."""
+        with self.lock:
+            previous, batch = self._last_material.get(owner, ((), True))
+            if previous != states:
+                # Compare consecutive structures, not consecutive rods. This
+                # only selects a kernel. Cache hits still require complete keys.
+                unchanged = sum(a == b for a, b in zip(previous, states))
+                batch = 2 * unchanged < len(states)
+                self._last_material[owner] = states, batch
+            return batch
 
     def evaluate(self, key, compute, *args):
         """Return a caller-owned amplitude and retain only successful results."""

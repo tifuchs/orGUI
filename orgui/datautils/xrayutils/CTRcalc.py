@@ -49,11 +49,12 @@ from .CTRutil import (
 )
 
 from .CTRuc import WaterModel, UnitCell
+from ._CTRfit_cache import _rod_preparations
 from ._CTRdomain_cache import DomainAmplitudeProvider, DomainContext, _bulk_amplitude  # noqa: F401
 from ._CTRdomains import (
     _IncCrystal, DomainEvent as DomainEvent, _domain_keyword, _domain_line,
     _json_default,
-    _json_object, _name_domain_lines, _parse_domain_line,
+    _json_object, _name_domain_lines, _parse_domain_line, _walk_sources,
 )
 from .CTRfilm import (
     EpitaxyInterface, Film, FiniteFilmBoundary, PoissonSurface, RoughSurface,
@@ -871,6 +872,22 @@ class SXRDCrystal(_IncCrystal):
         """Inspect one complete native crystal at a structural height index."""
         return self._surface_state_plan(surface).state(index)
 
+    def _can_share_fit_stack(self):
+        """Only built-in evaluators leave the stack unchanged between rods."""
+        if type(self) is not SXRDCrystal or "apply_stacking" in self.__dict__:
+            return False
+        for _, owner in _walk_sources(self):
+            if type(owner) is UnitCell:
+                if not owner._fit_cacheable():
+                    return False
+            elif (type(owner) not in (Film, EpitaxyInterface, PoissonSurface,
+                                      SkellamSurface, WaterModel)
+                  or any(name in owner.__dict__ for name in
+                         ("F_uc", "stack_on", "set_below", "createLayers",
+                          "createInterfaceCells", "_scattering_cells"))):
+                return False
+        return True
+
     def evaluate_kinematic(self, harray, karray, Larray, *, domain_id=None):
         """Return the decomposed kinematical evaluation behind :meth:`F`.
 
@@ -913,7 +930,13 @@ class SXRDCrystal(_IncCrystal):
             (self.enable_uc_stacking or self._stack_policy is not None)
             and getattr(self, "_inc_ready_stack_id", None) != id(self)
         ):
-            self.apply_stacking()
+            # The optimizer owns one synchronous rod loop for this parameter
+            # vector. Never carry readiness on the mutable crystal itself.
+            prepared = _rod_preparations(self)
+            if prepared is None or not prepared.get("stacked"):
+                self.apply_stacking()
+                if prepared is not None and self._can_share_fit_stack():
+                    prepared["stacked"] = True
 
         # `total` is accumulated contribution by contribution in the original
         # component-then-domain order, so it reproduces the pre-refactor `F`

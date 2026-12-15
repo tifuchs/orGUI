@@ -53,6 +53,41 @@ def test_point_partition_preserves_kinematic_amplitude(name, count):
             np.testing.assert_array_equal(result, serial)
 
 
+@pytest.mark.parametrize("budget", [0, 2**24])
+def test_finite_cell_batch_matches_independent_sums(budget):
+    """Mix grids, factor rows, signed placements and unequal lateral areas."""
+    args = _kernel_args("unitcell_F_uc", 517)
+    hkl = args[:3]
+    basis, factors, ref, b, r, inv, domains, weights = args[3:-1]
+    cells = [
+        (basis, factors, ref, b, r, inv, domains, weights, .83, 8., 9.),
+        (basis, factors, ref * 1.03, b, r, inv, domains, -weights, .7, 8., 10.),
+        (basis, factors, ref, b * 1.04, r, inv, domains, weights, 1., 1., 1.),
+        (basis, factors[::-1].copy(), ref, b, r, inv, domains,
+         np.array([0., -1.e-9]), .45, 8., 9.),
+        (basis, factors, ref, b, r, inv, domains, np.zeros(2), 1., 1., 1.),
+    ]
+    expected = sum(
+        area * (order * _CTRcalc_cpp.unitcell_F_uc(*hkl, *term, cell_area)) / cell_area
+        for *term, order, area, cell_area in cells
+    )
+    old = CTRuc.form_factor_cache_stats()["budget_bytes"]
+    try:
+        CTRuc.clear_form_factor_cache()
+        CTRuc.set_form_factor_cache_budget(budget)
+        for threads in (4, 1):
+            with ctr_threads(threads, force=True):
+                result = _CTRcalc_cpp.finite_cell_sum(*hkl, cells)
+            np.testing.assert_allclose(result, expected, atol=2e-12, rtol=2e-12)
+        zeros = _CTRcalc_cpp.finite_cell_sum(*hkl, cells[-1:])
+        np.testing.assert_array_equal(zeros, 0.)
+        with pytest.raises(ValueError, match="length"):
+            invalid = (*cells[-1][:-4], weights[:1], 1., 1., 1.)
+            _CTRcalc_cpp.finite_cell_sum(*hkl, [cells[0], invalid])
+    finally:
+        CTRuc.set_form_factor_cache_budget(old)
+
+
 @pytest.mark.parametrize("mode", ["signed", "periodic", "irregular", "rotated"])
 def test_translated_finite_domains_match_individual_atom_sums(mode):
     """Check complex phases in a skew frame, including signed film corrections."""

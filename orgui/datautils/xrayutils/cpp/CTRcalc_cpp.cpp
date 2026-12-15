@@ -744,63 +744,28 @@ std::optional<TranslationSum> translated_domains(
     return sum;
 }
 
-template <bool surface>
-py::array_t<complex128>
-unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten,
-              bool apply_reference_transform, bool apply_bulk_lattice_sum, const Array2D &basis,
-              const Array2D &f_factors, const Array2D &ref_hkl_transform, const Array2D &b_mat,
-              const Array2D &r_mat, const Array2D &r_mat_inv, const Array3D &coherent_domain_matrix,
-              const Array1D &coherent_domain_occupancy) {
-    const Inputs inputs =
-        request_inputs(h, k, l, basis, f_factors, ref_hkl_transform, b_mat, r_mat, r_mat_inv,
-                       coherent_domain_matrix, coherent_domain_occupancy);
-    const auto points = h.size(), atom_count = basis.shape(0),
-               domains = coherent_domain_matrix.shape(0);
-    py::array_t<complex128> result(points);
-    auto *out = result.mutable_data();
-    const auto settings = kinematic_settings();
-    const auto policy = ctr_thread_policy(settings[0].cast<py::tuple>());
-    const auto tables = settings[1].cast<std::vector<std::shared_ptr<KinematicFactors>>>();
-    if (!points) {
-        return result;
-    }
-    const double *hh = h.data(), *kk = k.data(), *ll = l.data();
-    const double *ref = apply_reference_transform ? ref_hkl_transform.data() : nullptr;
-    const double *b = b_mat.data();
-    py::gil_scoped_release release;
-    std::optional<TranslationSum> translations;
-    if constexpr (surface) {
-        translations = translated_domains(coherent_domain_matrix.data(),
-                                          coherent_domain_occupancy.data(), domains, atom_count);
-    }
-    const auto motif_domains = translations ? 1 : domains;
-    const auto matrices = effective_domain_matrices(inputs);
+// Cells in a component share reference HKL. Match the complete local
+// transform and reciprocal basis before sharing a Q-squared grid or factors.
+struct KinematicGrid {
+    const double *ref, *b;
     std::vector<FactorRow> rows;
-    std::vector<KinematicAtom> atoms;
-    std::vector<KinematicPosition> positions;
-    for (py::ssize_t i = 0; i < atom_count; ++i) {
-        const auto species = register_species(rows, f_factors.data() + i * f_factors.shape(1));
-        const double *a = basis.data() + i * basis.shape(1);
-        atoms.push_back({species, a[4], a[5], a[6]});
-        for (py::ssize_t d = 0; d < motif_domains; ++d) {
-            const auto &m = matrices[d].value;
-            const auto *v = coherent_domain_matrix.data() + 12 * d;
-            const double x = m[0][0] * a[1] + m[0][1] * a[2] + m[0][2] * a[3] + v[3];
-            const double y = m[1][0] * a[1] + m[1][1] * a[2] + m[1][2] * a[3] + v[7];
-            const double z = m[2][0] * a[1] + m[2][1] * a[2] + m[2][2] * a[3] + v[11];
-            positions.push_back({x, y, z, translations ? 1. : coherent_domain_occupancy.data()[d],
-                                 surface ? 1.0 : std::exp(atten * z)});
-        }
-    }
-    std::vector<py::ssize_t> order(atom_count);
-    std::iota(order.begin(), order.end(), 0);
-    if (surface && rows.size() > 1) {
-        std::stable_sort(order.begin(), order.end(),
-                         [&](auto a, auto b) { return atoms[a].species < atoms[b].species; });
+    std::vector<double> grid;
+    std::vector<FactorBuffer> factors;
+    bool retain = false, need_scratch = false;
+
+    bool matches(const double *transform, const double *basis) const {
+        return ref && transform && !std::memcmp(ref, transform, 9 * sizeof(double)) &&
+               !std::memcmp(b, basis, 9 * sizeof(double));
     }
 
-    std::vector<double> grid;
-    std::vector<FactorBuffer> factors(rows.size());
+    void prepare(py::ssize_t points, const double *hh, const double *kk, const double *ll,
+                 const std::vector<std::shared_ptr<KinematicFactors>> &tables);
+};
+
+void KinematicGrid::prepare(py::ssize_t points, const double *hh, const double *kk,
+                            const double *ll,
+                            const std::vector<std::shared_ptr<KinematicFactors>> &tables) {
+    factors.resize(rows.size());
     const auto ensure_grid = [&]() {
         if (grid.empty()) {
             grid = squared_grid(points, hh, kk, ll, ref, b);
@@ -826,7 +791,7 @@ unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten
     }
     const bool missing = std::any_of(factors.begin(), factors.end(),
                                      [](const FactorBuffer &f) { return f.read == nullptr; });
-    const bool retain = missing && form_factor_cache().enabled();
+    retain = missing && form_factor_cache().enabled();
     for (std::size_t s = 0; s < rows.size(); ++s) {
         auto &f = factors[s];
         if (f.read || !retain) {
@@ -840,100 +805,261 @@ unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten
             f.pending.resize(points);
         }
     }
+    need_scratch = missing && !retain;
+}
+
+struct CellInput {
+    Inputs arrays;
+    double crystallinity = 1., numerator = 1., denominator = 1.;
+};
+
+struct KinematicCell {
+    std::size_t geometry;
+    bool first_on_grid;
+    double crystallinity, numerator, denominator;
+    std::optional<TranslationSum> translations;
+    py::ssize_t motif_domains;
+    std::vector<KinematicAtom> atoms;
+    std::vector<KinematicPosition> positions;
+    std::vector<py::ssize_t> order;
+};
+
+template <bool surface>
+py::ssize_t prepare_cell(KinematicCell &cell, const Inputs &inputs,
+                         KinematicGrid &geometry, double atten) {
+    const auto atom_count = inputs.basis.shape[0];
+    const auto domains = inputs.coherent_domain_matrix.shape[0];
+    auto &translations = cell.translations;
+    if constexpr (surface) {
+        translations = translated_domains(ptr(inputs.coherent_domain_matrix),
+                                          ptr(inputs.coherent_domain_occupancy), domains, atom_count);
+    }
+    cell.motif_domains = translations ? 1 : domains;
+    const auto matrices = effective_domain_matrices(inputs);
+    std::vector<FactorRow> rows;
+    auto &atoms = cell.atoms;
+    auto &positions = cell.positions;
+    for (py::ssize_t i = 0; i < atom_count; ++i) {
+        const auto species = register_species(rows, ptr(inputs.f_factors) + i * inputs.f_factors.shape[1]);
+        const double *a = ptr(inputs.basis) + i * inputs.basis.shape[1];
+        atoms.push_back({species, a[4], a[5], a[6]});
+        for (py::ssize_t d = 0; d < cell.motif_domains; ++d) {
+            const auto &m = matrices[d].value;
+            const auto *v = ptr(inputs.coherent_domain_matrix) + 12 * d;
+            const double x = m[0][0] * a[1] + m[0][1] * a[2] + m[0][2] * a[3] + v[3];
+            const double y = m[1][0] * a[1] + m[1][1] * a[2] + m[1][2] * a[3] + v[7];
+            const double z = m[2][0] * a[1] + m[2][1] * a[2] + m[2][2] * a[3] + v[11];
+            positions.push_back({x, y, z, translations ? 1. : ptr(inputs.coherent_domain_occupancy)[d],
+                                 surface ? 1.0 : std::exp(atten * z)});
+        }
+    }
+    auto &order = cell.order;
+    order.resize(atom_count);
+    std::iota(order.begin(), order.end(), 0);
+    if (surface && rows.size() > 1) {
+        std::stable_sort(order.begin(), order.end(),
+                         [&](auto a, auto b) { return atoms[a].species < atoms[b].species; });
+    }
+
+    // Sort in the cell's original species order before sharing table rows.
+    std::vector<std::size_t> indices;
+    for (const auto &row : rows) indices.push_back(register_species(geometry.rows, row.data()));
+    for (auto &atom : atoms) atom.species = indices[atom.species];
+    const auto shift_work = translations ? (translations->period ? 2 : domains - 1) : 0;
+    return (atom_count + shift_work) * cell.motif_domains;
+}
+
+template <bool surface, bool batch>
+void calculate_cell(const KinematicCell &cell, KinematicGrid &geometry,
+                    const double *hh, const double *kk, const double *ll, double atten,
+                    bool apply_bulk_lattice_sum, py::ssize_t begin, py::ssize_t end,
+                    KinematicBlock &block, std::vector<double> &scratch,
+                    std::vector<const double *> &local, complex128 *out) {
+    const auto &[index, first_on_grid, scale, numerator, denominator, translations, motif_domains,
+                 atoms, positions, order] = cell;
+    auto &[ref, b, rows, grid, factors, retain, need_scratch] = geometry;
     constexpr double pi = 3.141592653589793238462643383279502884;
     constexpr double two_pi = 2.0 * pi, dw_denominator = 16.0 * pi * pi;
     const double lattice_factor = apply_bulk_lattice_sum ? std::exp(-atten) : 1.;
-    const bool need_scratch = missing && !retain;
-    const auto calculate = [&](py::ssize_t begin, py::ssize_t end) {
+    local.resize(rows.size());
+    const auto scratch_stride = std::min(kinematic_block, end - begin);
+    if (need_scratch) {
+        scratch.resize(rows.size() * scratch_stride);
+    }
+    for (auto first = begin; first < end; first += kinematic_block) {
+        const auto count = std::min(kinematic_block, end - first);
+        for (py::ssize_t j = 0; j < count; ++j) {
+            const auto p = first + j;
+            const auto q = reciprocal_point(hh[p], kk[p], ll[p], ref, b);
+            block.h[j] = q.h;
+            block.k[j] = q.k;
+            block.l[j] = q.l;
+            block.parallel2[j] = q.parallel2;
+            block.normal2[j] = q.normal2;
+            block.q2[j] = q.parallel2 + q.normal2;
+            block.real[j] = 0.;
+            block.imag[j] = 0.;
+        }
+        for (std::size_t s = 0; s < rows.size(); ++s) {
+            if (factors[s].read) {
+                local[s] = factors[s].read + first;
+            } else if (retain && !first_on_grid) {
+                // The first cell on this grid filled this worker's entire
+                // range for all species before the next cell could use it.
+                local[s] = factors[s].pending.data() + first;
+            } else {
+                auto *dest = retain ? factors[s].pending.data() + first
+                                    : scratch.data() + s * scratch_stride;
+                const double *q2 = retain ? grid.data() + first : block.q2;
+                for (py::ssize_t j = 0; j < count; ++j) {
+                    dest[j] = real_form_factor(rows[s], q2[j]);
+                }
+                local[s] = dest;
+            }
+        }
+        for (auto i : order) {
+            const auto &atom = atoms[i];
+            const auto *ff = local[atom.species];
+            const double fi = rows[atom.species][12];
+            for (py::ssize_t j = 0; j < count; ++j) {
+                block.disorder[j] = std::exp(-(atom.dw_parallel * block.parallel2[j] +
+                                               atom.dw_normal * block.normal2[j]) /
+                                             dw_denominator) *
+                                    atom.occupancy;
+            }
+            for (py::ssize_t d = 0; d < motif_domains; ++d) {
+                const auto &pos = positions[i * motif_domains + d];
+                if constexpr (surface) {
+                    if (pos.weight == 0.) continue;
+                }
+                for (py::ssize_t j = 0; j < count; ++j) {
+                    const double phase =
+                        two_pi * (block.h[j] * pos.x + block.k[j] * pos.y + block.l[j] * pos.z);
+                    double dr = pos.weight * std::cos(phase), di = pos.weight * std::sin(phase);
+                    const double dw = block.disorder[j];
+                    if constexpr (surface) {
+                        block.real[j] += dw * (dr * ff[j] - di * fi);
+                        block.imag[j] += dw * (dr * fi + di * ff[j]);
+                    } else {
+                        dr *= pos.attenuation;
+                        di *= pos.attenuation;
+                        const double fr = ff[j] * dw, fim = fi * dw;
+                        block.real[j] += dr * fr - di * fim;
+                        block.imag[j] += dr * fim + di * fr;
+                    }
+                }
+            }
+        }
+        for (py::ssize_t j = 0; j < count; ++j) {
+            const double re = block.real[j], im = block.imag[j];
+            complex128 value(re, im);
+            if (translations) {
+                value *= (*translations)(block.h[j], block.k[j], block.l[j]);
+            } else if (apply_bulk_lattice_sum) {
+                const double phase = -two_pi * block.l[j];
+                const double dr = 1.0 - lattice_factor * std::cos(phase);
+                const double di = -lattice_factor * std::sin(phase);
+                const double norm = dr * dr + di * di;
+                value = {(re * dr + im * di) / norm, (im * dr - re * di) / norm};
+            }
+            if constexpr (batch) {
+                value *= scale;
+                if (numerator != 1. || denominator != 1.) {
+                    // Match NumPy's complex array division by a real scalar.
+                    value = (numerator * value) * (1. / denominator);
+                }
+                out[first + j] += value;
+            } else {
+                out[first + j] = value;
+            }
+        }
+    }
+}
+
+template <bool surface, bool batch = false>
+ComplexArray1D evaluate_cells(const Array1D &h, const Array1D &k, const Array1D &l,
+                             const std::vector<CellInput> &inputs, double atten,
+                             bool apply_reference_transform, bool apply_bulk_lattice_sum) {
+    const auto points = h.size();
+    ComplexArray1D result(points);
+    if (!points) return result;
+    auto *out = result.mutable_data();
+    const auto settings = kinematic_settings();
+    const auto policy = ctr_thread_policy(settings[0].cast<py::tuple>());
+    const auto tables = settings[1].cast<std::vector<std::shared_ptr<KinematicFactors>>>();
+    const double *hh = h.data(), *kk = k.data(), *ll = l.data();
+    py::gil_scoped_release release;
+    std::vector<KinematicGrid> grids;
+    std::vector<KinematicCell> cells;
+    py::ssize_t work = 0;
+    for (const auto &input : inputs) {
+        const auto &arrays = input.arrays;
+        if constexpr (batch) {
+            const auto &weights = arrays.coherent_domain_occupancy;
+            if (!weights.size || std::all_of(ptr(weights), ptr(weights) + weights.size,
+                                              [](double w) { return w == 0.; })) continue;
+        }
+        const auto *ref = apply_reference_transform ? ptr(arrays.ref_hkl_transform) : nullptr;
+        const auto *b = ptr(arrays.b_mat);
+        std::size_t index = 0;
+        while (index < grids.size() && !grids[index].matches(ref, b)) ++index;
+        const bool first_on_grid = index == grids.size();
+        if (first_on_grid) grids.push_back({ref, b});
+        cells.push_back({index, first_on_grid, input.crystallinity,
+                         input.numerator, input.denominator});
+        work += prepare_cell<surface>(cells.back(), arrays, grids[index], atten);
+    }
+    for (auto &g : grids) g.prepare(points, hh, kk, ll, tables);
+
+    // Each worker accumulates the component in cell order on disjoint points.
+    for_kinematic_ranges(points, work, 1, policy, [&](auto begin, auto end) {
         KinematicBlock block;
         std::vector<double> scratch;
-        std::vector<const double *> local(rows.size());
-        const auto scratch_stride = std::min(kinematic_block, end - begin);
-        if (need_scratch) {
-            scratch.resize(rows.size() * scratch_stride);
+        std::vector<const double *> local;
+        if constexpr (batch) std::fill(out + begin, out + end, complex128{});
+        for (const auto &cell : cells) {
+            calculate_cell<surface, batch>(cell, grids[cell.geometry], hh, kk, ll, atten,
+                apply_bulk_lattice_sum, begin, end, block, scratch, local, out);
         }
-        for (auto first = begin; first < end; first += kinematic_block) {
-            const auto count = std::min(kinematic_block, end - first);
-            for (py::ssize_t j = 0; j < count; ++j) {
-                const auto p = first + j;
-                const auto q = reciprocal_point(hh[p], kk[p], ll[p], ref, b);
-                block.h[j] = q.h;
-                block.k[j] = q.k;
-                block.l[j] = q.l;
-                block.parallel2[j] = q.parallel2;
-                block.normal2[j] = q.normal2;
-                block.q2[j] = q.parallel2 + q.normal2;
-                block.real[j] = 0.;
-                block.imag[j] = 0.;
+    });
+    for (auto &g : grids) {
+        for (std::size_t s = 0; s < g.rows.size(); ++s) {
+            if (!g.factors[s].pending.empty()) {
+                form_factor_cache().insert_or_get(g.grid, g.rows[s], std::move(g.factors[s].pending));
             }
-            for (std::size_t s = 0; s < rows.size(); ++s) {
-                if (factors[s].read) {
-                    local[s] = factors[s].read + first;
-                } else {
-                    auto *dest = retain ? factors[s].pending.data() + first
-                                        : scratch.data() + s * scratch_stride;
-                    const double *q2 = retain ? grid.data() + first : block.q2;
-                    for (py::ssize_t j = 0; j < count; ++j) {
-                        dest[j] = real_form_factor(rows[s], q2[j]);
-                    }
-                    local[s] = dest;
-                }
-            }
-            for (auto i : order) {
-                const auto &atom = atoms[i];
-                const auto *ff = local[atom.species];
-                const double fi = rows[atom.species][12];
-                for (py::ssize_t j = 0; j < count; ++j) {
-                    block.disorder[j] = std::exp(-(atom.dw_parallel * block.parallel2[j] +
-                                                   atom.dw_normal * block.normal2[j]) /
-                                                 dw_denominator) *
-                                        atom.occupancy;
-                }
-                for (py::ssize_t d = 0; d < motif_domains; ++d) {
-                    const auto &pos = positions[i * motif_domains + d];
-                    for (py::ssize_t j = 0; j < count; ++j) {
-                        const double phase =
-                            two_pi * (block.h[j] * pos.x + block.k[j] * pos.y + block.l[j] * pos.z);
-                        double dr = pos.weight * std::cos(phase), di = pos.weight * std::sin(phase);
-                        const double dw = block.disorder[j];
-                        if constexpr (surface) {
-                            block.real[j] += dw * (dr * ff[j] - di * fi);
-                            block.imag[j] += dw * (dr * fi + di * ff[j]);
-                        } else {
-                            dr *= pos.attenuation;
-                            di *= pos.attenuation;
-                            const double fr = ff[j] * dw, fim = fi * dw;
-                            block.real[j] += dr * fr - di * fim;
-                            block.imag[j] += dr * fim + di * fr;
-                        }
-                    }
-                }
-            }
-            for (py::ssize_t j = 0; j < count; ++j) {
-                const double re = block.real[j], im = block.imag[j];
-                if (translations) {
-                    out[first + j] = complex128(re, im) *
-                        (*translations)(block.h[j], block.k[j], block.l[j]);
-                } else if (apply_bulk_lattice_sum) {
-                    const double phase = -two_pi * block.l[j];
-                    const double dr = 1.0 - lattice_factor * std::cos(phase);
-                    const double di = -lattice_factor * std::sin(phase);
-                    const double norm = dr * dr + di * di;
-                    out[first + j] = {(re * dr + im * di) / norm, (im * dr - re * di) / norm};
-                } else {
-                    out[first + j] = {re, im};
-                }
-            }
-        }
-    };
-    const auto shift_work = translations ? (translations->period ? 2 : domains - 1) : 0;
-    for_kinematic_ranges(points, atom_count + shift_work, motif_domains, policy, calculate);
-    for (std::size_t s = 0; s < rows.size(); ++s) {
-        if (!factors[s].pending.empty()) {
-            form_factor_cache().insert_or_get(grid, rows[s], std::move(factors[s].pending));
         }
     }
     return result;
+}
+
+template <bool surface>
+py::array_t<complex128>
+unitcell_core(const Array1D &h, const Array1D &k, const Array1D &l, double atten,
+              bool apply_reference_transform, bool apply_bulk_lattice_sum, const Array2D &basis,
+              const Array2D &f_factors, const Array2D &ref_hkl_transform, const Array2D &b_mat,
+              const Array2D &r_mat, const Array2D &r_mat_inv, const Array3D &coherent_domain_matrix,
+              const Array1D &coherent_domain_occupancy) {
+    std::vector<CellInput> inputs;
+    inputs.push_back({request_inputs(h, k, l, basis, f_factors, ref_hkl_transform, b_mat,
+                                     r_mat, r_mat_inv, coherent_domain_matrix,
+                                     coherent_domain_occupancy)});
+    return evaluate_cells<surface>(h, k, l, inputs, atten, apply_reference_transform,
+                                   apply_bulk_lattice_sum);
+}
+
+using FiniteCell = std::tuple<Array2D, Array2D, Array2D, Array2D, Array2D, Array2D,
+                              Array3D, Array1D, double, double, double>;
+
+ComplexArray1D finite_cell_sum(const Array1D &h, const Array1D &k, const Array1D &l,
+                               const std::vector<FiniteCell> &cells) {
+    if (cells.empty()) throw py::value_error("Expected at least one finite cell");
+    std::vector<CellInput> inputs;
+    inputs.reserve(cells.size());
+    for (const auto &[basis, factors, ref, b, r, inv, domains, weights, order, area, cell_area] : cells) {
+        inputs.push_back({request_inputs(h, k, l, basis, factors, ref, b, r, inv, domains, weights),
+                          order, area, cell_area});
+    }
+    return evaluate_cells<true, true>(h, k, l, inputs, 0., true, false);
 }
 
 py::array_t<complex128> unitcell_F_uc_bulk(
@@ -1963,6 +2089,7 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
     module.def("unitcell_F_uc_bulk_direct", &unitcell_F_uc_bulk_direct);
     module.def("unitcell_F_bulk", &unitcell_F_bulk);
     module.def("unitcell_F_uc", &unitcell_F_uc);
+    module.def("finite_cell_sum", &finite_cell_sum);
     module.def("unitcell_zdensity_g", &unitcell_zdensity_g);
     module.def("form_factor_cache_stats", &form_factor_cache_stats);
     module.def("clear_form_factor_cache", []() { form_factor_cache().clear(); });

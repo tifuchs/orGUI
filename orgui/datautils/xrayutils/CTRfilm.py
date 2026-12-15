@@ -48,7 +48,10 @@ from .CTRutil import (
 from .CTRoptics import combine_profiles, _without_empty_bookkeeping
 from .CTRcrystallinity import CrystallinityProfile, _bound_cell
 
-from .CTRuc import UnitCell, WaterModel, ctr_accel_enabled
+from .CTRuc import (
+    UnitCell, WaterModel, _coherent_domain_arrays, _ctr_accel_module,
+    ctr_accel_enabled,
+)
 from ._CTRfit_cache import _fit_cache, _native_material_grid
 from .CTRdistributions import (
     DEFAULT_MOMENT_TOLERANCE,
@@ -77,7 +80,7 @@ def _material_factor(owner, cells, h, k, ell, compute):
                 states = _material_states(cells)
             with _native_material_grid(h, k, ell) as grid:
                 key = (type(owner), compute, owner.uc_area, states, grid)
-                return cache.evaluate(key, compute, owner, cells, h, k, ell)
+                return cache.evaluate(key, compute, owner, cells, h, k, ell, states)
     return compute(owner, cells, h, k, ell)
 
 
@@ -86,7 +89,32 @@ def _material_states(cells):
                                         cell._coherent_basis()) for cell in cells)
 
 
-def _layer_sum(owner, cells, h, k, ell):
+def _batch_amplitude(owner, cells, h, k, ell, states, interface_area=None):
+    """Sum native finite cells in electrons, retaining interface area ratios."""
+    # Only _material_factor supplies states, after checking every cell for
+    # custom evaluators. Leave custom owners on their original cell path.
+    supported = (Film, EpitaxyInterface, SkellamSurface, PoissonSurface)
+    if states is None or len(cells) < 2 or type(owner) not in supported:
+        return None
+    kernel = getattr(_ctr_accel_module(), "finite_cell_sum", None)
+    if kernel is None or not _fit_cache.get()._prefer_batch(owner, states):
+        return None
+    terms = []
+    for cell in cells:
+        basis, factors, _, order = cell._coherent_basis()
+        matrices, weights = _coherent_domain_arrays(*cell._scattering_domains())
+        # Interface cells contribute electrons per their own lateral area
+        # (angstrom squared), converted to the lower cell's area in order.
+        areas = (1., 1.) if interface_area is None else (interface_area, cell.uc_area)
+        terms.append((basis, factors, cell.refHKLTransform, cell.B_mat, cell.R_mat,
+                      cell.R_mat_inv, matrices, weights, order, *areas))
+    return kernel(h, k, ell, terms)
+
+
+def _layer_sum(owner, cells, h, k, ell, states=None):
+    result = _batch_amplitude(owner, cells, h, k, ell, states)
+    if result is not None:
+        return result
     amplitude = np.zeros_like(ell, dtype=np.complex128)
     for cell in cells:
         amplitude += cell.F_uc(h, k, ell)
@@ -1882,7 +1910,10 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
             yield from self._scattering_cells(uc_b, "bottom")
         yield from self._reference_layers
 
-    def _sum_interface(self, cells, h, k, ell):
+    def _sum_interface(self, cells, h, k, ell, states=None):
+        result = _batch_amplitude(self, cells, h, k, ell, states, self.uc_area)
+        if result is not None:
+            return result
         F = np.zeros_like(ell, dtype=np.complex128)
         for cell in cells:
             F += self.uc_area * cell.F_uc(h, k, ell) / cell.uc_area
@@ -4544,7 +4575,7 @@ class _FrozenMaterial:
         """Return native cell amplitudes per this component's lateral area."""
         return _material_factor(self, self.cells, h, k, l, _FrozenMaterial._sum_cells)
 
-    def _sum_cells(self, cells, h, k, ell):
+    def _sum_cells(self, cells, h, k, ell, states=None):
         return sum(self.uc_area/cell.uc_area*self._cell_amplitude(cell, h, k, ell)
                    for cell in cells)
 

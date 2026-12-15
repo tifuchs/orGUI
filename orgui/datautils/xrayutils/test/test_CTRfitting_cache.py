@@ -42,6 +42,47 @@ def test_fit_key_only_digests_large_inputs_and_tracks_live_views(monkeypatch):
     assert signature != cache._grid_fingerprint(h, k, ell)
 
 
+@pytest.mark.parametrize("custom", [False, True])
+def test_fit_stacks_legacy_surface_once_per_trial(monkeypatch, custom):
+    """Reuse a stack across rods only for built-in component evaluators."""
+    from ..CTRopt import CTROptimizer
+    from ..CTRplotutil import CTR, CTRCollection
+
+    crystal = _crystal(width=40, interface=True)
+    crystal["surface"].basis[:] = crystal["surface"].basis_0[:] = [1., .3, .2, .1]
+    crystal["surface"].addFitParameter("k_up", name="growth", limits=(0., 4.))
+    ell = np.linspace(.21, 1.43, 11)
+    rods = [CTR((h, 0), ell, np.ones(11), np.ones(11)) for h in (1, 2, 3)]
+    fit = CTROptimizer(crystal, CTRCollection(rods), scale_policy={"F": "fixed"})
+    fit.prepareFit()
+    crystal = fit.model
+    if custom:
+        film = crystal["film"]
+        monkeypatch.setattr(film, "F_uc", film.F_uc)
+    trials = [1., 1.3]
+    expected = [fit.flat_prediction([x]).copy() for x in trials]
+    assert not np.allclose(*expected)
+    calls = []
+    stack = type(crystal).apply_stacking
+
+    def _count(model, **kwargs):
+        calls.append(model)
+        return stack(model, **kwargs)
+
+    monkeypatch.setattr(type(crystal), "apply_stacking", _count)
+    with ctr_fitting(1):
+        for x, reference in zip(trials, expected):
+            calls.clear()
+            np.testing.assert_allclose(fit.flat_prediction([x]), reference,
+                                       rtol=2e-12, atol=1e-10)
+            assert calls == [crystal] * (len(rods) if custom else 1)
+        # Direct calls outside the optimizer's batch always see live edits.
+        calls.clear()
+        crystal.F(*_hkl())
+        crystal.F(*_hkl())
+        assert calls == [crystal, crystal]
+
+
 @pytest.mark.parametrize("domains", [1, 2])
 def test_fit_prepares_finite_material_once_per_domain_and_trial(monkeypatch, domains):
     from ..CTRfilm import FiniteFilmBoundary
@@ -166,6 +207,56 @@ def test_reuses_only_unchanged_components_across_rods(monkeypatch):
         for rod in rods:
             crystal.F2(*rod)
         assert not seen
+
+
+@pytest.mark.skipif(_CTRcalc_cpp is None, reason="counts native component sums")
+def test_fit_batches_cells_on_component_cache_misses(monkeypatch):
+    """Changing the surface alone leaves the cached film and interface intact."""
+    from .. import CTRuc
+
+    monkeypatch.setattr(CTRuc, "CTR_ACCEL_BACKEND", "cpp")
+    crystal = _crystal(width=40, interface=True)
+    surface = crystal["surface"]
+    surface.basis[:] = [1., .3, .2, .1]
+    coords = _hkl()
+    expected = crystal.F(*coords)
+    batch = _CTRcalc_cpp.finite_cell_sum
+    with ctr_fitting(1), patch.object(_CTRcalc_cpp, "finite_cell_sum",
+                                      wraps=batch) as calls:
+        np.testing.assert_array_equal(crystal.F(*coords), expected)
+        assert calls.call_count == 3
+        np.testing.assert_array_equal(crystal.F(*coords), expected)
+        assert calls.call_count == 3
+        surface.basis[1] += .1
+        changed = crystal.F(*coords)
+        assert calls.call_count == 4
+    assert not np.allclose(changed, expected)
+    np.testing.assert_array_equal(changed, crystal.F(*coords))
+
+
+@pytest.mark.skipif(_CTRcalc_cpp is None, reason="counts native atom sums")
+def test_fit_keeps_unchanged_cell_when_only_one_layer_moves(monkeypatch):
+    """The second partial update should reuse the other layer on both rods."""
+    from .. import CTRuc
+
+    monkeypatch.setattr(CTRuc, "CTR_ACCEL_BACKEND", "cpp")
+    film = _crystal(width=40)["film"]
+    cell = film.layer_ucs[0]
+    h, k, ell = _hkl()
+    rods = [(h, k, ell), (h + 1., k, ell)]
+    with ctr_fitting(1):
+        for rod in rods:
+            film.F_uc(*rod)
+        cell.basis[0, 3] += .01
+        for rod in rods:
+            film.F_uc(*rod)
+        cell.basis[0, 3] += .01
+        with patch.object(_CTRcalc_cpp, "unitcell_F_uc",
+                          wraps=_CTRcalc_cpp.unitcell_F_uc) as calls:
+            actual = [film.F_uc(*rod) for rod in rods]
+            assert calls.call_count == len(rods)
+    for result, rod in zip(actual, rods):
+        np.testing.assert_array_equal(result, film.F_uc(*rod))
 
 
 @pytest.mark.skipif(_CTRcalc_cpp is None, reason="counts native atom sums")
