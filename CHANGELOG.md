@@ -13,6 +13,12 @@ Other user-visible changes:
   exhaustion, causing negative optical film density and failures in XRR and
   optical-overlayer calculations.
 
+- CTR models support named atomic sublattices and terminal `SublatticeFilm`
+  branches sharing one epitaxy interface. Each branch can have its own film
+  width and Poisson or Skellam surface profile. Atomic assembly is shared by
+  kinematic scattering, density, optical profiles and DWBA; version 3 model
+  files retain the parent atom table and branch memberships.
+
 - Use `Film(..., endpoint_layers=40)` to keep a film's terminal layer fixed
   while refining interface width and skew. `preview_fixed_terminations()`
   and `with_fixed_terminations()` convert a selected crystal snapshot.

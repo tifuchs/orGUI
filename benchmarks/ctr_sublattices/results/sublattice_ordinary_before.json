@@ -1,0 +1,352 @@
+{
+  "python": "3.14.10",
+  "numpy": "2.5.5",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "native": true,
+  "backend": "cpp",
+  "logical_cpus": 24,
+  "threads": 1,
+  "rods": 3,
+  "rounds": 5,
+  "repeats": 3,
+  "module_paths": {
+    "CTRcalc": "C:\\Users\\timof\\Documents\\repos\\orGUI\\benchmarks\\ctr_sublattices\\results\\ctr-before-gs1vke_s\\CTRcalc.py",
+    "CTRuc": "C:\\Users\\timof\\Documents\\repos\\orGUI\\benchmarks\\ctr_sublattices\\results\\ctr-before-gs1vke_s\\CTRuc.py",
+    "CTRfilm": "C:\\Users\\timof\\Documents\\repos\\orGUI\\benchmarks\\ctr_sublattices\\results\\ctr-before-gs1vke_s\\CTRfilm.py"
+  },
+  "timings": [
+    {
+      "points_per_rod": 32,
+      "calculation": "kinematic",
+      "mode": "public",
+      "seconds": {
+        "ordinary": 0.09920276666525751
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.09920276666525751,
+          0.09765876666642725,
+          0.09756163333076984,
+          0.10441486667453621,
+          0.10151706666996081
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 32,
+      "calculation": "kinematic",
+      "mode": "warm_fit",
+      "seconds": {
+        "ordinary": 0.032078099999732025
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.032078099999732025,
+          0.03022813335216294,
+          0.031159533323564876,
+          0.034549433330539614,
+          0.05232949999238675
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 32,
+      "calculation": "kinematic",
+      "mode": "roughness_update",
+      "seconds": {
+        "ordinary": 0.03262380000281458
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.0311445666787525,
+          0.03262380000281458,
+          0.03287166667481264,
+          0.030533400014974177,
+          0.03818873333511874
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 512,
+      "calculation": "kinematic",
+      "mode": "public",
+      "seconds": {
+        "ordinary": 0.14877580001484603
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.14877580001484603,
+          0.186519633338321,
+          0.15051503332021335,
+          0.13754033334165192,
+          0.13337289999860028
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 512,
+      "calculation": "kinematic",
+      "mode": "warm_fit",
+      "seconds": {
+        "ordinary": 0.04309313334912682
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.04810960001001755,
+          0.035387766683318965,
+          0.04309313334912682,
+          0.0350723333346347,
+          0.04889603333625322
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 512,
+      "calculation": "kinematic",
+      "mode": "roughness_update",
+      "seconds": {
+        "ordinary": 0.0484769333464404
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.04937430001640072,
+          0.0484769333464404,
+          0.043537433336799346,
+          0.048610333333878465,
+          0.04215076666635772
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 4096,
+      "calculation": "kinematic",
+      "mode": "public",
+      "seconds": {
+        "ordinary": 0.19862446666229516
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.19862446666229516,
+          0.20329636667156592,
+          0.22411306666132683,
+          0.18222946667810902,
+          0.19790143333375454
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 4096,
+      "calculation": "kinematic",
+      "mode": "warm_fit",
+      "seconds": {
+        "ordinary": 0.04069080000044778
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.04191943333717063,
+          0.04069080000044778,
+          0.03941149999930834,
+          0.04188120000374814,
+          0.036489633338836334
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 4096,
+      "calculation": "kinematic",
+      "mode": "roughness_update",
+      "seconds": {
+        "ordinary": 0.06031796666017423
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.0669483666618665,
+          0.06694786667746182,
+          0.05804966665649166,
+          0.05513906665146351,
+          0.06031796666017423
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    }
+  ]
+}

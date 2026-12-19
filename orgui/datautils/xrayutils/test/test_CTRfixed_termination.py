@@ -179,30 +179,41 @@ def test_interrupted_save_and_same_stem(tmp_path, monkeypatch):
     assert SXRDCrystal.fromFile(path, fit_settings=True)["film_0"].endpoint_layers == 39
 
 
-def test_mixed_policies_and_invalid_records():
-    """Only explicit v2 records may define fixed films."""
+@pytest.mark.parametrize("version", [2, 3])
+def test_mixed_policies_and_invalid_records(version):
+    """Versions 2 and 3 preserve fixed and nominal film terminations."""
     bulk, parts = _parts(widths=(40, 36))
+    if version == 3:
+        bulk.define_sublattices({"all_sites": list(range(len(bulk.basis)))})
     parts[1] = Film(parts[1].unitcell, name="film_0", endpoint_layers=40)
     source = SXRDCrystal.from_stack(bulk, parts)
     source.setEnergy(18000.)
     text = source.toStr()
-    assert '"version": 2' in text
+    assert f'"version": {version}' in text
+    assert "fixed 40" in text
     assert "nominal 36" in text
     model = SXRDCrystal.fromStr(text)
     assert model["film_0"].endpoint_layers == 40
     assert model["film_1"].endpoint_layers is None
+    assert model["film_1"].basis[0] == 36
     np.testing.assert_array_equal(model.F(*_hkl()), source.F(*_hkl()))
     for invalid in ("fixed 2.5", "fixed -1", "unknown 40", "fixed 40\nfixed 41",
                     "fixed 40\nWidth/layers\n37", "40", ""):
         with pytest.raises(ValueError):
             SXRDCrystal.fromStr(text.replace("fixed 40", invalid))
-    for v in (1, 3):
-        with pytest.raises(ValueError, match="version"):
-            SXRDCrystal.fromStr(text.replace('"version": 2', f'"version": {v}'))
     state = model.parametersToDict()
     state["unitcells"]["film_0"]["endpoint_layers"] += 1
     with pytest.raises(ValueError, match="endpoint"):
         model.parametersFromDict(state)
+
+
+@pytest.mark.parametrize("version", [1, 4])
+def test_incompatible_versions_reject_fixed_films(version):
+    """Reject fixed films under legacy or unsupported model versions."""
+    text = _single(40).toStr()
+    assert '"version": 2' in text
+    with pytest.raises(ValueError, match="version"):
+        SXRDCrystal.fromStr(text.replace('"version": 2', f'"version": {version}'))
 
 
 @pytest.mark.parametrize("cls", [PoissonSurface, SkellamSurface])

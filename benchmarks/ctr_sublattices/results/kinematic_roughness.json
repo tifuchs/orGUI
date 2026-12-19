@@ -1,0 +1,418 @@
+{
+  "python": "3.14.10",
+  "numpy": "2.5.5",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "native": true,
+  "backend": "cpp",
+  "logical_cpus": 24,
+  "threads": 1,
+  "rods": 3,
+  "rounds": 5,
+  "repeats": 3,
+  "module_paths": {
+    "CTRcalc": "C:\\Users\\timof\\Documents\\repos\\orGUI\\orgui\\datautils\\xrayutils\\CTRcalc.py",
+    "CTRuc": "C:\\Users\\timof\\Documents\\repos\\orGUI\\orgui\\datautils\\xrayutils\\CTRuc.py",
+    "CTRfilm": "C:\\Users\\timof\\Documents\\repos\\orGUI\\orgui\\datautils\\xrayutils\\CTRfilm.py"
+  },
+  "timings": [
+    {
+      "points_per_rod": 32,
+      "calculation": "kinematic",
+      "mode": "roughness_update",
+      "seconds": {
+        "ordinary": 0.03214836667757481,
+        "two_equal": 0.034722033325427525,
+        "three_equal": 0.035758066670193024,
+        "two_distinct": 0.05182183332120379,
+        "three_distinct": 0.07314490001105393
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 1.080055906841699,
+        "three_equal": 1.112282531452404,
+        "two_distinct": 1.6119585122609748,
+        "three_distinct": 2.275229119558238
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.03125586667253325,
+          0.032555400005852185,
+          0.031112866650801152,
+          0.03214836667757481,
+          0.032150266672639795
+        ],
+        "two_equal": [
+          0.03477270000924667,
+          0.033414100005757064,
+          0.034767933325686805,
+          0.03317103335090602,
+          0.034722033325427525
+        ],
+        "three_equal": [
+          0.032621800006988146,
+          0.03308293333975598,
+          0.03659829999863481,
+          0.03623793334312116,
+          0.035758066670193024
+        ],
+        "two_distinct": [
+          0.05178020000069713,
+          0.04694440000457689,
+          0.05450763332191855,
+          0.05519403332921987,
+          0.05182183332120379
+        ],
+        "three_distinct": [
+          0.06407663332841669,
+          0.09409393333286668,
+          0.07443386667485659,
+          0.07314490001105393,
+          0.06881223331826429
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_equal": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_equal": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_distinct": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_distinct": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 512,
+      "calculation": "kinematic",
+      "mode": "roughness_update",
+      "seconds": {
+        "ordinary": 0.04203400000308951,
+        "two_equal": 0.049707066655779876,
+        "three_equal": 0.04642993332042048,
+        "two_distinct": 0.07144416666900118,
+        "three_distinct": 0.09321416668050612
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 1.1825442891974687,
+        "three_equal": 1.1045804186374808,
+        "two_distinct": 1.6996756593174576,
+        "three_distinct": 2.2175897291158315
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.04203400000308951,
+          0.03997203333225722,
+          0.04052043333649635,
+          0.04613769999317204,
+          0.05986083331905926
+        ],
+        "two_equal": [
+          0.046986199993019305,
+          0.050879333342891186,
+          0.051702966661347695,
+          0.04839203334025418,
+          0.049707066655779876
+        ],
+        "three_equal": [
+          0.04225060000317171,
+          0.052215233348154776,
+          0.04642993332042048,
+          0.045359133335296065,
+          0.05768186666925127
+        ],
+        "two_distinct": [
+          0.07113110000500455,
+          0.08097900000090401,
+          0.07144416666900118,
+          0.06668420000157009,
+          0.07814450001266475
+        ],
+        "three_distinct": [
+          0.09321416668050612,
+          0.09221380000235513,
+          0.08158856667190169,
+          0.09760043333517388,
+          0.10493663333666821
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_equal": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_equal": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_distinct": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_distinct": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 4096,
+      "calculation": "kinematic",
+      "mode": "roughness_update",
+      "seconds": {
+        "ordinary": 0.06996010001360749,
+        "two_equal": 0.06436693334641556,
+        "three_equal": 0.06831830000737682,
+        "two_distinct": 0.10146736666016902,
+        "three_distinct": 0.13413026665026942
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 0.920052048723429,
+        "three_equal": 0.9765323376337179,
+        "two_distinct": 1.4503605146423928,
+        "three_distinct": 1.917239492570488
+      },
+      "samples_seconds": {
+        "ordinary": [
+          0.06996010001360749,
+          0.07418100000359118,
+          0.057657733326777816,
+          0.07131540001137182,
+          0.06315366667695343
+        ],
+        "two_equal": [
+          0.06430176666860159,
+          0.06831613332421209,
+          0.06113790000866478,
+          0.06436693334641556,
+          0.06616813332463305
+        ],
+        "three_equal": [
+          0.06182780000381172,
+          0.06831830000737682,
+          0.07695380000708003,
+          0.058307099990391485,
+          0.075338199986921
+        ],
+        "two_distinct": [
+          0.09405966665750991,
+          0.0936819333389091,
+          0.10146736666016902,
+          0.12154126665942992,
+          0.10187086666701362
+        ],
+        "three_distinct": [
+          0.13100259999434152,
+          0.13243106665322557,
+          0.13413026665026942,
+          0.13559583332001543,
+          0.15036760000900054
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_equal": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_equal": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_distinct": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_distinct": {
+          "geometry_hits": 0,
+          "geometry_misses": 0,
+          "reference_hits": 0,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 0,
+          "prepared_misses": 0,
+          "snapshot_builds": 0,
+          "packing_builds": 0,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    }
+  ]
+}

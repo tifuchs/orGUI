@@ -185,7 +185,8 @@ def _bounded_kinematic(crystal, h, k, ell):
         return plan._source_components(average.evaluate_kinematic(h, k, ell))
     plan = crystal._surface_state_plan()
     if (prepared is None or type(crystal) is not SXRDCrystal
-            or type(plan) is not _SurfaceStatePlan
+            or (type(plan) is not _SurfaceStatePlan
+                and not getattr(plan, '_prepared_material', False))
             or "_surface_state_plan" in crystal.__dict__):
         return plan._evaluate_kinematic(h, k, ell)
     return plan._evaluate_kinematic(h, k, ell, prepared=prepared)
@@ -199,7 +200,7 @@ class _SurfaceStatePlan:
     :raises ValueError: For ambiguous topology, geometry, or ownership.
     """
 
-    def __init__(self, crystal, *, surface):
+    def __init__(self, crystal, *, surface, _source=None, _already_stacked=False):
         memo = {id(crystal.dwba): None}
         cache = getattr(crystal, "_inc_eval_cache", None)
         if cache is not None:
@@ -207,8 +208,9 @@ class _SurfaceStatePlan:
         trace = getattr(crystal, "_inc_trace", None)
         if trace is not None:
             memo[id(trace)] = trace
-        self.source = copy.deepcopy(crystal, memo)
-        _copy_geometry(crystal, self.source)
+        self.source = copy.deepcopy(crystal, memo) if _source is None else _source
+        if _source is None:
+            _copy_geometry(crystal, self.source)
         components = self.source.uc_surface_list
         names = [c.name for c in components]
         if len(set(names)) != len(names):
@@ -269,7 +271,8 @@ class _SurfaceStatePlan:
                 raise ValueError("Dissolution requires common outer domains")
         # First bind only nominal geometry. The realized mean requires the
         # lower material inventory, so resolve the overlayer anchor afterwards.
-        self.source.apply_stacking(_surface_heights={})
+        if not _already_stacked:
+            self.source.apply_stacking(_surface_heights={})
         self.top_film = self.surface.underlying_film
         if self.top_film is None or self.top_film.name != self.films[-1]:
             raise ValueError("Surface must be bound to the highest removable Film")

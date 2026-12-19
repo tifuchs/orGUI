@@ -58,7 +58,7 @@ from ._CTRdomains import (
 )
 from .CTRfilm import (
     EpitaxyInterface, Film, FiniteFilmBoundary, PoissonSurface, RoughSurface,
-    SkellamSurface,
+    SkellamSurface, SublatticeFilm,
 )
 from .CTRoptics import (
     add_structural_to_sampled_profile,
@@ -208,6 +208,10 @@ class SXRDCrystal(_IncCrystal):
         self.uc_bulk = uc_bulk
         self._stack_policy = None
         self.uc_surface_list = list(uc_surface)
+        if any(getattr(c, '_sublattice_selection', None) is not None
+               for c in self.uc_surface_list):
+            raise ValueError('Selected Film/surface branches must be owned by '
+                             'a terminal SublatticeFilm')
         owned_water = [c.water for c in self.uc_surface_list
                        if isinstance(c, RoughSurface) and c.water is not None]
         if any(w in self.uc_surface_list for w in owned_water):
@@ -215,7 +219,8 @@ class SXRDCrystal(_IncCrystal):
         self.enable_uc_stacking = keyargs.get("enable_stacking", False)
         if not self.enable_uc_stacking:
             for uc in self.uc_surface_list:
-                stackable = Film | RoughSurface | EpitaxyInterface | WaterModel
+                stackable = (Film | RoughSurface | EpitaxyInterface | WaterModel
+                             | SublatticeFilm)
                 if isinstance(uc, stackable):
                     self.enable_uc_stacking = True
                     break
@@ -670,7 +675,11 @@ class SXRDCrystal(_IncCrystal):
         if self._stack_policy is not None or self._has_fixed_films():
             self.apply_stacking()
         if self._has_height_boundary():
-            self._surface_state_plan()._snapshot()
+            plan = self._surface_state_plan()
+            if any(isinstance(c, SublatticeFilm) for c in self.uc_surface_list):
+                plan._average()
+            else:
+                plan._snapshot()
 
     def updateFromParameters(self):
         if self.parameters["domain"]:
@@ -768,6 +777,14 @@ class SXRDCrystal(_IncCrystal):
                    for c in self.uc_surface_list_ordered[:-1]):
                 plan = self._surface_state_plan()
                 _surface_heights[plan.surface.name] = plan.overlayer_anchor_A
+        groups = [c for c in self.uc_surface_list if isinstance(c, SublatticeFilm)]
+        if groups:
+            if (len(groups) != 1 or not len(self.uc_surface_list_ordered)
+                    or self.uc_surface_list_ordered[-1] is not groups[0]
+                    or len(set(self.uc_stacking)) != len(self.uc_stacking)
+                    or any(isinstance(c, RoughSurface) for c in self.uc_surface_list)):
+                raise ValueError('SublatticeFilm requires a unique terminal stacking '
+                                 'level and an ordinary lower Film/interface stack')
         component_ids = {id(c) for c in self.uc_surface_list}
         if any(
             id(getattr(c, "water", None)) in component_ids
@@ -810,7 +827,7 @@ class SXRDCrystal(_IncCrystal):
                         layer_correspondence=lower_layer_maps.get(id(uc)))
                 if hasattr(uc, "stack_on"):
                     stack_kwargs = {"below_state": layer_state_new}
-                    if isinstance(uc, RoughSurface) or (
+                    if isinstance(uc, (RoughSurface, SublatticeFilm)) or (
                             isinstance(uc, Film) and uc.endpoint_layers is not None):
                         stack_kwargs["below_component"] = below_component
                     try:
@@ -826,6 +843,9 @@ class SXRDCrystal(_IncCrystal):
                 else:
                     uc.start_layer_number = below_layer
                     uc.pos_absolute = below_height
+                if isinstance(uc, SublatticeFilm):
+                    # Parallel fronts have no unique outgoing lattice state.
+                    return
                 if hasattr(uc, "stacking_height_absolute"):
                     height_new = uc.stacking_height_absolute
                 else:
@@ -967,10 +987,17 @@ class SXRDCrystal(_IncCrystal):
             yield matrix, area_scale * occup * weight
 
     def _has_height_boundary(self):
-        return any(isinstance(getattr(component, "boundary", None), FiniteFilmBoundary)
+        return any(isinstance(component, SublatticeFilm) or
+                   isinstance(getattr(component, "boundary", None), FiniteFilmBoundary)
                    for component in self.uc_surface_list)
 
     def _surface_state_plan(self, surface=None):
+        groups = [c for c in self.uc_surface_list if isinstance(c, SublatticeFilm)]
+        if groups:
+            from ._CTRsublattice import _SublatticeStatePlan
+            if len(groups) != 1 or surface not in (None, groups[0].name):
+                raise ValueError('surface must identify the terminal SublatticeFilm')
+            return _SublatticeStatePlan(self, component=groups[0].name)
         from ._CTRsurface_states import _SurfaceStatePlan
         targets = [c for c in self.uc_surface_list
                    if isinstance(getattr(c, "boundary", None), FiniteFilmBoundary)]
@@ -991,6 +1018,15 @@ class SXRDCrystal(_IncCrystal):
     def surface_height_state(self, *, surface, index):
         """Inspect one complete native crystal at a structural height index."""
         return self._surface_state_plan(surface).state(index)
+
+    def sublattice_height_state(self, *, component, indices):
+        """Return one native crystal for explicit per-branch structural indices.
+
+        :param str component: Terminal SublatticeFilm name.
+        :param dict indices: One signed parent-layer index for every branch.
+        :returns: A detached crystal usable by every existing calculator.
+        """
+        return self._surface_state_plan(component).state(indices)
 
     def _can_share_fit_stack(self):
         """Only built-in evaluators leave the stack unchanged between rods."""
@@ -1252,6 +1288,32 @@ class SXRDCrystal(_IncCrystal):
         if any(isinstance(spec, dict) and "lattice" in spec
                for spec in parameter.values()):
             return self._add_lattice_fit_parameter(parameter, limits, **keyargs)
+
+        if any(isinstance(key, tuple) for key in parameter):
+            # Numeric component indices remain weight/placement indices. Resolve
+            # nested atomic/profile targets once at fit registration instead.
+            targets = []
+            partype = ParameterType(0)
+            for path, spec in parameter.items():
+                owner = self[path]
+                settings = dict(spec.get('settings', {}), **keyargs)
+                target = ((spec['atoms'], spec['par']) if 'atoms' in spec
+                          else spec['par'])
+                if 'factors' in spec:
+                    owner.addRelParameter(target, spec['factors'], limits, **settings)
+                    partype |= ParameterType.RELATIVE
+                else:
+                    owner.addFitParameter(target, limits, **settings)
+                    partype |= ParameterType.ABSOLUTE
+                targets.append(self.getUcIndex(path[0] if isinstance(path, tuple)
+                                               else path))
+            par = Parameter(name, np.asarray(targets), partype, limits, prior,
+                            dict(keyargs, target_paths=[list(p) if isinstance(p, tuple)
+                                                      else [p] for p in parameter]))
+            self.parameters['coupled'].append(par)
+            self._parIdNo += 1
+            self.fit_metadata_cache = None
+            return par
 
         ucnames = np.array(list(parameter.keys()))
         ucindices = np.array([self.getUcIndex(ucn) for ucn in ucnames])
@@ -1740,9 +1802,26 @@ class SXRDCrystal(_IncCrystal):
             higher_coupled.append(par.limits[1])
             idx += 1
 
+        shared_slots = {}
+        if any(isinstance(c, SublatticeFilm) for c in self.uc_surface_list):
+            parameters = [*self.parameters['weight'], *self.parameters['domain']]
+            for owner in [self.uc_bulk, *self.uc_surface_list]:
+                parameters.extend(owner.parameter_list())
+            first_slot = {}
+            for slot, parameter in enumerate(parameters):
+                if not uc_par_mask[slot]:
+                    continue
+                previous = first_slot.get(id(parameter))
+                if previous is not None:
+                    uc_par_mask[slot] = False
+                    shared_slots[slot] = previous
+                else:
+                    first_slot[id(parameter)] = slot
         uc_par_idx_trunc = uc_par_idx[uc_par_mask]
         uc_par_idx_trunc_idx = np.arange(uc_par_idx_trunc.size) + number_coupled
         uc_par_idx[uc_par_mask] = uc_par_idx_trunc_idx
+        for slot, previous in shared_slots.items():
+            uc_par_idx[slot] = uc_par_idx[previous]
 
         par_idx_sortarray = np.concatenate(
             (np.arange(number_coupled), uc_par_idx)
@@ -2373,6 +2452,9 @@ class SXRDCrystal(_IncCrystal):
         return result.reshape(alpha_array.shape)
 
     def toRODStr(self):
+        if any(isinstance(c, SublatticeFilm) for c in self.uc_surface_list):
+            raise NotImplementedError(
+                'ROD text cannot represent parallel sublattice films')
         if self._has_inc_domains():
             raise ValueError("ROD text cannot represent incoherent domain ensembles")
         if self._has_height_boundary():
@@ -2397,9 +2479,16 @@ class SXRDCrystal(_IncCrystal):
         """
         return self._model_to_str(showErrors)
 
+    def _model_version(self):
+        if any(isinstance(owner, SublatticeFilm)
+               or isinstance(owner, UnitCell) and getattr(owner, '_sublattices', None)
+               for _, owner in _walk_sources(self)):
+            return 3
+        return 2 if self._has_fixed_films() else 1
+
     def _model_to_str(self, showErrors=True, wrapper_config=None):
         self._domain_plan()
-        version = 2 if self._film_terminations() else 1
+        version = self._model_version()
         s = f"E = {_model_number(self.uc_bulk._E / 1000.0, 5)} keV\n"
         reference = (
             None
@@ -2435,7 +2524,7 @@ class SXRDCrystal(_IncCrystal):
                 "modifiers": [_modifier_to_config(mod) for mod in modifiers.values()],
             }
         s += "// CTRModel " + json.dumps(metadata, default=_json_default) + "\n"
-        if self._stack_policy is not None or version == 2:
+        if self._stack_policy is not None or version >= 2:
             self.apply_stacking()
         if self._stack_policy is not None:
             s += "// StackPolicy " + json.dumps(self._stack_policy) + "\n"
@@ -2458,8 +2547,32 @@ class SXRDCrystal(_IncCrystal):
                     s += _domain_line(
                         "IncoherentComponent", matrix, prob, name, pivot=rows.pivot
                     )
-            if version == 2 and isinstance(uc, Film):
-                s += uc.toStr(showErrors=showErrors, model_version=version) + "\n"
+            if version >= 2 and isinstance(uc, Film):
+                s += uc.toStr(showErrors=showErrors, model_version=2) + "\n"
+            elif version == 3 and isinstance(uc, EpitaxyInterface):
+                support = '// InterfaceSupportV1 ' + json.dumps({
+                    'explicit_profile': uc.profile is not None,
+                    'sigma_calc': uc.sigma_calc,
+                    'fixed_ucs': uc.fixed_ucs}) + '\n'
+                groups = [c for c in self.uc_surface_list
+                          if isinstance(c, SublatticeFilm) and c.unitcell is uc.uc_top]
+                if groups:
+                    body = uc.toStr(showErrors=showErrors).split('\nTopUnitCell ', 1)[0]
+                    s += support + body + '\nTopUnitCellRef ' + json.dumps(
+                        [groups[0].name, 'unitcell']) + '\n'
+                    if uc.uc_bottom is self.uc_bulk:
+                        s += 'BottomUnitCellRef ["bulk"]\n\n'
+                    else:
+                        lower = [c for c in self.uc_surface_list if isinstance(c, Film)
+                                 and c.unitcell is uc.uc_bottom]
+                        if lower:
+                            s += 'BottomUnitCellRef ' + json.dumps(
+                                [lower[0].name, 'unitcell']) + '\n\n'
+                        else:
+                            s += 'BottomUnitCell ' + uc.uc_bottom.name + '\n'
+                            s += uc.uc_bottom.toStr(showErrors) + '\n'
+                else:
+                    s += support + uc.toStr(showErrors=showErrors) + '\n'
             else:
                 s += uc.toStr(showErrors=showErrors) + "\n"
 
@@ -2478,7 +2591,7 @@ class SXRDCrystal(_IncCrystal):
             raise ValueError("Duplicate CTR model metadata")
         metadata = json.loads(records[0], object_hook=_json_object) if records else {}
         version = metadata.get("version") if records else 1
-        if type(version) is not int or version not in (1, 2):
+        if type(version) is not int or version not in (1, 2, 3):
             raise ValueError("Unsupported CTR model version")
         if atten is None:
             atten = metadata.get("attenuation", 0.01)
@@ -2502,6 +2615,28 @@ class SXRDCrystal(_IncCrystal):
         werrors = []
         uc_suface = []
         uc_stacking = []
+        deferred_interfaces = []
+
+        def restore_interface_support(uc, body):
+            settings = [line[len('// InterfaceSupportV1 '):]
+                        for line in body.splitlines()
+                        if line.startswith('// InterfaceSupportV1 ')]
+            if len(settings) > 1:
+                raise ValueError('Duplicate interface support metadata')
+            if settings:
+                if version != 3:
+                    raise ValueError('Interface support metadata requires model v3')
+                state = json.loads(settings[0])
+                if (set(state) != {'explicit_profile', 'sigma_calc', 'fixed_ucs'}
+                        or type(state['explicit_profile']) is not bool
+                        or not np.isfinite(state['sigma_calc'])
+                        or state['sigma_calc'] <= 0):
+                    raise ValueError('Invalid interface support metadata')
+                if not state['explicit_profile']:
+                    uc.profile = None
+                uc.sigma_calc = state['sigma_calc']
+                uc.fixed_ucs = state['fixed_ucs']
+            return uc
 
         strio = util.StringIO(string)
         Estr = next_skip_comment(strio).split("=")[1].split("keV")[0]
@@ -2547,22 +2682,64 @@ class SXRDCrystal(_IncCrystal):
             elif classname == "WaterModel":
                 uc = WaterModel.fromStr(strio.read())
             elif classname == "EpitaxyInterface":
-                uc = EpitaxyInterface.fromStr(strio.read())
+                interface_text = strio.read()
+                if re.search(r'(?m)^(Top|Bottom)UnitCellRef ', interface_text):
+                    if version != 3:
+                        raise ValueError('UnitCell references require CTR model v3')
+                    deferred_interfaces.append((len(uc_suface), name, interface_text))
+                    uc = None
+                else:
+                    uc = restore_interface_support(
+                        EpitaxyInterface.fromStr(interface_text), interface_text)
             elif classname == "Film":
-                uc = Film.fromStr(strio.read(), model_version=version)
+                uc = Film.fromStr(strio.read(),
+                                  model_version=2 if version == 3 else version)
+            elif classname == "SublatticeFilm":
+                if version != 3:
+                    raise ValueError('SublatticeFilm requires CTR model v3')
+                uc = SublatticeFilm.fromStr(strio.read())
             elif classname == "PoissonSurface":
                 uc = PoissonSurface.fromStr(strio.read())
             elif classname == "SkellamSurface":
                 uc = SkellamSurface.fromStr(strio.read())
             else:
                 raise NotImplementedError(f"class name not understood: {classname}")
-            uc.name = name
-            uc.setEnergy(E)
+            if uc is not None:
+                uc.name = name
+                uc.setEnergy(E)
             uc_suface.append(uc)
         bulkstrio = util.StringIO(unitCells[-1])
         next_skip_comment(bulkstrio)
         uc_bulk = UnitCell.fromStr(bulkstrio.read())
         uc_bulk.setEnergy(E)
+        for index, name, body in deferred_interfaces:
+            targets = {'bulk': uc_bulk,
+                       **{c.name: c for c in uc_suface if c is not None}}
+            bound = {}
+
+            def resolve(match):
+                role, raw_path = match.groups()
+                path = json.loads(raw_path)
+                if (not isinstance(path, list) or not path
+                        or any(not isinstance(key, str) for key in path)):
+                    raise ValueError('Invalid UnitCell reference path')
+                try:
+                    cell = targets[path[0]]
+                    for key in path[1:]:
+                        cell = cell[key]
+                except (KeyError, ValueError, TypeError) as exc:
+                    raise ValueError(f'Unresolved UnitCell reference {path}') from exc
+                if not isinstance(cell, UnitCell):
+                    raise ValueError('Interface reference must resolve to a UnitCell')
+                bound[role] = cell
+                return role + 'UnitCell ' + cell.name + '\n' + cell.toStr()
+
+            expanded = re.sub(r'(?m)^(Top|Bottom)UnitCellRef (.+)$', resolve, body)
+            uc = restore_interface_support(EpitaxyInterface.fromStr(expanded), expanded)
+            uc.set_ucs(bound.get('Top', uc.uc_top), bound.get('Bottom', uc.uc_bottom))
+            uc.name = name
+            uc.setEnergy(E)
+            uc_suface[index] = uc
         uc_stacking = np.array(uc_stacking)
         xtal = SXRDCrystal(uc_bulk, *uc_suface, atten=atten, stacking=uc_stacking)
         xtal.weights = np.array(weights)
@@ -2592,10 +2769,14 @@ class SXRDCrystal(_IncCrystal):
         xtal._domain_plan()
         if version == 2 and not xtal._film_terminations():
             raise ValueError("Missing fixed Film termination in v2 model")
-        if policy is not None or version == 2:
+        if policy is not None or version >= 2:
             xtal.apply_stacking()
         if xtal._has_height_boundary():
-            xtal._surface_state_plan()._snapshot()
+            plan = xtal._surface_state_plan()
+            if any(isinstance(c, SublatticeFilm) for c in xtal.uc_surface_list):
+                plan._average()
+            else:
+                plan._snapshot()
         if "optical_profile" in metadata:
             from ._CTRoptical_modifiers import _modifier_from_config
 
@@ -2625,6 +2806,13 @@ class SXRDCrystal(_IncCrystal):
         return xtal
 
     def __getitem__(self, uc_name_or_index):
+        if isinstance(uc_name_or_index, tuple):
+            if not uc_name_or_index:
+                raise KeyError('Empty component path')
+            current = self[uc_name_or_index[0]]
+            for key in uc_name_or_index[1:]:
+                current = current[key]
+            return current
         if isinstance(uc_name_or_index, int):
             if uc_name_or_index == -1:
                 return self.uc_bulk
@@ -2742,13 +2930,13 @@ class SXRDCrystal(_IncCrystal):
             raise ValueError("CTR model filename must end in .xtal or .xpr")
         config = wrapper.to_config() if wrapper is not None else None
         text = self._model_to_str(ext == ".xpr", config)
-        version = 2 if self._has_fixed_films() else 1
+        version = self._model_version()
         companion = path.with_suffix(".h5")
-        if version == 2:
+        if version >= 2:
             sibling = path.with_suffix(".xtal" if ext == ".xpr" else ".xpr")
             if sibling.exists() and (fit_settings or companion.exists()):
                 raise ValueError("Use distinct basenames for separate fit companions")
-            if path.exists() and not self.fromFile(path)._has_fixed_films():
+            if path.exists() and self.fromFile(path)._model_version() != version:
                 raise ValueError("Save the converted model under a new basename")
             if companion.exists() and not fit_settings:
                 raise ValueError("Use fit_settings=True or a new basename to avoid "
@@ -2768,23 +2956,26 @@ class SXRDCrystal(_IncCrystal):
                 with h5py.File(staged_fit, "a") as h5:
                     if "ctr_model_fit" in h5:
                         old = h5["ctr_model_fit"].attrs.get("version")
-                        if old != version and (version == 2 or old == 2):
+                        if old != version and (version >= 2 or old >= 2):
                             raise ValueError("Use a new basename for a different "
                                              "CTR fit companion version")
                         del h5["ctr_model_fit"]
                     group = h5.create_group("ctr_model_fit")
                     group.attrs["version"] = version
-                    if version == 2:
+                    if version >= 2:
                         group.attrs["model_version"] = version
                     group.attrs["sha256"] = digest
                     group.create_dataset(
                         "parameters", data=payload, dtype=h5py.string_dtype("utf-8")
                     )
-            if version == 2:
+            if version >= 2:
                 restored = self.fromFile(staged, fit_settings=fit_settings,
                                          forward_model=wrapper is not None)
                 other = getattr(restored, "coherent_model", restored)
-                self._verify_endpoint_snapshot(other)
+                if version == 2:
+                    self._verify_endpoint_snapshot(other)
+                elif self._model_to_str(False) != other._model_to_str(False):
+                    raise ValueError('Saved sublattice model changed on reload')
             # A failed second replace must not strand the original text
             # with a different fit. A crash is detected by the digest on load.
             backup = Path(directory) / "previous.h5"
@@ -2839,7 +3030,7 @@ class SXRDCrystal(_IncCrystal):
         model = SXRDCrystal.fromStr(text, forward_model=forward_model)
         crystal = getattr(model, "coherent_model", model)
         crystal.name = path.name
-        version = 2 if crystal._has_fixed_films() else 1
+        version = crystal._model_version()
         companion = path.with_suffix(".h5")
         if fit_settings is False or (
             fit_settings is None and (not basename or not companion.exists())
@@ -2854,14 +3045,15 @@ class SXRDCrystal(_IncCrystal):
                     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
                     if (group.attrs.get("version") != version
                             or group.attrs.get("sha256") != digest
-                            or version == 2 and group.attrs.get("model_version") != 2):
+                            or version >= 2
+                            and group.attrs.get("model_version") != version):
                         raise ValueError(
                             f"Stale or unsupported CTR fit companion: {companion}"
                         )
                     state = json.loads(
                         group["parameters"].asstr()[()], object_hook=_json_object
                     )
-                elif version == 2:
+                elif version >= 2:
                     raise ValueError("Missing versioned CTR fit companion group")
                 else:
                     from silx.io import dictdump
@@ -2875,7 +3067,7 @@ class SXRDCrystal(_IncCrystal):
                 crystal.parametersFromDict(state)
         except Exception as exc:
             if (
-                version == 2 or fit_settings is not None
+                version >= 2 or fit_settings is not None
                 or isinstance(exc, ValueError)
                 and "Stale or unsupported" in str(exc)
             ):

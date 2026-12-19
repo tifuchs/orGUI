@@ -10,7 +10,7 @@ import numpy as np
 
 from .CTRcalc import SXRDCrystal
 from .CTRdwba import _hash_record_geometry
-from .CTRfilm import Film, RoughSurface
+from .CTRfilm import Film, RoughSurface, SublatticeFilm
 from .CTRincoherent import SurfaceHeightDomains
 from .CTRoptics import HC_KEV_ANGSTROM, StratifiedProfile, _optical_profile
 from .CTRuc import WaterModel
@@ -101,6 +101,14 @@ def _source_groups(model, *, domain_id=None):
     source = model.coherent_model if wrapper else model
     for ids, probability in source._domain_plan().select(domain_id):
         parent = source._materialize_inc(ids) if source._has_inc_domains() else source
+        if any(isinstance(c, SublatticeFilm) for c in parent.uc_surface_list):
+            if wrapper:
+                raise ValueError('Parallel sublattices require an explicit joint '
+                                 'height model for incoherent optical states')
+            average = parent._surface_state_plan()._average(optical=True)
+            yield SourceGroup(ids, probability, 'single', 0., average,
+                              (SourceState(None, 1., average),), parent)
+            continue
         if not wrapper and not parent._has_height_boundary():
             yield SourceGroup(
                 ids,

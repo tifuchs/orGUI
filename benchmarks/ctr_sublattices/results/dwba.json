@@ -1,0 +1,758 @@
+{
+  "python": "3.14.10",
+  "numpy": "2.5.5",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "native": true,
+  "backend": "cpp",
+  "logical_cpus": 24,
+  "threads": 1,
+  "rods": 3,
+  "rounds": 3,
+  "repeats": 1,
+  "module_paths": {
+    "CTRcalc": "C:\\Users\\timof\\Documents\\repos\\orGUI\\orgui\\datautils\\xrayutils\\CTRcalc.py",
+    "CTRuc": "C:\\Users\\timof\\Documents\\repos\\orGUI\\orgui\\datautils\\xrayutils\\CTRuc.py",
+    "CTRfilm": "C:\\Users\\timof\\Documents\\repos\\orGUI\\orgui\\datautils\\xrayutils\\CTRfilm.py"
+  },
+  "timings": [
+    {
+      "points_per_rod": 32,
+      "calculation": "dwba",
+      "mode": "public",
+      "seconds": {
+        "ordinary": 5.09464810002828,
+        "two_equal": 0.422565900022164,
+        "three_equal": 0.46625469997525215,
+        "two_distinct": 0.6973198999767192,
+        "three_distinct": 0.9030477000051178
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 0.08294309866461991,
+        "three_equal": 0.09151852901727678,
+        "two_distinct": 0.13687302563112227,
+        "three_distinct": 0.17725418562277245
+      },
+      "samples_seconds": {
+        "ordinary": [
+          4.839061800041236,
+          5.09464810002828,
+          5.242475000035483
+        ],
+        "two_equal": [
+          0.422565900022164,
+          0.39339149999432266,
+          0.4716593000339344
+        ],
+        "three_equal": [
+          0.46625469997525215,
+          0.4928415000322275,
+          0.44295379996765405
+        ],
+        "two_distinct": [
+          0.742229099967517,
+          0.6655297999968752,
+          0.6973198999767192
+        ],
+        "three_distinct": [
+          0.9030477000051178,
+          0.853169500012882,
+          1.052486400003545
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_distinct": {
+          "geometry_hits": 15,
+          "geometry_misses": 3,
+          "reference_hits": 17,
+          "reference_misses": 1,
+          "field_hits": 65,
+          "field_misses": 65,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_distinct": {
+          "geometry_hits": 15,
+          "geometry_misses": 3,
+          "reference_hits": 17,
+          "reference_misses": 1,
+          "field_hits": 65,
+          "field_misses": 65,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 32,
+      "calculation": "dwba",
+      "mode": "warm_fit",
+      "seconds": {
+        "ordinary": 1.638892200018745,
+        "two_equal": 0.11252339999191463,
+        "three_equal": 0.11170680000213906,
+        "two_distinct": 0.16141999996034428,
+        "three_distinct": 0.2488127999822609
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 0.06865820704414094,
+        "three_equal": 0.06815994365026656,
+        "two_distinct": 0.09849336030673526,
+        "three_distinct": 0.15181767292529375
+      },
+      "samples_seconds": {
+        "ordinary": [
+          1.6801136000431143,
+          1.638892200018745,
+          1.5844865000108257
+        ],
+        "two_equal": [
+          0.10849259997485206,
+          0.13168580003548414,
+          0.11252339999191463
+        ],
+        "three_equal": [
+          0.13226769998436794,
+          0.1110084000392817,
+          0.11170680000213906
+        ],
+        "two_distinct": [
+          0.17728740000166,
+          0.16141999996034428,
+          0.14591469999868423
+        ],
+        "three_distinct": [
+          0.23314089997438714,
+          0.25695109996013343,
+          0.2488127999822609
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_distinct": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_distinct": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 512,
+      "calculation": "dwba",
+      "mode": "public",
+      "seconds": {
+        "ordinary": 4.877546800009441,
+        "two_equal": 0.5564913999987766,
+        "three_equal": 0.5546582999522798,
+        "two_distinct": 0.7513385000056587,
+        "three_distinct": 1.0462963999598287
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 0.11409247780004889,
+        "three_equal": 0.11371665361595427,
+        "two_distinct": 0.15404024416622808,
+        "three_distinct": 0.21451283664931797
+      },
+      "samples_seconds": {
+        "ordinary": [
+          4.877546800009441,
+          4.803346799977589,
+          5.05874040001072
+        ],
+        "two_equal": [
+          0.5564913999987766,
+          0.5256113999639638,
+          0.5950093999854289
+        ],
+        "three_equal": [
+          0.5546582999522798,
+          0.5117738000117242,
+          0.5805504000163637
+        ],
+        "two_distinct": [
+          0.7319449000060558,
+          0.7513385000056587,
+          0.8373190999845974
+        ],
+        "three_distinct": [
+          1.18161929998314,
+          1.022708100033924,
+          1.0462963999598287
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_distinct": {
+          "geometry_hits": 15,
+          "geometry_misses": 3,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 1030,
+          "field_misses": 1020,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_distinct": {
+          "geometry_hits": 15,
+          "geometry_misses": 3,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 1030,
+          "field_misses": 1020,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 18,
+          "packing_builds": 18,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 512,
+      "calculation": "dwba",
+      "mode": "warm_fit",
+      "seconds": {
+        "ordinary": 1.756600399967283,
+        "two_equal": 0.27455420000478625,
+        "three_equal": 0.2579898000112735,
+        "two_distinct": 0.33253710001008585,
+        "three_distinct": 0.3964503000024706
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 0.15629860952434024,
+        "three_equal": 0.14686880409231295,
+        "two_distinct": 0.1893071981631562,
+        "three_distinct": 0.22569179650070362
+      },
+      "samples_seconds": {
+        "ordinary": [
+          1.6646153000183403,
+          1.8179753000149503,
+          1.756600399967283
+        ],
+        "two_equal": [
+          0.27455420000478625,
+          0.30505450000055134,
+          0.22355039999820292
+        ],
+        "three_equal": [
+          0.2424995000474155,
+          0.28418930002953857,
+          0.2579898000112735
+        ],
+        "two_distinct": [
+          0.344825399981346,
+          0.33253710001008585,
+          0.3256628000526689
+        ],
+        "three_distinct": [
+          0.41008150001289323,
+          0.3964503000024706,
+          0.3952368999598548
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "two_distinct": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        },
+        "three_distinct": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 0,
+          "field_misses": 0,
+          "prepared_hits": 18,
+          "prepared_misses": 0,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 0
+        }
+      }
+    },
+    {
+      "points_per_rod": 32,
+      "calculation": "dwba",
+      "mode": "roughness_update",
+      "seconds": {
+        "ordinary": 1.4746280999970622,
+        "two_equal": 0.1122722000000067,
+        "three_equal": 0.1255082999705337,
+        "two_distinct": 0.14121630002046004,
+        "three_distinct": 0.19033270003274083
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 0.0761359423438563,
+        "three_equal": 0.08511183258394692,
+        "two_distinct": 0.09576400993629605,
+        "three_distinct": 0.12907166222664548
+      },
+      "samples_seconds": {
+        "ordinary": [
+          1.4626595000154339,
+          1.4746280999970622,
+          1.5100814999896102
+        ],
+        "two_equal": [
+          0.1122722000000067,
+          0.12134020001394674,
+          0.11051570001291111
+        ],
+        "three_equal": [
+          0.12617549998685718,
+          0.11595159996068105,
+          0.1255082999705337
+        ],
+        "two_distinct": [
+          0.13036680000368506,
+          0.14121630002046004,
+          0.14898070000344887
+        ],
+        "three_distinct": [
+          0.19033270003274083,
+          0.19126789999427274,
+          0.1738665999728255
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 17,
+          "reference_misses": 1,
+          "field_hits": 0,
+          "field_misses": 65,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 3
+        },
+        "two_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 17,
+          "reference_misses": 1,
+          "field_hits": 0,
+          "field_misses": 65,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 3
+        },
+        "three_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 17,
+          "reference_misses": 1,
+          "field_hits": 0,
+          "field_misses": 65,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 3
+        },
+        "two_distinct": {
+          "geometry_hits": 15,
+          "geometry_misses": 3,
+          "reference_hits": 16,
+          "reference_misses": 2,
+          "field_hits": 0,
+          "field_misses": 130,
+          "prepared_hits": 12,
+          "prepared_misses": 6,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 6
+        },
+        "three_distinct": {
+          "geometry_hits": 15,
+          "geometry_misses": 3,
+          "reference_hits": 16,
+          "reference_misses": 2,
+          "field_hits": 0,
+          "field_misses": 130,
+          "prepared_hits": 12,
+          "prepared_misses": 6,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 6
+        }
+      }
+    },
+    {
+      "points_per_rod": 512,
+      "calculation": "dwba",
+      "mode": "roughness_update",
+      "seconds": {
+        "ordinary": 1.7062693999614567,
+        "two_equal": 0.2938611999852583,
+        "three_equal": 0.28883969999151304,
+        "two_distinct": 0.3157362000201829,
+        "three_distinct": 0.39601650001714006
+      },
+      "ratio_to_ordinary": {
+        "ordinary": 1.0,
+        "two_equal": 0.17222438613263322,
+        "three_equal": 0.1692814159346922,
+        "two_distinct": 0.18504475320680025,
+        "three_distinct": 0.23209494352186458
+      },
+      "samples_seconds": {
+        "ordinary": [
+          1.8391166999936104,
+          1.7062693999614567,
+          1.7062497999868356
+        ],
+        "two_equal": [
+          0.33139459998346865,
+          0.2938611999852583,
+          0.24301229999400675
+        ],
+        "three_equal": [
+          0.30464270000811666,
+          0.24411059997510165,
+          0.28883969999151304
+        ],
+        "two_distinct": [
+          0.3874424999812618,
+          0.30712640000274405,
+          0.3157362000201829
+        ],
+        "three_distinct": [
+          0.4804378999979235,
+          0.39601650001714006,
+          0.3610716999974102
+        ]
+      },
+      "dwba_counter_deltas": {
+        "ordinary": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 5,
+          "field_misses": 1020,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 3
+        },
+        "two_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 5,
+          "field_misses": 1020,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 3
+        },
+        "three_equal": {
+          "geometry_hits": 18,
+          "geometry_misses": 0,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 5,
+          "field_misses": 1020,
+          "prepared_hits": 15,
+          "prepared_misses": 3,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 3
+        },
+        "two_distinct": {
+          "geometry_hits": 15,
+          "geometry_misses": 3,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 10,
+          "field_misses": 2040,
+          "prepared_hits": 12,
+          "prepared_misses": 6,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 6
+        },
+        "three_distinct": {
+          "geometry_hits": 15,
+          "geometry_misses": 3,
+          "reference_hits": 18,
+          "reference_misses": 0,
+          "field_hits": 10,
+          "field_misses": 2040,
+          "prepared_hits": 12,
+          "prepared_misses": 6,
+          "snapshot_builds": 6,
+          "packing_builds": 6,
+          "profile_builds": 0,
+          "profile_hits": 0,
+          "field_block_hits": 6
+        }
+      }
+    }
+  ],
+  "measurement_note": "Public/warm and corrected changing-rate trials were measured in separate quiet runs; raw corrected roughness samples are also retained in the companion _roughness.json file."
+}

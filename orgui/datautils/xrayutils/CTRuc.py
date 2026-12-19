@@ -37,6 +37,7 @@ import warnings
 import random
 import math
 import copy
+import json
 from functools import wraps
 from ._CTRdomains import DomainParticipant, _attach_local_rows, _local_domain_rows
 import dataclasses
@@ -1478,6 +1479,9 @@ class UnitCell(Lattice, DomainParticipant):
             if self.errors is not None:
                 uc.errors = self.errors[idx_low:idx_high]
             uc.names = self.names[idx_low:idx_high]
+            if hasattr(self, '_sublattice_site_ids'):
+                uc._sublattice_site_ids = self._sublattice_site_ids[
+                    idx_low:idx_high].copy()
             uc.basis_0 = self.basis_0[idx_low:idx_high]
             uc.dw_increase_constraint = self.dw_increase_constraint[idx_low:idx_high]
             uc._test_special_formfactors()
@@ -1582,6 +1586,19 @@ class UnitCell(Lattice, DomainParticipant):
     def layers(self):
         return np.sort(np.unique(self.basis[:, 7]))
 
+    def define_sublattices(self, definitions):
+        """Define an exhaustive disjoint partition of canonical atom indices.
+
+        :param dict definitions: Names mapped to zero-based atom-index lists.
+        :returns: Named selections retaining this cell's full layer geometry.
+        :raises ValueError: For overlap, omitted sites or invalid indices.
+        """
+        from ._CTRsublattice import _define_sublattices
+        return _define_sublattices(self, definitions)
+
+    def __getitem__(self, name):
+        return getattr(self, '_sublattices', {})[name]
+
     @property
     def layer_cycle(self):
         """Return the ordered local structural-layer cycle."""
@@ -1654,11 +1671,15 @@ class UnitCell(Lattice, DomainParticipant):
             "f",
             "dw_increase_constraint",
             "_crystallinity_atom_layers",
+            "_sublattice_site_ids",
         ):
             values = getattr(self, attribute, None)
             if values is not None and np.size(values):
                 setattr(self, attribute, np.asarray(values)[order])
         self.names = [self.names[index] for index in order]
+        for part in getattr(self, '_sublattices', {}).values():
+            part._set_indices(old_to_new[part.indices])
+            part._topology = tuple(self.names)
 
         for parameters in self.parameters.values():
             for parameter in parameters:
@@ -1905,6 +1926,12 @@ class UnitCell(Lattice, DomainParticipant):
                 copy=True,
             )[row_order]
         transformed.names = [self.names[i] for i in row_order]
+        if hasattr(self, '_sublattice_site_ids'):
+            transformed._sublattice_site_ids = self._sublattice_site_ids[
+                row_order].copy()
+            for part in getattr(transformed, '_sublattices', {}).values():
+                part._set_indices(old_to_new[part.indices])
+                part._topology = tuple(transformed.names)
         transformed.dw_increase_constraint = self.dw_increase_constraint[row_order]
         if hasattr(self, "f"):
             transformed.f = self.f[row_order]
@@ -2358,6 +2385,17 @@ class UnitCell(Lattice, DomainParticipant):
                 )
         transformed.basis_0 = np.vstack([row["basis_0"] for row in rows])
         transformed.names = [row["name"] for row in rows]
+        if hasattr(self, '_sublattice_site_ids'):
+            from ._CTRsublattice import Sublattice
+
+            transformed._sublattice_site_ids = np.array([
+                self._sublattice_site_ids[row['old_atom']] for row in rows])
+            transformed._sublattices = {}
+            for name, original in getattr(self, '_sublattices', {}).items():
+                old = set(original.indices)
+                indices = [i for i, row in enumerate(rows) if row['old_atom'] in old]
+                transformed._sublattices[name] = Sublattice(transformed, name, indices)
+                transformed._sublattices[name]._registered = True
         transformed.dw_increase_constraint = np.asarray(
             [row["constraint"] for row in rows],
             dtype=np.bool_,
@@ -4778,6 +4816,9 @@ class UnitCell(Lattice, DomainParticipant):
                 f"optical_plane: {key:.17g} {origin:.17g} {width:.17g}\n"
                 for key, (origin, width) in getattr(
                     self, "_optical_plane_geometry", {}).items())
+            + ("// Sublattices " + json.dumps({
+                name: part.indices.tolist() for name, part in self._sublattices.items()
+            }) + "\n" if getattr(self, '_sublattices', None) else "")
             + self.parameterStr(showErrors=showErrors)
         )
 
@@ -4957,6 +4998,18 @@ class UnitCell(Lattice, DomainParticipant):
 
     @classmethod
     def fromStr(cls, string, *, crystal=None):
+        """Read a native cell including optional named atomic selections."""
+        records = [line[len('// Sublattices '):] for line in string.splitlines()
+                   if line.startswith('// Sublattices ')]
+        if len(records) > 1:
+            raise ValueError('Duplicate sublattice metadata')
+        cell = cls._fromStr(string, crystal=crystal)
+        if records:
+            cell.define_sublattices(json.loads(records[0]))
+        return cell
+
+    @classmethod
+    def _fromStr(cls, string, *, crystal=None):
         """Read a unit cell and allocate unlabelled IDs on the destination crystal."""
         string, rows = _local_domain_rows(string, crystal)
         return _attach_local_rows(cls._from_coherent_str(string), rows)

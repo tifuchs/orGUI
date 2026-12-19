@@ -2199,3 +2199,109 @@ state caches are released when the outer batch exits, including on errors.
 
 See :doc:`dwba` for optical field policies. A runnable synthetic example is
 provided in ``examples/finite_film_dissolution.py``.
+
+Named sublattices and parallel terminal films
+--------------------------------------------
+
+``UnitCell.define_sublattices`` names disjoint, exhaustive selections of
+canonical atom rows. The selections retain the complete parent structural
+cycle, including planes without selected atoms. A LaO selection therefore
+does not change the layer spacing by omitting the NiO2 atoms between its planes.
+Indices in the definition refer to the parent atom table; atomic fit indices
+on a selection are local to that selection.
+
+``SublatticeFilm`` combines any number of parallel Film/surface branches.
+Every branch receives the same incoming epitaxial interface and lattice
+geometry, while its nominal width and surface profile can differ. It must be
+the terminal crystalline component: its fronts do not define one outgoing
+termination for another epitaxial layer.
+
+For a parent ``lno`` whose first two sites form LaO and remaining three sites
+form NiO2, the constructor is:
+
+.. code-block:: python
+
+   from orgui.datautils.xrayutils.CTRcalc import SXRDCrystal
+   from orgui.datautils.xrayutils.CTRfilm import (
+       EpitaxyInterface, Film, PoissonSurface, SkellamSurface, SublatticeFilm,
+   )
+   from orgui.datautils.xrayutils.CTRdistributions import (
+       PoissonProfile, RecenteredSkellamProfile,
+   )
+
+   parts = lno.define_sublattices({"LaO": [0, 1], "NiO2": [2, 3, 4]})
+   film = SublatticeFilm({
+       "LaO": (
+           Film(parts["LaO"], width_layers=40),
+           SkellamSurface(parts["LaO"], profile=RecenteredSkellamProfile(
+               t=1, k_up=0.3, k_down=0.2))),
+       "NiO2": (
+           Film(parts["NiO2"], width_layers=40),
+           PoissonSurface(parts["NiO2"], profile=PoissonProfile(
+               mean_change=-0.8, alpha=0.2))),
+   }, name="film")
+   interface = EpitaxyInterface(lno, substrate, name="interface")
+   xtal = SXRDCrystal(substrate, interface, film,
+                      stacking=np.array([1, 2]))
+   xtal.setEnergy(10000.)  # eV
+
+   xtal["film"]["LaO"]["surface"].addFitParameter(
+       "k_up", limits=(0, 2), name="lao_up")
+   xtal["film"]["NiO2"]["unitcell"].addFitParameter(
+       ([0], ["oDW"]), limits=(0, 2), name="nio2_dw")
+
+Both branches count widths and surface offsets in the **parent structural
+layers**, even when a branch occupies only one plane per cycle. Atomic lengths
+retain the usual Angstrom convention. Branches are additive material parts;
+their populations are not normalized as alternative crystal domains.
+``xtal["film"]["LaO"]["film"]`` addresses the finite Film, and
+``xtal["film"]["LaO"]["unitcell"]`` addresses its atomic selection.
+Named selections also work on an ordinary cell, for example
+``xtal["bulk"]["SrO"]`` after defining a partition of that substrate.
+Selection atom arrays are read-only snapshots; use fit parameters or
+``selection.set_atom_values(atoms, parameters, values)`` for indexed edits.
+
+For a RuO2 source cell, the same construction can use species selections:
+
+.. code-block:: python
+
+   parts = ruo2.define_sublattices({
+       "Rulatt": np.flatnonzero(np.asarray(ruo2.names) == "Ru"),
+       "Olatt": np.flatnonzero(np.asarray(ruo2.names) == "O"),
+   })
+
+Pass these selections to the same Film/surface constructor. This recipe assumes
+the source uses the exact species labels ``Ru`` and ``O``; ionic or custom
+labels require corresponding selections. LaO/NiO2 instead requires explicit
+site or plane membership because oxygen belongs to both sublattices.
+
+The material assembler first establishes the complete layer geometry, then
+selects atomic records by site provenance. Kinematic scattering, physical
+density, optical profiles and DWBA consume that same material. DWBA uses one
+optical stack and wavefield for the summed sublattices. Finite exhaustion
+removes only the selected upper-material inventory, preserving siblings and
+the lower substrate or film. Branch surfaces use finite boundaries; legacy
+unbounded boundaries and independently attached water are not supported.
+The group supports the native UnitCell, Film, PoissonSurface and SkellamSurface
+models. Arbitrary overridden evaluators or custom layer generators cannot be
+represented by this atomic descriptor and are rejected. Define named selections
+after choosing the source atom topology; redefining them invalidates existing
+branches, while supported reordering and supercells remap their memberships.
+
+Different roughness marginals define the mean atomic material. They do not
+specify correlations between realized branch heights. For an explicit
+configuration use ``xtal.sublattice_height_state(component="film",
+indices={"LaO": 0, "NiO2": -1})``; it returns a detached native crystal usable
+by the existing calculators. Computing incoherent intensities or averages of
+configuration-dependent fields additionally requires explicit probabilities
+for the joint configurations. A single-surface height wrapper cannot infer
+that joint distribution.
+
+Version 3 native model files retain one parent atom table, branch memberships,
+widths and surface definitions, and references to the shared interface cells.
+Optional HDF5 companions retain the corresponding fit settings. Existing files
+without sublattices keep their earlier format and behavior. See the runnable
+synthetic example ``examples/CTR/sublattice_film_example.py``. The complete
+model benchmark is ``benchmarks/ctr_sublattices/model_performance.py``; its
+reported overhead includes material assembly and native scattering, rather
+than only indexing or individual atom-kernel dispatch.

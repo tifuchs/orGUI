@@ -11,6 +11,8 @@ Other user-visible changes:
 
 - Finite Skellam and Poisson surfaces now check the full native reference-slab thickness before applying a reconstructed termination. Collapsed labels in older surface files could otherwise remove more material than survives near exhaustion, causing negative optical film density and failures in XRR and optical-overlayer calculations.
 
+- CTR models support named atomic sublattices and terminal ``SublatticeFilm`` branches sharing one epitaxy interface. Each branch can have its own film width and Poisson or Skellam surface profile. Atomic assembly is shared by kinematic scattering, density, optical profiles and DWBA; version 3 model files retain the parent atom table and branch memberships.
+
 - Use ``Film(..., endpoint_layers=40)`` to keep a film's terminal layer fixed while refining interface width and skew. ``preview_fixed_terminations()`` and ``with_fixed_terminations()`` convert a selected crystal snapshot. Fixed models use v2 ``.xtal``, ``.xpr`` and optional ``.h5`` fit records. Older models keep their nominal width and rounding behavior.
 
 - CTR fits reuse film termination sets during structural updates and share stack geometry across rods within a trial. Native kinematic calculations batch finite cells, skip zero-weight contributions and use a finite geometric series for uniformly repeated layers.

@@ -67,6 +67,7 @@ from .CTRstacking import (
     LayerTransition,
     resolve_upper_start,
 )
+from ._CTRsublattice import Sublattice, SublatticeFilm, _select_cell  # noqa: F401
 
 
 def _material_factor(owner, cells, h, k, ell, compute):
@@ -1503,6 +1504,9 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
         for layer_id, uc in self.uc_layers_top.items():
             uc.basis[:] = self.uc_top.basis[self.uc_top.basis[:, 7] == layer_id]
             uc.stacking_translation = self.uc_top.stacking_translation
+            if hasattr(self.uc_top, '_sublattice_site_ids'):
+                uc._sublattice_site_ids = self.uc_top._sublattice_site_ids[
+                    self.uc_top.basis[:, 7] == layer_id].copy()
         for layer_id, uc in self.uc_layers_bottom.items():
             uc.basis[:] = self.uc_bottom.basis[self.uc_bottom.basis[:, 7] == layer_id]
             uc.stacking_translation = self.uc_bottom.stacking_translation
@@ -1878,7 +1882,11 @@ class EpitaxyInterface(_LayerStackingMixin, LinearFitFunctions):
                     probability_bottom[:, i] * dz if active else None
                 )
                 lower._optical_anchor_shift = (
-                    np.r_[-probability_top[:, i] * dz, np.zeros_like(dz)]
+                    # Exact lower-reference domains appended by closure already
+                    # use their original absolute optical placement. Only the
+                    # generated interface populations need an anchor shift.
+                    np.r_[-probability_top[:, i] * dz,
+                          np.zeros(len(lower.coherentDomainMatrix) - len(dz))]
                     if active else None
                 )
             self._end_layer_number = self.layer_order[-1]
@@ -2391,6 +2399,9 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         self._basis_created[:] = np.nan
 
     def set_ucs(self, unitcell, **kwargs):
+        if isinstance(unitcell, Sublattice):
+            self._sublattice_selection = unitcell
+            unitcell = unitcell.parent
         self.unitcell = unitcell
         self.uc_layers = self.unitcell.split_in_layers()
         _carry_motif(unitcell, self.uc_layers.values(), film_geometry=True)
@@ -2539,6 +2550,9 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         for layer_id, uc in zip(self._layer_ids, self._layer_ucs_base):
             uc.basis[:] = self.unitcell.basis[self.unitcell.basis[:, 7] == layer_id]
             uc.stacking_translation = self.unitcell.stacking_translation
+            if hasattr(self.unitcell, '_sublattice_site_ids'):
+                uc._sublattice_site_ids = self.unitcell._sublattice_site_ids[
+                    self.unitcell.basis[:, 7] == layer_id].copy()
 
         n_layers_in_uc = len(self.unitcell.layers)
         if self.endpoint_layers is not None:
@@ -2600,6 +2614,11 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         self._repeat_created = self._repeat_signature()
 
     def _scattering_cells(self, cell):
+        selection = getattr(self, '_sublattice_selection', None)
+        if selection is not None:
+            cell = _select_cell(cell, selection)
+            if cell is None:
+                return []
         surface = getattr(self, "_crystallinity_surface", None)
         return ([cell] if surface is None else
                 surface._scattering_cells(cell, "film"))
@@ -2632,6 +2651,11 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
             self.createLayers()
         rho = np.zeros_like(z, dtype=np.complex128)
         for uc in self.layer_ucs:
+            selection = getattr(self, '_sublattice_selection', None)
+            if selection is not None:
+                uc = _select_cell(uc, selection)
+                if uc is None:
+                    continue
             rho += uc.zDensity_G(z, h, k)
         return rho
 
@@ -2645,7 +2669,12 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
         """
         if np.any(self._basis_created != self.basis) or self._repeat_state_changed():
             self.createLayers()
-        return combine_profiles(*(uc.optical_profile() for uc in self.layer_ucs))
+        selection = getattr(self, '_sublattice_selection', None)
+        cells = self.layer_ucs
+        if selection is not None:
+            cells = [_select_cell(cell, selection, keep_geometry=True)
+                     for cell in cells]
+        return combine_profiles(*(uc.optical_profile() for uc in cells))
 
     def addFitParameter(self, indexarray, limits=(-np.inf, np.inf), **kwarg):
         """to assign multiple unitcells with the same fitparameter, provide list of
@@ -2656,7 +2685,8 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
                 raise ValueError("A fixed film endpoint cannot be fitted as a width")
             return super().addFitParameter(indexarray, limits, **kwarg)
 
-        return self.unitcell.addFitParameter(indexarray, limits, **kwarg)
+        source = getattr(self, '_sublattice_selection', self.unitcell)
+        return source.addFitParameter(indexarray, limits, **kwarg)
 
     def addRelParameter(self, indexarray, factors, limits=(-np.inf, np.inf), **kwarg):
         """to assign multiple unitcells with the same fitparameter, provide list of
@@ -2666,7 +2696,8 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
             if self.endpoint_layers is not None:
                 raise ValueError("A fixed film endpoint cannot be fitted as a width")
             return super().addRelParameter(indexarray, factors, limits, **kwarg)
-        return self.unitcell.addRelParameter(indexarray, factors, limits, **kwarg)
+        source = getattr(self, '_sublattice_selection', self.unitcell)
+        return source.addRelParameter(indexarray, factors, limits, **kwarg)
 
     def getStartParamAndLimits(self, force_recalculate=False):
         # if self.basis_0 is None:
@@ -2747,8 +2778,9 @@ class Film(_LayerStackingMixin, LinearFitFunctions):
 
     def __getitem__(self, uc_name_or_index):
         if isinstance(uc_name_or_index, str):
-            if uc_name_or_index.lower() in ["uc", "unitcell", self.uc_top.name]:
-                return self.unitcell
+            if uc_name_or_index.lower() in [
+                    "uc", "unitcell", self.unitcell.name.lower()]:
+                return getattr(self, '_sublattice_selection', self.unitcell)
             else:
                 raise KeyError(
                     f"No unit cell {uc_name_or_index} in EpitaxyInterface {self.name}"
@@ -3094,6 +3126,9 @@ class RoughSurface(_LayerStackingMixin, LinearFitFunctions):
 
     def set_ucs(self, unitcell, **kwargs):
         """Set a legacy source cell or explicit termination-cell mapping."""
+        if isinstance(unitcell, Sublattice):
+            self._sublattice_selection = unitcell
+            unitcell = unitcell.parent
         # Replacing the cells invalidates any existing binding to a Film.
         # `_bind_underlying_component` returns early when it is already bound
         # to the same Film, so without this a re-stack would keep the layer

@@ -11,7 +11,9 @@ import numpy as np
 from ._CTRslabs import _slab_rtol, slab_skipping
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
 from ._CTRfit_cache import _array_key, _fingerprint
-from .CTRfilm import EpitaxyInterface, Film, RoughSurface, _FrozenMaterial
+from .CTRfilm import (
+    EpitaxyInterface, Film, RoughSurface, SublatticeFilm, _FrozenMaterial,
+)
 from .CTRoptics import (
     HC_KEV_ANGSTROM,
     _effective_indices,
@@ -1086,7 +1088,7 @@ class DWBAState:
             if not isinstance(
                 component,
                 UnitCell | Film | EpitaxyInterface | RoughSurface | WaterModel
-                | _FrozenMaterial,
+                | _FrozenMaterial | SublatticeFilm,
             ):
                 raise NotImplementedError(
                     f"Unsupported DWBA component {type(component).__name__}."
@@ -1199,7 +1201,10 @@ class DWBAState:
 
     def _live_records(self, *, already_stacked=False):
         if self._crystal._has_height_boundary():
-            average = self._crystal._surface_state_plan()._average()
+            plan = self._crystal._surface_state_plan()
+            average = (plan._average(optical=True)
+                       if getattr(plan, '_parallel_material', False)
+                       else plan._average())
             return self._surface_records(average.dwba._live_records())
         self._require_available()
         if not already_stacked and (self._crystal.enable_uc_stacking
@@ -2609,12 +2614,16 @@ class DWBAState:
                 )
             basis = np.asarray(basis, dtype=np.float64)
             factors = np.asarray(factors, dtype=np.float64)
+            labels = cell._selected_crystallinity_labels()
+            if getattr(cell, '_sublattice_optical_geometry', False):
+                keep = basis[:, 6] != 0.
+                basis, factors, labels = basis[keep], factors[keep], labels[keep]
             atom_offset = sum(len(value) for value in atom_basis)
             atom_basis.append(basis)
             atom_records.append(
                 np.full(len(basis), global_record_index, dtype=np.int64)
             )
-            atom_layers.append(cell._selected_crystallinity_labels())
+            atom_layers.append(labels)
             form_factors.append(factors)
             atom_indices = np.arange(len(basis), dtype=np.int64) + atom_offset
             domain_matrices, domain_occupancies = _coherent_domain_arrays(
