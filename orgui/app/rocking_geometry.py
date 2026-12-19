@@ -84,23 +84,38 @@ def rocking_geometry_prepare_bytes(roi_count, detector_shape, *, repair=False):
     return max(prepare, reorder, coverage) + iterator_bytes
 
 
-def _center_bounds(xy, size_xy, limits_xy):
-    """Return clipped (x, y) starts and stops using the rocking ROI tie rule."""
+def pixel_edge(index):
+    """Return the pyFAI coordinate of the edge before pixel index ``index``."""
+    return index - 0.5
+
+
+def _center_bounds(xy, size_xy, limits_xy, *, historical=False):
+    """Return clipped half-open slices for pixel-centred detector coordinates.
+
+    A single pixel uses the nearest index (ties to even). Preserve the
+    original placement of larger windows and of all historical extractions.
+    """
     centers = np.clip(xy, 0, limits_xy)
     half = size_xy // 2
     starts = np.rint(centers - half)
     stops = np.rint(centers + half)
     odd = (size_xy % 2) != 0
-    lower_half = (centers % 1) < 0.5
-    starts -= odd & ~lower_half
-    stops += odd & lower_half
+    extend_left = centers >= pixel_edge(np.floor(centers) + 1)
+    if not historical:
+        # For one pixel both rounded bounds already equal the nearest index.
+        # Keep the last available pixel if rounding reaches the detector stop.
+        extend_left = extend_left & ((size_xy != 1) | (starts == limits_xy))
+    starts -= odd & extend_left
+    stops += odd & ~extend_left
     return np.clip(starts, 0, limits_xy), np.clip(stops, 0, limits_xy)
 
 
 def rebuild_rocking_bounds(center, clipped_size, limit):
     """Infer half-open pixel bounds for a historical centered rocking ROI.
 
-    Apply the extraction rounding rule to all possible nominal pixel sizes.
+    Apply the historical extraction rule to all possible nominal pixel sizes.
+    A one-pixel slice must describe the counts originally read, even when
+    the predicted centre lies outside that pixel's physical edges.
     Return (start, stop, ambiguous). Edges are NaN without a unique solution.
     Only multiple distinct candidate intervals set the ambiguity flag.
     """
@@ -118,11 +133,13 @@ def rebuild_rocking_bounds(center, clipped_size, limit):
         high = np.full(center.shape, count, dtype=np.intp)
         while np.any(low < high):
             mid = (low + high) // 2
-            left, right = _center_bounds(center, first + 4 * mid, limit)
+            left, right = _center_bounds(
+                center, first + 4 * mid, limit, historical=True
+            )
             smaller = (right - left < size) & (low < high)
             high = np.where(smaller, high, mid)
             low = np.where(smaller, mid + 1, low)
-        left, right = _center_bounds(center, first + 4 * low, limit)
+        left, right = _center_bounds(center, first + 4 * low, limit, historical=True)
         match = valid & (low < count) & (right - left == size)
         ambiguous |= match & np.isfinite(start) & (start != left)
         start = np.where(match, left, start)

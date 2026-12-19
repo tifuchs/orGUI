@@ -577,6 +577,41 @@ def test_the_acceptance_reads_the_row_from_y_and_the_column_from_x():
     np.testing.assert_allclose(acceptance, vsize * detector.PER_ROW, rtol=1e-12)
 
 
+def test_one_pixel_rocking_acceptance_uses_the_extracted_row():
+    """Automatic one-row ROIs straddling a pixel edge sample adjacent rows."""
+    from orgui.app.rocking_geometry import prepare_rocking_rectangles
+
+    class Detector(_RowOnlyDetector):
+        def surfaceAnglesPoint(self, row, column, alpha_i, gamma_arm, delta_arm):
+            """Use nonlinear elevation so the width identifies the sampled row."""
+            return np.square(row) * 1e-6, np.zeros_like(row)
+
+    detector = Detector()
+    x = np.full(2, 20.0)
+    y = np.array([10.3, 10.7])
+    bounds = prepare_rocking_rectangles(
+        np.column_stack((x, y)), [0, 0], detector.detector.shape,
+        (4, 6), (0, 0, 0, 0), auto_size_xy=(False, True),
+    )[0]
+    np.testing.assert_array_equal(bounds[:, 1], [[10, 11], [11, 12]])
+    edges = dict(roi_x_start=bounds[:, 0, 0], roi_x_stop=bounds[:, 0, 1],
+                 roi_y_start=bounds[:, 1, 0], roi_y_stop=bounds[:, 1, 1])
+    counters = dict(x=x, hsize=np.full(2, 4), vsize=np.ones(2), alpha_pk=np.zeros(2))
+    args = (_stub(), detector, counters, x, y)
+    actual, applied = RockingPeakIntegrator._rocking_acceptance(*args, geometry=edges)
+    assert applied
+    np.testing.assert_allclose(actual, [20e-6, 22e-6])
+
+    # Neither saved nor inferred historical bounds may move existing counts.
+    edges.update(roi_y_start=np.full(2, 10), roi_y_stop=np.full(2, 11))
+    for geometry in (edges, None):
+        actual, applied = RockingPeakIntegrator._rocking_acceptance(
+            *args, geometry=geometry,
+        )
+        assert not applied
+        np.testing.assert_allclose(actual, [20e-6, np.nan])
+
+
 def test_a_missing_detector_leaves_the_acceptance_out_rather_than_failing():
     """A scan storing no detector geometry must not lose the integration."""
     cnters = {"vsize": np.array([40.0]), "alpha_pk": np.zeros(1)}

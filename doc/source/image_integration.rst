@@ -461,7 +461,20 @@ so replacing the editable configuration preserves the calibration used for
 reduction. The value of ``reduction/@detector_acceptance_method`` is
 ``constant_surface_azimuth_aperture_edges``. The rocking Lorentz and rod
 factors use the z-axis model.
-For older files without saved edges, orGUI uses the centered-ROI rounding
+
+Detector coordinates are in pixels, with integer values at pixel centres.
+A slice ``[start, stop)`` spans the physical edges ``start - 0.5`` and
+``stop - 0.5``. A one-pixel ROI dimension selects the nearest row or column,
+with exact ties rounded to the even index when both pixels are available.
+
+Earlier extractions could select row 10 for a centre at ``y = 10.7``.
+That row ends at 10.5, so the acceptance check rejects the point and
+leaves ``F2_hkl`` and ``F2_hkl_errors`` undefined. The same issue can occur
+along x. **Re-extract affected curves from the original detector images**
+and repeat the rocking integration. Repeating the reduction alone or
+editing the saved bounds cannot recover counts from the adjacent pixel.
+
+For older files without saved edges, orGUI uses the historical ROI rounding
 convention when the stored position, clipped size and detector dimensions
 identify a unique interval. Ambiguous intervals produce an invalid width.
 The reduction records the source of its bounds and detector-arm positions.

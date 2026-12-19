@@ -38,6 +38,7 @@ Other user-visible changes:
 
 - Stationary structure factors and flux reflectivity use the physical glancing angles for tilted surfaces. Detector NaNs are excluded from measured pixel counts, and strip-scaled reference backgrounds propagate their own counting uncertainties.
 - Rocking reductions use the extraction's detector calibration and all four clipped ROI edges for the CTR acceptance. Incomplete motor windows and invalid widths are flagged per point. Full fixed-pixel curves can be reopened and integrated by pixel ROI index.
+- One-pixel ROI widths and heights now select the nearest detector column or row. Previously, a fractional centre above 0.5 could select the preceding pixel and leave rocking ``F2_hkl`` and its error undefined. Re-extract affected curves from the detector images before reducing them.
 - Rocking reductions flag windows spanning a motor reversal or a missing motor position. Window normalization summaries report the frame divisors actually used. Fixed-pixel flux reflectivity uses the external detector ray.
 - ROI subtraction marks the signal and its error as missing when requested background strips contain no usable pixels. Moving-arm pixel polarization uses the extracted ROI bounds. An undefined polarization correction leaves the measured photon yield available.
 - Calibrated stationary reflectivity plots for schema-3 files recover the photon yield using the geometry factors applied by the historical writer.

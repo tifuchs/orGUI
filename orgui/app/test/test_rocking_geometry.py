@@ -47,6 +47,18 @@ def test_segmented_auto_sizes_preserve_projection_and_clip_strips(auto):
         )
 
 
+def test_single_pixels_use_nearest_index_and_keep_detector_edge_ties():
+    """Round ties to even on both axes, staying on the detector at its edge."""
+    rectangles = prepare_rocking_rectangles(
+        [[2.3, 2.7], [2.7, 2.3], [2.5, 3.5], [5.5, 4.5]],
+        [0, 0, 0, 0], (5, 6), (1, 1), (0, 0, 0, 0),
+    )
+    np.testing.assert_array_equal(
+        rectangles[0, :, :, 0], [[2, 3], [3, 2], [2, 4], [5, 4]],
+    )
+    np.testing.assert_array_equal(rectangles[0, :, :, 1] - rectangles[0, :, :, 0], 1)
+
+
 def test_dense_half_pixel_rounding_and_empty_geometry():
     result = prepare_rocking_rectangles(
         [[2.5, 1.5], [3.51, 2.49]], [0, 0], (5, 7), (3, 2), (0, 0, 0, 0)

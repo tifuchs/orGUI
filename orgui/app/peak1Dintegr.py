@@ -57,7 +57,7 @@ import traceback
 
 from . import qutils
 from .scan_integration import BatchOptions, IntegrationCancelled
-from .rocking_geometry import nearest_peak_frames, rebuild_rocking_bounds
+from .rocking_geometry import nearest_peak_frames, pixel_edge, rebuild_rocking_bounds
 from .rocking_tiles import (
     _BandAxis, _FrameRuns, _RowDataset, _RowGroup, _covered_curve_tiles, _read_roi_tile,
     _reduction_selections, _store_reduced_tile,
@@ -2337,16 +2337,17 @@ class RockingPeakIntegrator(qt.QMainWindow):
             else:
                 # Early files stored whole coordinate stacks per ROI.
                 return acceptance, False
+            lower, upper = pixel_edge(start), pixel_edge(stop)
             valid &= (
                 np.isfinite(start) & np.isfinite(stop)
                 & (0 <= start) & (start < stop) & (stop <= limit)
                 & (np.floor(start) == start) & (np.floor(stop) == stop)
-                & (center >= start - 0.5) & (center <= stop - 0.5)
+                & (center >= lower) & (center <= upper)
             )
             if axis == "y":
-                row_edges = (start - 0.5, stop - 0.5)
+                row_edges = (lower, upper)
             else:
-                column_edges = (start - 0.5, stop - 0.5)
+                column_edges = (lower, upper)
         if "alpha_pk" in cnters:
             alpha_pk = np.deg2rad(cnters["alpha_pk"][()])
         elif "alpha_at_peak_deg" in cnters:
