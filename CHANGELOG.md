@@ -7,6 +7,12 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Finite Skellam and Poisson surfaces now check the full native reference-slab
+  thickness before applying a reconstructed termination. Collapsed labels in
+  older surface files could otherwise remove more material than survives near
+  exhaustion, causing negative optical film density and failures in XRR and
+  optical-overlayer calculations.
+
 - Use `Film(..., endpoint_layers=40)` to keep a film's terminal layer fixed
   while refining interface width and skew. `preview_fixed_terminations()`
   and `with_fixed_terminations()` convert a selected crystal snapshot.

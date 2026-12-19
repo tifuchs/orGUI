@@ -555,13 +555,20 @@ class _SurfaceStatePlan:
                                0., 0., ("growth", index))
 
     def _termination_records(self, height):
+        if self.exposure_policy != "native_or_unreconstructed":
+            return
         surface = self.surface
         film_population = _motif_population(self.top_film.unitcell)
-        depth = max(len(c.crystallinity_layers)
-                    for c in surface.termination_cells.values())
-        if (self.exposure_policy == "native_or_unreconstructed"
-                and self._complete_motif(height, depth)):
-            geometry = surface._layer_domain_geometry(height-1)
+        geometry = surface._layer_domain_geometry(height-1)
+        # A termination replaces this entire native reference slab. Its
+        # selector/order labels can collapse many physical planes into one,
+        # particularly in older reconstructed surface files. Count the slab's
+        # c-axis repeats in Angstrom, then convert to parent structural layers;
+        # _bind_underlying_component already validates the integer repeat ratio.
+        repeats = int(np.rint(geometry.reference_uc.a[2]
+                              / self.top_film.unitcell.a[2]))
+        depth = repeats * len(self.top_film.layer_cycle.layers)
+        if self._complete_motif(height, depth):
             for role, cell, matrix, weight in (
                 ("termination", geometry.surface_uc, geometry.surface_matrix,
                  surface._termination_domain_occupancy[geometry.layer_id]),

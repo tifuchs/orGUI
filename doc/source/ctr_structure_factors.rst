@@ -2143,7 +2143,11 @@ inventory. Positive states continue the top Film's native structural cycle.
 ``exposure_policy="native_or_unreconstructed"`` applies the original surface
 motif only while its complete depth fits in fully occupied surviving top-owner
 material with native Film geometry and chemistry, including equivalent material
-inside an interface component. No probability cutoff makes a partial population
+inside an interface component. This depth is the selected reference slab's
+repeat count multiplied by the number of parent structural layers per cell.
+It is independent of collapsed termination-selector or crystallinity labels,
+which can describe a multilayer slab using a single identifier. No probability
+cutoff makes a partial population
 full. Thinner states expose the unchanged surviving material, with no ghost
 termination at exhaustion. ``"preserve"`` exposes unchanged material in every
 state. This
