@@ -46,7 +46,7 @@ from dataclasses import dataclass
 
 from .CTRutil import (
     ParameterType, Parameter, _file_sha256, _model_number, _parameter_sort_key,
-    next_skip_comment,
+    _portable_source, next_skip_comment,
 )
 
 from .CTRuc import WaterModel, UnitCell
@@ -2956,7 +2956,9 @@ class SXRDCrystal(_IncCrystal):
                         group.attrs["model_version"] = version
                     group.attrs["sha256"] = digest
                     if getattr(self, "source", None):
-                        group.attrs["source"] = json.dumps(self.source)
+                        # Relative to the companion: portable across drives.
+                        group.attrs["source"] = json.dumps(
+                            _portable_source(self.source, path.parent))
                     group.create_dataset(
                         "parameters", data=payload, dtype=h5py.string_dtype("utf-8")
                     )
@@ -3018,7 +3020,9 @@ class SXRDCrystal(_IncCrystal):
         """Read a model or basename and optionally restore its wrapper and fit.
 
         The crystal's ``source`` records the text path and SHA-256 digests of
-        the input files read. A subsequent fit companion records this source.
+        the input files read. A subsequent fit companion records this source
+        with the path relative to the companion (file name and digests only
+        when no relative path exists).
         """
         return SXRDCrystal._model_from_file(
             filename, forward_model=forward_model, fit_settings=fit_settings

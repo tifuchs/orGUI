@@ -11,6 +11,11 @@ Other user-visible changes:
   policies, forward calculations and resolution settings alongside the crystal.
   Unevaluated unit-cell and optical-layer parameters now reload without warnings.
 
+- Fit companions store model sources and CTR data files relative to the
+  companion, so projects stay valid when moved to another drive or mount point.
+  Without a relative path only the file name and SHA-256 are kept, with a warning.
+  Older absolute paths are still read, and a missing data file only warns.
+
 - XRR and DWBA now center optical slabs on atomic planes inside stacking
   intervals and conserve their integrated dispersion and absorption when
   slab widths change. This corrects film thickness and interface offsets

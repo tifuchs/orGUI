@@ -14,6 +14,20 @@ The crystal's `source` captures the loaded files' hashes for derived fits.
 `test_CTRoptimizer_io.py` covers the start model, DWBA predictions and
 chi-square, optical-only fits, mixed resolution and source provenance.
 
+### Paths in the companion (2026-12-21)
+
+Companions never store absolute paths, so a project on a portable drive stays valid when its drive letter or
+mount point changes. The crystal `source` (attribute `source` of `ctr_model_fit`) and the optimizer data
+references (`ctr_optimizer/settings` → `data[i]`) store `path` relative to the companion's directory (POSIX
+separators) plus `name` and `sha256`. If no relative path exists (another Windows drive) only `name` and the
+digests are written and a `UserWarning` is issued (`CTRutil._portable_path` / `_portable_source`).
+`CTROptimizer.fromFile` resolves `path` against the companion. A missing file only warns, and a record without a
+path keeps its name and hash for the next save. Legacy companions with absolute paths are still read; they are
+rewritten as relative paths only when saved again. In memory, `crystal.source["path"]` and the rods' data
+sources stay absolute. Tests: `test_companion_paths_are_relative_and_survive_a_move`,
+`test_missing_or_legacy_absolute_data_path_does_not_fail` and `test_cross_drive_reference_keeps_name_and_hash_only`
+in `test_CTRoptimizer_io.py`.
+
 ## Original report
 
 Found with orGUI `1.5.1.dev495+ga547267dd` (installed), checked against the source at `b43fae2` (`1.5.1.dev496`).

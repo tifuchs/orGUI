@@ -46,7 +46,7 @@ from .. import util
 from .CTRcalc import SXRDCrystal
 from .CTRincoherent import IncoherentModel
 from .CTRopticalfit import OpticalProfileModel
-from .CTRutil import _file_sha256
+from .CTRutil import _file_sha256, _portable_path
 from ._CTRdomains import _json_default
 from ._CTRfit_cache import _kinematic_rod_batch
 from . import CTRplotutil, CTRresolution
@@ -289,11 +289,14 @@ class CTROptimizer:
             record = {"measurements": _rod_digest(rod)}
             origin = getattr(rod, "_data_source", None) or source
             if origin is not None:
-                try:
-                    relative = os.path.relpath(origin[0], path.parent)
-                except ValueError:  # Different Windows drives have no relative path.
-                    relative = origin[0]
-                record["path"] = Path(relative).as_posix()
+                # Never an absolute path: relative to the companion, or only
+                # the file name and hash when none exists (another drive).
+                name = origin[2] if len(origin) > 2 else os.path.basename(origin[0])
+                relative = (_portable_path(origin[0], path.parent, "CTR data file")
+                            if origin[0] is not None else None)
+                if relative is not None:
+                    record["path"] = relative
+                record["name"] = name
                 record["sha256"] = origin[1]
             if rod.ctr_id in policies:
                 record["scale_policy"] = policies[rod.ctr_id]
@@ -358,15 +361,23 @@ class CTROptimizer:
             raise ValueError("CTR count differs from the saved fit")
         for rod, record in zip(opt.CTRs, settings["data"], strict=True):
             source = getattr(rod, "_data_source", None)
+            label = record.get("path", record.get("name", rod.ctr_id))
             if source and "sha256" in record and source[1] != record["sha256"]:
-                raise ValueError(f"CTR data file hash mismatch for {record['path']}")
+                raise ValueError(f"CTR data file hash mismatch for {label}")
             if _rod_digest(rod) != record["measurements"]:
                 raise ValueError(f"CTR measurements differ for {rod.ctr_id}")
             if source is None and "path" in record:
                 # Carry provenance through a second save without opening a
-                # file named by the companion.
+                # file named by the companion. Relative paths resolve against
+                # the companion; legacy absolute paths are read unchanged.
                 origin = Path(filename).parent / record["path"]
+                if not origin.is_file():
+                    warnings.warn(f"Recorded CTR data file {label} not found "
+                                  f"next to {Path(filename).name}; provenance "
+                                  "keeps its name and SHA-256", UserWarning)
                 rod._data_source = (os.path.abspath(origin), record["sha256"])
+            elif source is None and "sha256" in record:
+                rod._data_source = (None, record["sha256"], record.get("name"))
             if "scale_policy" in record:
                 policies[rod.ctr_id] = record["scale_policy"]
             if "grid" in record:

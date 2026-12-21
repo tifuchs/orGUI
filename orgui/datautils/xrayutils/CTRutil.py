@@ -66,6 +66,40 @@ def _file_sha256(path, before):
     return digest.hexdigest()
 
 
+def _portable_path(path, base_dir, what="Input file"):
+    """Return ``path`` relative to ``base_dir`` in POSIX form for a fit companion.
+
+    Companions must stay valid when a project moves to another drive letter or
+    mount point, so absolute paths are never stored. Without a relative path
+    (another Windows drive) this warns and returns None; callers then keep
+    only the file name and its SHA-256.
+    """
+    try:
+        relative = os.path.relpath(os.path.abspath(path), os.path.abspath(base_dir))
+    except ValueError:
+        warnings.warn(
+            f"{what} {os.path.basename(path)!r} is not on the drive of "
+            f"{os.path.abspath(base_dir)!r}; the fit companion stores only its "
+            "file name and SHA-256",
+            UserWarning,
+            stacklevel=3,
+        )
+        return None
+    return relative.replace(os.sep, "/")
+
+
+def _portable_source(source, base_dir):
+    """Copy a crystal ``source`` record with its path relative to ``base_dir``."""
+    record = dict(source)
+    path = record.pop("path", None)
+    if path:
+        record["name"] = os.path.basename(path)
+        relative = _portable_path(path, base_dir, "Source model")
+        if relative is not None:
+            record["path"] = relative
+    return record
+
+
 def _model_number(value, digits):
     """Keep legacy display precision whenever it preserves the numeric value."""
     short = f"{value:.{digits}f}"

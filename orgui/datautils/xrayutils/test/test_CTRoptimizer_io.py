@@ -1,6 +1,8 @@
 """Crystal and optimizer fit companions for optical reflectivity."""
 
 import hashlib
+import os
+import shutil
 import json
 import warnings
 
@@ -193,7 +195,8 @@ def test_derived_companion_remembers_input_at_load(tmp_path):
     path = tmp_path / "parent.xtal"
     crystal.toFile(path, fit_settings=True)
     expected = {
-        "path": str(path.resolve()),
+        "path": "parent.xtal",
+        "name": "parent.xtal",
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "companion_sha256": hashlib.sha256(
             path.with_suffix(".h5").read_bytes()
@@ -206,3 +209,135 @@ def test_derived_companion_remembers_input_at_load(tmp_path):
     loaded.toFile(tmp_path / "derived.xtal", fit_settings=True)
     with h5py.File(tmp_path / "derived.h5") as h5:
         assert json.loads(h5["ctr_model_fit"].attrs["source"]) == expected
+
+
+def _saved_fit(root):
+    """A DWBA cap fit with its data in root/data and its companion in root/fits."""
+    crystal, _ = _cap_model()
+    rod = _ctr(crystal, records=False)
+    (root / "data").mkdir(parents=True)
+    data = root / "data" / "specular.dat"
+    np.savetxt(data, np.column_stack((rod.harr, rod.karr, rod.l, rod.sfI, rod.err)),
+               header="orgui_ctr_schema: 2\ncolumns: H K L R err\n"
+                      "quantity: reflectivity\ns_fraction: 1\noutgoing: s")
+    (root / "fits").mkdir()
+    crystal.toFile(root / "fits" / "parent.xtal", fit_settings=True)
+    parent = SXRDCrystal.fromFile(root / "fits" / "parent")   # records a source
+
+    def read(base=root):
+        return CTRplotutil.CTRCollection.fromCTRFile(
+            base / "data" / "specular.dat", scan_geometry=rod.scan_geometry
+        )
+
+    opt = CTROptimizer(parent, read(), scale_policy={"R": "scaled"})
+    opt.set_dwba(True)
+    opt.add_linear_constraint(
+        "nonpenetration", {"cap offset": 1.0, "cap roughness": -2.5}, lower=0.0
+    )
+    opt.prepareFit()
+    opt.set_parameters([2.7, 0.6])
+    opt.toFile(root / "fits" / "result.xpr")
+    return opt, read
+
+
+def _companion_text(h5file):
+    """All attributes and string datasets of a companion, for path checks."""
+    out = []
+    with h5py.File(h5file) as h5:
+        def visit(name, obj):
+            out.extend(str(v) for v in obj.attrs.values())
+            if isinstance(obj, h5py.Dataset) and obj.dtype.kind in "OS":
+                out.append(obj.asstr()[()])
+        h5.visititems(visit)
+    return "\n".join(out)
+
+
+def test_companion_paths_are_relative_and_survive_a_move(tmp_path):
+    """Moving the project folder keeps data and source references valid."""
+    old = tmp_path / "drive_a" / "project"
+    opt, read = _saved_fit(old)
+    chi2 = opt.weighted_residues2().sum()
+    text = _companion_text(old / "fits" / "result.h5")
+    assert str(tmp_path) not in text
+    assert str(tmp_path).replace(os.sep, "/") not in text
+    with h5py.File(old / "fits" / "result.h5") as h5:
+        record = json.loads(h5["ctr_optimizer/settings"].asstr()[()])["data"][0]
+        source = json.loads(h5["ctr_model_fit"].attrs["source"])
+    assert record["path"] == "../data/specular.dat"
+    assert record["name"] == "specular.dat"
+    assert source["path"] == "parent.xtal" and source["name"] == "parent.xtal"
+
+    new = tmp_path / "drive_b" / "moved"
+    shutil.copytree(old, new)
+    shutil.rmtree(old)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        loaded = CTROptimizer.fromFile(new / "fits" / "result", read(new))
+    assert_allclose(loaded.weighted_residues2().sum(), chi2, rtol=1e-12)
+    assert loaded.get_inequalconstraints() is not None
+    # In-memory data: provenance resolves relative to the moved companion.
+    plain = CTRplotutil.CTRCollection.fromANAROD(
+        np.column_stack([read(new)[0].harr, read(new)[0].karr, read(new)[0].l,
+                         read(new)[0].sfI, read(new)[0].err]),
+        reduction=read(new)[0].reduction, scan_geometry=read(new)[0].scan_geometry,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        again = CTROptimizer.fromFile(new / "fits" / "result", plain)
+    again.toFile(new / "fits" / "second.xpr")
+    with h5py.File(new / "fits" / "second.h5") as h5:
+        record = json.loads(h5["ctr_optimizer/settings"].asstr()[()])["data"][0]
+    assert record["path"] == "../data/specular.dat"
+    assert str(tmp_path) not in _companion_text(new / "fits" / "second.h5")
+
+
+def test_missing_or_legacy_absolute_data_path_does_not_fail(tmp_path):
+    """Read legacy absolute records and warn, not fail, for a missing file."""
+    root = tmp_path / "p"
+    opt, read = _saved_fit(root)
+    table = read()[0]
+    plain = CTRplotutil.CTRCollection.fromANAROD(
+        np.column_stack([table.harr, table.karr, table.l, table.sfI, table.err]),
+        reduction=table.reduction, scan_geometry=table.scan_geometry,
+    )
+    companion = root / "fits" / "result.h5"
+    with h5py.File(companion, "a") as h5:
+        settings = json.loads(h5["ctr_optimizer/settings"].asstr()[()])
+        settings["data"][0]["path"] = (root / "data" / "specular.dat").as_posix()
+        del h5["ctr_optimizer/settings"]
+        h5["ctr_optimizer"].create_dataset(
+            "settings", data=json.dumps(settings), dtype=h5py.string_dtype("utf-8"))
+    loaded = CTROptimizer.fromFile(root / "fits" / "result", plain)   # legacy: read
+    loaded.toFile(root / "fits" / "resaved.xpr")                       # rewritten
+    with h5py.File(root / "fits" / "resaved.h5") as h5:
+        record = json.loads(h5["ctr_optimizer/settings"].asstr()[()])["data"][0]
+    assert record["path"] == "../data/specular.dat"
+    (root / "data" / "specular.dat").unlink()
+    with pytest.warns(UserWarning, match="not found"):
+        CTROptimizer.fromFile(root / "fits" / "resaved", plain)
+
+
+def test_cross_drive_reference_keeps_name_and_hash_only(tmp_path, monkeypatch):
+    """Without a relative path no absolute path is written; a warning is given."""
+    root = tmp_path / "x"
+    from .. import CTRutil
+
+    def no_relpath(path, start=None):
+        raise ValueError("path is on mount 'D:', start on mount 'C:'")
+
+    with monkeypatch.context() as m:
+        m.setattr(CTRutil.os.path, "relpath", no_relpath)
+        with pytest.warns(UserWarning, match="drive"):
+            opt, read = _saved_fit(root)
+    companion = root / "fits" / "result.h5"
+    with h5py.File(companion) as h5:
+        record = json.loads(h5["ctr_optimizer/settings"].asstr()[()])["data"][0]
+        source = json.loads(h5["ctr_model_fit"].attrs["source"])
+    assert "path" not in record and record["name"] == "specular.dat"
+    assert record["sha256"] == hashlib.sha256(
+        (root / "data" / "specular.dat").read_bytes()).hexdigest()
+    assert "path" not in source and source["name"] == "parent.xtal"
+    assert str(tmp_path) not in _companion_text(companion)
+    loaded = CTROptimizer.fromFile(root / "fits" / "result", read())
+    assert_allclose(loaded.weighted_residues2().sum(),
+                    opt.weighted_residues2().sum(), rtol=1e-12)
