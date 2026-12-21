@@ -470,10 +470,9 @@ class IncoherentModel(LinearFitFunctions, ABC):
         """Fill in local parameter values which were never set.
 
         ``addFitParameter`` records limits and a prior but leaves ``value``
-        at ``None`` until the first ``setParameters`` call. Serializing that
-        state would store a parameter with no value, and restoring it raises
-        while rebuilding the basis. Reading the current values out of the
-        basis keeps the local subtree the single source for them.
+        at ``None`` until the first ``setParameters`` call. Reading the current
+        values out of the basis keeps the local subtree self-contained even
+        for readers that require every saved value to be set.
         """
         records = LinearFitFunctions.parameter_list(self)
         if not records or all(

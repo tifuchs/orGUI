@@ -56,6 +56,7 @@ from .element_data import cov_radii_array, rgb_array
 from .CTRutil import (
     _model_number,
     _parameter_sort_key,
+    _unset_basis_entries,
     special_elementcolors,
     special_onset as _special_onset,
     ParameterType,
@@ -1240,7 +1241,8 @@ class UnitCell(Lattice, DomainParticipant):
             )
 
     def updateFromParameters(self):
-        """Update basis from the values stored in the Parameters"""
+        """Apply stored values, keeping unevaluated targets at their current basis."""
+        unset = _unset_basis_entries(self.basis, self.parameters)
         lattice = self.parameters.get("lattice", ())
         if lattice:
             self._apply_lattice_parameters([p.value for p in lattice])
@@ -1252,24 +1254,18 @@ class UnitCell(Lattice, DomainParticipant):
         self.basis[:] = self.basis_0
         self.errors = np.full_like(self.basis, np.nan)
         for par in self.parameters["absolute"]:
-            if par.value is not None:
-                self.basis[par.indices] = par.value
-            else:
-                raise ValueError(
-                    f"Can not set basis values from parameters. Value of Parameter {par.name} is None."  # noqa: E501
-                )
+            if par.value is None:
+                continue
+            self.basis[par.indices] = par.value
             if par.error is not None:
                 self.errors[par.indices] = par.error
             else:
                 no_errors = True
         for par in self.parameters["relative"]:
-            if par.value is not None:
-                value = self._relative_internal_value(par, par.value)
-                self.basis[par.indices] += par.factors * value
-            else:
-                raise ValueError(
-                    f"Can not set basis values from parameters. Value of Parameter {par.name} is None."  # noqa: E501
-                )
+            if par.value is None:
+                continue
+            value = self._relative_internal_value(par, par.value)
+            self.basis[par.indices] += par.factors * value
             if par.error is not None:
                 self.errors[par.indices] = np.nan_to_num(
                     self.errors[par.indices], nan=0.0
@@ -1278,9 +1274,11 @@ class UnitCell(Lattice, DomainParticipant):
             else:
                 no_errors = True
 
+        for indices, values in unset:
+            self.basis[indices] = values
+            self.errors[indices] = np.nan
         self._basis_parvalues = np.copy(self.basis)
-        if not no_errors:
-            self._errors_parvalues = np.copy(self.errors)
+        self._errors_parvalues = None if unset or no_errors else self.errors.copy()
 
     @staticmethod
     def _relative_internal_value(parameter, value):

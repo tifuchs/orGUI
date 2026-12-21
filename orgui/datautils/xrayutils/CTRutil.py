@@ -28,6 +28,9 @@ __version__ = "1.3.0"
 __maintainer__ = "Timo Fuchs"
 __email__ = "tfuchs@cornell.edu"
 
+import hashlib
+import os
+
 import numpy as np
 import xraydb
 import warnings
@@ -47,6 +50,20 @@ from . import _xraydb_compat
 def _parameter_sort_key(key):
     ordinal, _, name = key.partition("_")
     return (0, int(ordinal), name) if ordinal.isdecimal() else (1, 0, key)
+
+
+def _file_sha256(path, before):
+    """Hash a local input, rejecting replacement or modification since read began."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    after = os.stat(path)
+    if (not os.path.samestat(before, after)
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != after.st_size):
+        raise ValueError(f"CTR input changed during load: {path}")
+    return digest.hexdigest()
 
 
 def _model_number(value, digits):
@@ -115,6 +132,15 @@ class Parameter:
         return d
 
 
+def _unset_basis_entries(basis, parameters):
+    """Keep the text snapshot for targets without an evaluated fit value."""
+    return [
+        (par.indices, basis[par.indices].copy())
+        for kind in ("absolute", "relative")
+        for par in parameters[kind] if par.value is None
+    ]
+
+
 class LinearFitFunctions(ABC):
     parameterOrder = ""
     parameterLookup = {}
@@ -170,28 +196,24 @@ class LinearFitFunctions(ABC):
         Absolute parameters replace their selected basis values. Relative
         parameters add ``factors * value`` to ``basis_0``. Stored parameter
         errors are propagated with the absolute value of their factors.
+        Unevaluated targets retain their current values and unknown errors.
         """
+        unset = _unset_basis_entries(self.basis, self.parameters)
         no_errors = False
         self.basis = np.copy(self.basis_0)
         self.errors = np.full_like(self.basis, np.nan)
         for par in self.parameters["absolute"]:
-            if par.value is not None:
-                self.basis[par.indices] = par.value
-            else:
-                raise ValueError(
-                    f"Can not set basis values from parameters. Value of Parameter {par.name} is None."  # noqa: E501
-                )
+            if par.value is None:
+                continue
+            self.basis[par.indices] = par.value
             if par.error is not None:
                 self.errors[par.indices] = par.error
             else:
                 no_errors = True
         for par in self.parameters["relative"]:
-            if par.value is not None:
-                self.basis[par.indices] += par.factors * par.value
-            else:
-                raise ValueError(
-                    f"Can not set basis values from parameters. Value of Parameter {par.name} is None."  # noqa: E501
-                )
+            if par.value is None:
+                continue
+            self.basis[par.indices] += par.factors * par.value
             if par.error is not None:
                 self.errors[par.indices] = np.nan_to_num(
                     self.errors[par.indices], nan=0.0
@@ -200,9 +222,11 @@ class LinearFitFunctions(ABC):
             else:
                 no_errors = True
 
+        for indices, values in unset:
+            self.basis[indices] = values
+            self.errors[indices] = np.nan
         self._basis_parvalues = np.copy(self.basis)
-        if not no_errors:
-            self._errors_parvalues = np.copy(self.errors)
+        self._errors_parvalues = None if unset or no_errors else self.errors.copy()
 
     def addFitParameter(self, indexarray, limits=(-np.inf, np.inf), **keyargs):
         par = indexarray

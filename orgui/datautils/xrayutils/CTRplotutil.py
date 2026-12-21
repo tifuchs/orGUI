@@ -42,6 +42,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Literal
 from .CTRcalc import SXRDCrystal
+from .CTRutil import _file_sha256
 from .. import util
 
 
@@ -1719,19 +1720,31 @@ class CTRCollection(list):
         if kwargs:
             unexpected = ", ".join(sorted(kwargs))
             raise TypeError(f"Unexpected CTR file option(s): {unexpected}")
+        before = os.stat(filename)
         table, reduction = _load_ctr_file(filename, reduction)
-        return CTRCollection.fromANAROD(
+        collection = CTRCollection.fromANAROD(
             table,
             reduction=reduction,
             scan_geometry=scan_geometry,
             name=name,
         )
+        collection._record_source(filename, before)
+        return collection
+
+    def _record_source(self, filename, before):
+        # Keep the association through filtering and merging collections.
+        source = (os.path.abspath(filename), _file_sha256(filename, before))
+        for rod in self:
+            rod._data_source = source
 
     @staticmethod
     def fromANAROD(filenameOrArray, RODexport=False, **kwargs):
         reduction = kwargs.pop("reduction", _DEFAULT_REDUCTION)
         scan_geometry = kwargs.pop("scan_geometry", None)
+        filename = None
         if not isinstance(filenameOrArray, np.ndarray):
+            filename = filenameOrArray
+            before = os.stat(filename)
             name = kwargs.get("name", os.path.basename(filenameOrArray))
             filenameOrArray = np.atleast_2d(
                 np.loadtxt(filenameOrArray, skiprows=1)
@@ -1772,7 +1785,10 @@ class CTRCollection(list):
                     )
                 )
 
-        return CTRCollection(CTRs, name=name)
+        collection = CTRCollection(CTRs, name=name)
+        if filename is not None:
+            collection._record_source(filename, before)
+        return collection
 
     def toNXdict(self):
         nxdict = {

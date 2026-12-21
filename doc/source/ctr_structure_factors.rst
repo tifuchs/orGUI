@@ -1599,10 +1599,45 @@ remaining after the preceding rows in insertion order.
 To reload a complete wrapped model, save it with ``model.toFile(path)`` and
 read it with ``SXRDCrystal.fromFile(path, forward_model=True)``.
 Use ``fit_settings=True`` on both calls to save and restore the fitted
-coordinates, limits and errors alongside the model. The optimizer owns
-its constraints. ``constraintsToDict()`` exports their names, dependencies
-and bounds. Pass that record to ``constraintsFromDict()`` when restoring the
-optimizer and supply any callable constraints by name via ``functions=``.
+coordinates, limits and errors alongside the model. An unevaluated parameter
+keeps the value in the text model and its uncertainty remains unknown.
+
+To resume a crystal fit, save the optimizer and supply the same measurements
+when loading it. For example, with a prepared optimizer and a CTR collection
+named ``rods``, use
+
+.. code-block:: python
+
+    from orgui.datautils.xrayutils.CTRopt import CTROptimizer
+
+    optimizer.toFile("fit.xpr")
+    restored = CTROptimizer.fromFile("fit", rods)
+    chi2 = restored.weighted_residues2().sum()
+
+A bare output name selects ``.xtal``. The ``.h5`` companion stores named
+constraints, scale policies, the DWBA switch, orientation and bulk attenuation,
+the optical-only ``calculation="xrr"`` selection and box or Gaussian resolution
+settings. Resolution widths and source grids remain in reference r.l.u.
+Linear constraints reload directly. Supply callable constraints by name with
+``functions={"constraint_name": function}``. The separate
+``constraintsToDict()`` and ``constraintsFromDict()`` methods remain available.
+Frozen profiles, optimizer subclasses, fit callbacks and custom resolution
+kernels cannot be saved this way.
+
+The companion references the measurements. Supply the original rod order,
+weights, reduction, scan geometry, measured angles and resolution labels.
+The loader checks the supplied measurements before preparing the fit.
+``CTRCollection.fromCTRFile`` and file-based ``fromANAROD`` record a SHA-256
+digest at import. The companion stores that digest and the data path relative
+to the companion (absolute across Windows drives). For externally
+imported arrays, ``data_file=`` on
+``optimizer.toFile`` records a file reference at save time.
+
+``SXRDCrystal.fromFile("fit")`` still loads the crystal and fit parameters
+alone. Its ``source`` records the absolute model path and hashes of the files
+read. A derived companion retains that input record. Saving only the model
+with ``fit_settings=True`` replaces any previous optimizer settings at that
+basename. Use ``optimizer.toFile`` to keep them.
 
 For a rod containing more than one acquisition mode, assign one resolution
 label per observation before constructing the optimizer. Set the resolution

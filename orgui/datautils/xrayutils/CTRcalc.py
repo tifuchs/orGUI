@@ -45,7 +45,8 @@ from dataclasses import dataclass
 # random.seed(45)
 
 from .CTRutil import (
-    ParameterType, Parameter, _model_number, _parameter_sort_key, next_skip_comment,
+    ParameterType, Parameter, _file_sha256, _model_number, _parameter_sort_key,
+    next_skip_comment,
 )
 
 from .CTRuc import WaterModel, UnitCell
@@ -688,26 +689,27 @@ class SXRDCrystal(_IncCrystal):
                 self._check_inc_coordinate(parameter.value, parameter.limits)
                 fractions[parameter.indices[0]] = parameter.value
             self._set_inc_fractions(fractions)
+        unset = [(p.indices, self.weights[p.indices].copy())
+                 for p in self.parameters["weight"] if p.value is None]
         self.weights = np.copy(self.weights_0)
         self.werrors = np.full_like(self.weights, np.nan)
         no_errors = False
         for par in self.parameters["weight"]:
-            if par.value is not None:
-                self.weights[par.indices] += par.factors * par.value
-                self.werrors[par.indices] = np.nan_to_num(
-                    self.werrors[par.indices], nan=0.0
-                )
-            else:
-                raise ValueError(
-                    f"Can not set weight values from parameters. Value of Parameter {par.name} is None."  # noqa: E501
-                )
+            if par.value is None:
+                continue
+            self.weights[par.indices] += par.factors * par.value
+            self.werrors[par.indices] = np.nan_to_num(
+                self.werrors[par.indices], nan=0.0
+            )
             if par.error is not None:
                 self.werrors[par.indices] += par.factors * par.error
             else:
                 no_errors = True
+        for indices, values in unset:
+            self.weights[indices] = values
+            self.werrors[indices] = np.nan
         self._weights_parvalues = np.copy(self.weights)
-        if not no_errors:
-            self._werrors_parvalues = np.copy(self.werrors)
+        self._werrors_parvalues = None if unset or no_errors else self.werrors.copy()
 
     def setGlobalReferenceUnitCell(self, uc_reference, rotMatrix=np.identity(3)):
         """Set the crystal-wide coordinate and lateral-area reference.
@@ -2908,7 +2910,7 @@ class SXRDCrystal(_IncCrystal):
         """Write a crystal in .xtal/.xpr format and optionally its fit companion."""
         return self._model_to_file(filename, fit_settings=fit_settings)
 
-    def _model_to_file(self, filename, *, fit_settings, wrapper=None):
+    def _model_to_file(self, filename, *, fit_settings, wrapper=None, optimizer=None):
         import shutil
 
         path = Path(filename)
@@ -2919,10 +2921,11 @@ class SXRDCrystal(_IncCrystal):
         text = self._model_to_str(ext == ".xpr", config)
         version = self._model_version()
         companion = path.with_suffix(".h5")
-        if version >= 2:
+        if version >= 2 or optimizer is not None:
             sibling = path.with_suffix(".xtal" if ext == ".xpr" else ".xpr")
             if sibling.exists() and (fit_settings or companion.exists()):
                 raise ValueError("Use distinct basenames for separate fit companions")
+        if version >= 2:
             if path.exists() and self.fromFile(path)._model_version() != version:
                 raise ValueError("Save the converted model under a new basename")
             if companion.exists() and not fit_settings:
@@ -2952,9 +2955,22 @@ class SXRDCrystal(_IncCrystal):
                     if version >= 2:
                         group.attrs["model_version"] = version
                     group.attrs["sha256"] = digest
+                    if getattr(self, "source", None):
+                        group.attrs["source"] = json.dumps(self.source)
                     group.create_dataset(
                         "parameters", data=payload, dtype=h5py.string_dtype("utf-8")
                     )
+                    # A model-only overwrite supersedes the old optimizer too.
+                    if "ctr_optimizer" in h5:
+                        del h5["ctr_optimizer"]
+                    if optimizer is not None:
+                        settings = h5.create_group("ctr_optimizer")
+                        settings.attrs["version"] = 1
+                        settings.create_dataset(
+                            "settings",
+                            data=json.dumps(optimizer, default=_json_default),
+                            dtype=h5py.string_dtype("utf-8"),
+                        )
             if version >= 2:
                 restored = self.fromFile(staged, fit_settings=fit_settings,
                                          forward_model=wrapper is not None)
@@ -2999,7 +3015,17 @@ class SXRDCrystal(_IncCrystal):
 
     @staticmethod
     def fromFile(filename, *, forward_model=False, fit_settings=None):
-        """Read a model or basename and optionally restore its wrapper and fit."""
+        """Read a model or basename and optionally restore its wrapper and fit.
+
+        The crystal's ``source`` records the text path and SHA-256 digests of
+        the input files read. A subsequent fit companion records this source.
+        """
+        return SXRDCrystal._model_from_file(
+            filename, forward_model=forward_model, fit_settings=fit_settings
+        )
+
+    @staticmethod
+    def _model_from_file(filename, *, forward_model, fit_settings, optimizer=None):
         path = Path(filename)
         basename = not path.suffix
         if basename:
@@ -3010,13 +3036,20 @@ class SXRDCrystal(_IncCrystal):
                     break
             else:
                 raise FileNotFoundError(f"No .xpr or .xtal model for {filename}")
+        raw = path.read_bytes()
         try:
-            text = path.read_text(encoding="utf-8-sig")
+            text = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
-            text = path.read_text()
+            import locale
+
+            text = raw.decode(locale.getpreferredencoding(False))
+        # Preserve read_text's universal newlines for the model/fit digest.
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
         model = SXRDCrystal.fromStr(text, forward_model=forward_model)
         crystal = getattr(model, "coherent_model", model)
         crystal.name = path.name
+        crystal.source = {"path": str(path.resolve()),
+                          "sha256": hashlib.sha256(raw).hexdigest()}
         version = crystal._model_version()
         companion = path.with_suffix(".h5")
         if fit_settings is False or (
@@ -3026,7 +3059,16 @@ class SXRDCrystal(_IncCrystal):
         try:
             import h5py
 
+            before = companion.stat()
             with h5py.File(companion, "r") as h5:
+                if optimizer is not None:
+                    if ("ctr_optimizer" not in h5 or "ctr_model_fit" not in h5
+                            or h5["ctr_optimizer"].attrs.get("version") != 1):
+                        raise ValueError(
+                            "Missing or unsupported CTR optimizer settings"
+                        )
+                    payload = h5["ctr_optimizer/settings"].asstr()[()]
+                    optimizer.update(json.loads(payload, object_hook=_json_object))
                 if "ctr_model_fit" in h5:
                     group = h5["ctr_model_fit"]
                     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -3046,6 +3088,7 @@ class SXRDCrystal(_IncCrystal):
                     from silx.io import dictdump
 
                     state = dictdump.h5todict(str(companion))
+            crystal.source["companion_sha256"] = _file_sha256(companion, before)
             if model is crystal:
                 crystal.parametersFromDict(state.get("coherent", state))
             elif "coherent" in state:

@@ -7,6 +7,10 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- `CTROptimizer.toFile` and `fromFile` save and restore constraints, scale
+  policies, forward calculations and resolution settings alongside the crystal.
+  Unevaluated unit-cell and optical-layer parameters now reload without warnings.
+
 - XRR and DWBA now center optical slabs on atomic planes inside stacking
   intervals and conserve their integrated dispersion and absorption when
   slab widths change. This corrects film thickness and interface offsets

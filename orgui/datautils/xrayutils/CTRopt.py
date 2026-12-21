@@ -29,9 +29,13 @@ __maintainer__ = "Timo Fuchs"
 __email__ = "tfuchs@cornell.edu"
 
 import copy
+import hashlib
+import json
+import os
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import numpy as np
 from scipy import stats
@@ -42,6 +46,8 @@ from .. import util
 from .CTRcalc import SXRDCrystal
 from .CTRincoherent import IncoherentModel
 from .CTRopticalfit import OpticalProfileModel
+from .CTRutil import _file_sha256
+from ._CTRdomains import _json_default
 from ._CTRfit_cache import _kinematic_rod_batch
 from . import CTRplotutil, CTRresolution
 
@@ -144,6 +150,46 @@ class _NamedConstraint:
             yield value - self.upper
 
 
+_RESOLUTION_TYPES = {
+    "box": CTRresolution.BoxResolution,
+    "gaussian": CTRresolution.GaussianResolution,
+}
+
+
+def _resolution_record(model):
+    """Encode only known kernels, with all three L widths in r.l.u."""
+    for kind, cls in _RESOLUTION_TYPES.items():
+        if type(model) is cls:
+            return [kind, model.delta_l_0, model.delta_l_1, model.delta_l_2]
+    raise TypeError("Only box and Gaussian resolution models can be saved")
+
+
+def _restore_resolution(record):
+    kind, *widths = record
+    if kind not in _RESOLUTION_TYPES or len(widths) != 3:
+        raise ValueError("Invalid saved resolution model")
+    return _RESOLUTION_TYPES[kind](*widths)
+
+
+def _rod_digest(rod):
+    """Identify ordered measurements independently of process-local CTR IDs."""
+    metadata = (
+        asdict(rod.reduction), rod.resolution_labels,
+        asdict(rod.scan_geometry) if rod.scan_geometry else None,
+    )
+    digest = hashlib.sha256(json.dumps(metadata, default=_json_default).encode())
+    angles = getattr(rod, "angles", None)
+    if angles is not None:
+        for field in sorted(angles.dtype.names):
+            digest.update(field.encode())
+            digest.update(np.asarray(angles[field], dtype="<f8").tobytes())
+    for values in (rod.hk, rod.harr, rod.karr, rod.l, rod.sfI, rod.err, rod.weight):
+        array = np.asarray(values, dtype="<f8")
+        digest.update(str(array.shape).encode())
+        digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
 class CTROptimizer:
     def __init__(self, xtal, CTRs, *, scale_policy=None, calculation=None):
         """Fit one forward model against a CTR collection.
@@ -217,6 +263,134 @@ class CTROptimizer:
         self.errors = None
         if scale_policy is not None:
             self.set_scale_policies(scale_policy)
+
+    def toFile(self, filename, *, data_file=None):
+        """Save a crystal and a versioned optimizer companion together.
+
+        :param filename: Basename (defaults to ``.xtal``), .xtal or .xpr path.
+        :param data_file: Optional source file for externally imported data.
+            CTRCollection file readers already capture the file hash at load.
+        :raises TypeError: For frozen profiles, callbacks, custom resolution
+            functions or optimizer subclasses with additional state.
+        """
+        if type(self) is not CTROptimizer or self.xtal is None or self.callbacks:
+            raise TypeError("Saving requires a crystal CTROptimizer without callbacks")
+        path = Path(filename)
+        if not path.suffix:
+            path = path.with_suffix(".xtal")
+        source = None
+        if data_file is not None:
+            source = (
+                os.path.abspath(data_file), _file_sha256(data_file, os.stat(data_file))
+            )
+        data = []
+        policies = self.get_scale_policy()
+        for rod in self.CTRs:
+            record = {"measurements": _rod_digest(rod)}
+            origin = getattr(rod, "_data_source", None) or source
+            if origin is not None:
+                try:
+                    relative = os.path.relpath(origin[0], path.parent)
+                except ValueError:  # Different Windows drives have no relative path.
+                    relative = origin[0]
+                record["path"] = Path(relative).as_posix()
+                record["sha256"] = origin[1]
+            if rod.ctr_id in policies:
+                record["scale_policy"] = policies[rod.ctr_id]
+            if self._resolution_grid is not None:
+                record["grid"] = self._resolution_grid[rod.ctr_id]
+            data.append(record)
+
+        resolution = {
+            "calculation": self.resolution_calculation,
+            "quadrature_order": self._quadrature_order,
+            "gaussian_cutoff": self._gaussian_cutoff,
+            "cache_entries": self._resolution_cache_entries,
+        }
+        if isinstance(self.resolution, Mapping):
+            resolution["models"] = {
+                name: _resolution_record(model)
+                for name, model in self.resolution.items()
+            }
+        elif self.resolution is not None:
+            resolution["model"] = _resolution_record(self.resolution)
+        if self._fit_resolution:
+            resolution["bounds"] = self._resolution_bounds
+        settings = {
+            "constraints": self.constraintsToDict(),
+            "dw_zconstraints": self.dw_zconstraints,
+            "scale_policies": {key: policies[key] for key in ("F", "R")},
+            "forward_model": {
+                "dwba": self.get_dwba(),
+                "orientation": self.xtal.dwba.orientation,
+                "calculation": "xrr" if self._optical_fit else None,
+            },
+            "resolution": resolution,
+            "errors": self.errors,
+            "data": data,
+        }
+        self.xtal._model_to_file(
+            path, fit_settings=True, optimizer=settings,
+            wrapper=self.model if isinstance(self.model, IncoherentModel) else None,
+        )
+
+    @staticmethod
+    def fromFile(filename, ctrs, functions=None):
+        """Restore and prepare a saved optimizer against supplied measurements.
+
+        :param filename: Crystal basename, .xtal or .xpr path.
+        :param ctrs: Original CTRs including geometry, reduction and weights.
+        :param functions: Callable constraints keyed by their registered names.
+        :returns: A prepared :class:`CTROptimizer`.
+        :raises ValueError: If the settings or measurement records do not match.
+        """
+        settings = {}
+        model = SXRDCrystal._model_from_file(
+            filename, forward_model=True, fit_settings=True, optimizer=settings
+        )
+        forward = settings["forward_model"]
+        opt = CTROptimizer(model, ctrs, calculation=forward["calculation"])
+        opt.xtal.dwba.set_orientation(forward["orientation"])
+        opt.set_dwba(**forward["dwba"])
+        policies = settings["scale_policies"]
+        grid = {}
+        if len(opt.CTRs) != len(settings["data"]):
+            raise ValueError("CTR count differs from the saved fit")
+        for rod, record in zip(opt.CTRs, settings["data"], strict=True):
+            source = getattr(rod, "_data_source", None)
+            if source and "sha256" in record and source[1] != record["sha256"]:
+                raise ValueError(f"CTR data file hash mismatch for {record['path']}")
+            if _rod_digest(rod) != record["measurements"]:
+                raise ValueError(f"CTR measurements differ for {rod.ctr_id}")
+            if source is None and "path" in record:
+                # Carry provenance through a second save without opening a
+                # file named by the companion.
+                origin = Path(filename).parent / record["path"]
+                rod._data_source = (os.path.abspath(origin), record["sha256"])
+            if "scale_policy" in record:
+                policies[rod.ctr_id] = record["scale_policy"]
+            if "grid" in record:
+                grid[rod.ctr_id] = record["grid"]
+        opt.set_scale_policies(policies)
+        resolution = settings["resolution"]
+        kernel = None
+        if "models" in resolution:
+            kernel = {
+                name: _restore_resolution(record)
+                for name, record in resolution.pop("models").items()
+            }
+        elif "model" in resolution:
+            kernel = _restore_resolution(resolution.pop("model"))
+        if "bounds" in resolution:
+            opt.fit_resolution(kernel, *resolution.pop("bounds"), **resolution)
+        else:
+            opt.set_resolution(kernel, grid=grid or None, **resolution)
+        opt.dw_zconstraints = settings["dw_zconstraints"]
+        opt.constraintsFromDict(settings["constraints"], functions=functions)
+        opt.prepareFit()
+        if settings["errors"] is not None:
+            opt.set_errors(settings["errors"])
+        return opt
 
     @staticmethod
     def _validate_scale_policy_value(policy):
