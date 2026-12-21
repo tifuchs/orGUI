@@ -9,6 +9,8 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- XRR and DWBA now center optical slabs on atomic planes inside stacking intervals and conserve their integrated dispersion and absorption when slab widths change. This corrects film thickness and interface offsets in strained stacks. Recheck fits that used the earlier optical reference.
+
 - Finite Skellam and Poisson surfaces now check the full native reference-slab thickness before applying a reconstructed termination. Collapsed labels in older surface files could otherwise remove more material than survives near exhaustion, causing negative optical film density and failures in XRR and optical-overlayer calculations.
 
 - CTR models support named atomic sublattices and terminal ``SublatticeFilm`` branches sharing one epitaxy interface. Each branch can have its own film width and Poisson or Skellam surface profile. Atomic assembly is shared by kinematic scattering, density, optical profiles and DWBA; version 3 model files retain the parent atom table and branch memberships.

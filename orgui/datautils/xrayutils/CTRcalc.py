@@ -58,7 +58,7 @@ from ._CTRdomains import (
 )
 from .CTRfilm import (
     EpitaxyInterface, Film, FiniteFilmBoundary, PoissonSurface, RoughSurface,
-    SkellamSurface, SublatticeFilm,
+    SkellamSurface, SublatticeFilm, _FrozenMaterial,
 )
 from .CTRoptics import (
     add_structural_to_sampled_profile,
@@ -2192,20 +2192,6 @@ class SXRDCrystal(_IncCrystal):
             state._profile_view = CrystalOpticalProfile(self)
         return state._profile_view
 
-    def _has_separate_optical_planes(self):
-        for component in self.uc_surface_list:
-            if isinstance(component, EpitaxyInterface):
-                if (np.any(component._basis_created != component.basis)
-                        or component._repeat_state_changed()):
-                    component.createInterfaceCells()
-                component._ensure_optical_bookkeeping()
-        return any(
-            getattr(component, "_separate_optical_planes", False)
-            or any(getattr(cell, "_optical_anchor_shift", None) is not None
-                   for cell in getattr(component, "cells", ()))
-            for component in self.uc_surface_list
-        )
-
     def optical_profile(self):
         """Return the combined homogeneous optical profile of this crystal.
 
@@ -2231,12 +2217,13 @@ class SXRDCrystal(_IncCrystal):
             return self.dwba._atomic_model_snapshot()[2].values.copy()
         if self.enable_uc_stacking or self._stack_policy is not None:
             self.apply_stacking()
-        internal_planes = any(
-            len(cell.crystallinity_layers) > len(cell.layers)
-            for component in self.uc_surface_list
-            for cell in ([component] if isinstance(component, UnitCell) else
-                         getattr(component, "termination_cells", {}).values()))
-        shared_grid = internal_planes or self._has_separate_optical_planes()
+        # Even fully registered layers need their areal inventory normalized
+        # to the assembled midpoint widths at a film/substrate interface.
+        # Keep the array-only path for external optical components.
+        solids = [c for c in self.uc_surface_list if not isinstance(c, WaterModel)]
+        shared_grid = (bool(solids) or len(self.uc_bulk.layers) > 1) and all(
+            isinstance(c, (UnitCell, Film, EpitaxyInterface, RoughSurface,
+                           _FrozenMaterial, SublatticeFilm)) for c in solids)
         profiles = [] if shared_grid else [self.uc_bulk.optical_profile_asbulk()]
         water_components = []
         for component, weight in zip(self.uc_surface_list, self.weights):

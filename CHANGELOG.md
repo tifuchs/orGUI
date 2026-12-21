@@ -7,6 +7,11 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- XRR and DWBA now center optical slabs on atomic planes inside stacking
+  intervals and conserve their integrated dispersion and absorption when
+  slab widths change. This corrects film thickness and interface offsets
+  in strained stacks. Recheck fits that used the earlier optical reference.
+
 - Finite Skellam and Poisson surfaces now check the full native reference-slab
   thickness before applying a reconstructed termination. Collapsed labels in
   older surface files could otherwise remove more material than survives near

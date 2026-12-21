@@ -642,14 +642,24 @@ Supercells assign order IDs to their repeated structural layers. Signed
 records from independently ordered materials remain separate even when their
 atomic structures are identical.
 
+The stacking origin of a layer can mark its lower boundary. When all atoms
+lie strictly inside the interval from that origin to the next, XRR and DWBA
+place the optical center at their mean height weighted by occupancy and the
+real forward scattering factor. A motif on or spanning the origin retains
+the declared center. Stacking and atomic coordinates remain unchanged.
+When several contributions share a stacking position, their signed integrated
+dispersion determines the mean plane height after substrate replacement.
+
 Whole-cell terminations retain their physical internal optical planes separately
 from the collapsed stacking selector. Each group contributes its own planar
 forward-scattering inventory in electrons per square Angstrom, including the
 absorptive part. When strain or coincident-plane merging changes the assembled
 slab widths, the reference density is normalized to those widths to conserve
-that inventory. The same construction supplies the crystal optical profile and
-the frozen DWBA group shares. Consequently, replacing ordered material by its
-planar reference conserves the group's electron content.
+that inventory. This applies to finite substrate repeats, interface planes,
+film layers and terminations. The same construction supplies the crystal
+optical profile and the frozen DWBA group shares. Consequently, replacing
+ordered material by its planar reference conserves the group's electron
+content.
 
 At an epitaxial interface, incomplete strain coupling can place the two
 materials at different depths for the same structural layer. XRR and DWBA

@@ -8,12 +8,13 @@ import pytest
 from scipy.signal import fftconvolve
 from scipy.special import ndtr
 
+from .. import CTRdwba, CTRoptics
 from ..CTRcalc import SXRDCrystal
 from ..CTRdistributions import SkellamProfile
 from ..CTRdwba import _project_plane_intervals
 from ..CTRfilm import EpitaxyInterface, Film
 from ..CTRopticalfit import OpticalProfileModel
-from ..CTRoptics import HC_KEV_ANGSTROM
+from ..CTRoptics import HC_KEV_ANGSTROM, stratify_profile
 from ..CTRuc import UnitCell
 
 
@@ -151,6 +152,96 @@ def _gaussian_mean(values, step, sigma):
     radius = round(6 * sigma / step)
     weights = np.exp(-0.5 * (np.arange(-radius, radius + 1) * step / sigma) ** 2)
     return fftconvolve(values, weights / weights.sum(), mode="same")
+
+
+def _perovskite(name, period, start, elements):
+    """Two planes per period, with stacking origins at the lower boundaries."""
+    cell = UnitCell([3.905, 3.905, period], [90.] * 3, name=name)
+    for layer, species in enumerate(elements, 1):
+        cell.layerpos[layer] = start
+        for symbol in species:
+            cell.addAtom(symbol, [0., 0., start + .25], .4, .4, 1., layer=layer)
+        start += .5
+    return cell
+
+
+def test_finite_film_edges_match_atomic_planes():
+    """Match both 3 Å half-height crossings across a strained, mixed interface."""
+    bulk = _perovskite("bulk", 3.905, -1., [("Sr", "O"), ("Ti", "O", "O")])
+    film = _perovskite("film", 3.77, 0., [("La", "O"), ("Ni", "O", "O")])
+    interface = EpitaxyInterface(
+        deepcopy(film), deepcopy(bulk), name="mix",
+        profile=SkellamProfile(.5, tail_probability=1e-8),
+    )
+    interface.basis[2:4] = interface.basis_0[2:4] = 1., .08
+    crystal = SXRDCrystal.from_stack(
+        bulk, [interface, Film(film, name="film", width_layers=28)])
+    crystal.setEnergy(20000)
+
+    z = np.arange(-55., 105., .01)
+    density = crystal.zDensity_G(z, 0, 0).real * RHO_TO_INDEX
+    keep = (z > -35) & (z < 85)
+    atomic = _gaussian_mean(density, .01, 3.)[keep]
+    z = z[keep]
+    film_level = atomic.max()
+    interface_level = (atomic[z < -25].mean() + film_level) / 2
+
+    def edges(values):
+        lower = z[np.flatnonzero(values >= interface_level)[0]]
+        upper = z[np.flatnonzero(values >= film_level / 2)[-1]]
+        return lower, upper, upper - lower
+
+    expected = edges(atomic)
+    for profile in (crystal.stratified_optical_profile(),
+                    crystal.dwba.profile.freeze().stratified_optical_profile(),
+                    stratify_profile(crystal.optical_profile())):
+        # Integrate the Gaussian against each step exactly. Both edges are
+        # over six sigma above the bottom of the explicit substrate.
+        cdf = ndtr((z[:, None] - profile.boundaries) / 3.)
+        optical = profile.delta[0] + cdf @ np.diff(profile.delta)
+        np.testing.assert_allclose(edges(optical), expected, atol=.1, rtol=0)
+
+
+def test_unequal_midpoint_slabs_conserve_each_plane(monkeypatch):
+    """Keep both optical integrals when neighboring plane spacings differ."""
+    cell = UnitCell([3., 3., 6.], [90.] * 3, name="unequal")
+    for layer, (symbol, start, z) in enumerate(
+            [("Sr", -1., -.9), ("Ti", -.8, -.65), ("O", -.5, -.25)], 1):
+        cell.addAtom(symbol, [0., 0., z], .4, .4, 1., layer=layer)
+        cell.layerpos[layer] = start
+    crystal = SXRDCrystal(cell)
+    crystal.setEnergy(20000)
+    profile = crystal.stratified_optical_profile(delta_tolerance=None)
+    assert profile.periodic_layers == 3
+    np.testing.assert_allclose(profile.boundaries[-4:], [-6.45, -4.65, -2.7, -.3])
+    forward = (cell.f[:, :5].sum(axis=1) + cell.f[:, 10] + cell.f[:, 11]
+               + 1j * cell.f[:, 12])
+    actual = (profile.delta + 1j * profile.beta)[-4:-1]
+    np.testing.assert_allclose(actual * np.diff(profile.boundaries[-4:]),
+                               forward * RHO_TO_INDEX / cell.uc_area, rtol=1e-12)
+    np.testing.assert_allclose(profile.values[0, 1:], profile.values[3, 1:])
+    monkeypatch.setattr(CTRdwba, "HAS_CPP_ACCEL", False)
+    monkeypatch.setattr(CTRoptics, "HAS_CPP_ACCEL", False)
+    np.testing.assert_allclose(crystal.optical_profile()[-4:], profile.values[-4:])
+
+
+def test_relaxed_plane_uses_forward_scattering_center(monkeypatch):
+    """Keep the layer origin fixed while transforming the optical centroid."""
+    cell = UnitCell([3., 3., 4.], [90.] * 3)
+    cell.addAtom("La", [0., 0., .2], .4, .4, 1., layer=1)
+    cell.addAtom("O", [0., 0., .3], .4, .4, .5, layer=1)
+    cell.layerpos[1.] = 0.
+    cell.setEnergy(20000)
+    cell.coherentDomainMatrix[0][2, 2:] = [1.1, .25]
+    weights = cell.basis[:, 6] * (
+        cell.f[:, :5].sum(axis=1) + cell.f[:, 10] + cell.f[:, 11])
+    center = np.average(cell.basis[:, 3], weights=weights)
+    native = CTRoptics._optical_profile(cell, thickness=True, stacking=True)
+    np.testing.assert_allclose(native[0, [0, 3, 4]],
+                               [4. * (1.1 * center + .25), 4.4, 1.])
+    monkeypatch.setattr(CTRoptics, "HAS_CPP_ACCEL", False)
+    fallback = CTRoptics._optical_profile(cell, thickness=True, stacking=True)
+    np.testing.assert_allclose(fallback, native, rtol=1e-13)
 
 
 @pytest.mark.parametrize("coupling", [np.nextafter(1., 0.), 1. - 1e-8])

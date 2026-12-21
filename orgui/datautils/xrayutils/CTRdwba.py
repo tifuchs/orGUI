@@ -396,11 +396,22 @@ def _project_plane_intervals(boundaries, centers, widths, values):
     return np.diff(cumulative, axis=0) / np.diff(boundaries)[:, None]
 
 
+def _plane_rows(anchors, profile, widths):
+    """Keep structural grouping separate from the optical center, all lengths in Å.
+
+    Append the signed delta integral and its first moment about each anchor.
+    The offset form is invariant under translation of a complete bulk period.
+    """
+    area = profile[:, 1] * widths
+    return np.column_stack((anchors, profile[:, 1:3], area,
+                            area * (profile[:, 0] - anchors)))
+
+
 def _combine_tagged(values, shares, z_tolerance=0.6, density_count=None):
     values = np.asarray(values, dtype=np.float64)
     shares = np.asarray(shares, dtype=np.float64)
     if len(values) == 0:
-        return values.reshape((0, 3)), shares[:, :0]
+        return values, shares[:, :0]
     order = np.argsort(values[:, 0], kind="stable")
     values = values[order]
     shares = shares[:, order]
@@ -409,7 +420,7 @@ def _combine_tagged(values, shares, z_tolerance=0.6, density_count=None):
         if values[index, 0] - values[group_starts[-1], 0] > z_tolerance:
             group_starts.append(index)
     group_stops = [*group_starts[1:], len(values)]
-    combined = np.empty((len(group_starts), 3), dtype=np.float64)
+    combined = np.empty((len(group_starts), values.shape[1]), dtype=np.float64)
     combined_shares = np.zeros(
         (shares.shape[0], len(group_starts), 2), dtype=np.float64
     )
@@ -421,8 +432,19 @@ def _combine_tagged(values, shares, z_tolerance=0.6, density_count=None):
         active = np.flatnonzero(np.any(shares[:, start:stop] != 0, axis=(0, 2)))
         anchor = start + int(active[0]) if len(active) else start
         combined[group_index, 0] = values[anchor, 0]
-        combined[group_index, 1:] = combined_shares[
-            :density_count, group_index].sum(axis=0)
+        if values.shape[1] == 3:
+            combined[group_index, 1:] = combined_shares[
+                :density_count, group_index].sum(axis=0)
+        else:
+            combined[group_index, 1:3] = values[start:stop, 1:3].sum(axis=0)
+            # Keep the signed dispersion inventory and first moment until
+            # the sharp substrate and its subtraction have met on one grid.
+            # Express moments relative to the group origin so coincident
+            # planes keep their exact coordinate under repartitioning.
+            area, moment = values[start:stop, 3:].T
+            offset = values[start:stop, 0] - values[anchor, 0]
+            combined[group_index, 3] = area.sum()
+            combined[group_index, 4] = (moment + area * offset).sum()
     return np.ascontiguousarray(combined), np.ascontiguousarray(combined_shares)
 
 
@@ -1074,9 +1096,9 @@ class DWBAState:
                 self._batch_native = None
                 self._batch_reuse = True
 
-    def _require_available(self):
-        if not HAS_CPP_ACCEL or not hasattr(
-            _CTRcalc_cpp, "unitcell_F_DWBA_records"
+    def _require_available(self, *, require_native=True):
+        if require_native and (
+            not HAS_CPP_ACCEL or not hasattr(_CTRcalc_cpp, "unitcell_F_DWBA_records")
         ):
             raise RuntimeError(
                 "DWBA requires the native CTR extension with DWBA support."
@@ -1199,14 +1221,14 @@ class DWBAState:
             * getattr(water, "_dwba_domain_scale", 1.0)
         )
 
-    def _live_records(self, *, already_stacked=False):
+    def _live_records(self, *, already_stacked=False, require_native=True):
         if self._crystal._has_height_boundary():
             plan = self._crystal._surface_state_plan()
             average = (plan._average(optical=True)
                        if getattr(plan, '_parallel_material', False)
                        else plan._average())
             return self._surface_records(average.dwba._live_records())
-        self._require_available()
+        self._require_available(require_native=require_native)
         if not already_stacked and (self._crystal.enable_uc_stacking
                 or self._crystal._stack_policy is not None):
             self._crystal.apply_stacking()
@@ -1334,7 +1356,7 @@ class DWBAState:
         if kind == "bulk":
             value = selected.optical_profile_asbulk()
         elif kind == "thickness":
-            value = _optical_profile(selected, thickness=True)
+            value = _optical_profile(selected, thickness=True, stacking=True)
         else:
             value = selected.optical_profile()
         if kind != "bulk":
@@ -1345,7 +1367,7 @@ class DWBAState:
             cache[key] = value
         return value
 
-    def _tagged_component_profile(self, component, records, layout, density_count,
+    def _tagged_component_profile(self, component, records, layout, assembly_count,
                                   plane_intervals):
         values = []
         shares = []
@@ -1355,10 +1377,8 @@ class DWBAState:
             shifts = getattr(record.cell, "_optical_anchor_shift", None)
             slots = [(slot, layer) for slot, (owner, layer) in enumerate(layout)
                      if owner == global_index]
-            thickness = None
-            if shifts is not None or (slots and slots[-1][0] >= density_count):
-                thickness = self._cell_profile(record.cell, kind="thickness")
-            if thickness is not None and type(record.cell) is UnitCell and (
+            thickness = self._cell_profile(record.cell, kind="thickness")
+            if type(record.cell) is UnitCell and (
                     "optical_profile" not in record.cell.__dict__):
                 profile = thickness[:, :3]
             else:
@@ -1386,17 +1406,18 @@ class DWBAState:
                 transformed[:, 0] *= normal_stretch
                 transformed[:, 0] += record.shift_A[2]
                 transformed[:, 1:] *= scale
+                anchor = thickness[:, 4] * normal_stretch + record.shift_A[2]
                 if shifts is not None:
                     actual_z = transformed[:, 0].copy()
                     transformed[:, 0] += normal_stretch * shifts
-                tagged = np.zeros((len(layout), len(profile), 2), dtype=np.float64)
-                if thickness is not None:
-                    widths = thickness[:, 3] * normal_stretch
+                    anchor += normal_stretch * shifts
+                tagged = np.zeros((assembly_count, len(profile), 2), dtype=np.float64)
+                widths = thickness[:, 3] * normal_stretch
                 for slot, layer in slots:
                     partial = (profile if len(slots) == 1 else
                                self._cell_profile(record.cell, layer=layer))
                     tagged[slot] = partial[:, 1:] * scale
-                    if shifts is not None and slot < density_count:
+                    if shifts is not None:
                         moved = (shifts != 0) & np.any(tagged[slot] != 0, axis=1)
                         if np.any(moved):
                             # Move only this material from the shared grid
@@ -1408,20 +1429,18 @@ class DWBAState:
                                 np.tile(widths[moved], 2),
                                 np.concatenate((contribution, -contribution)),
                             ))
-                    if slot >= density_count:
-                        tagged[slot] *= widths[:, None]
-                values.append(transformed)
+                    tagged[slot] *= widths[:, None]
+                values.append(_plane_rows(anchor, transformed, widths))
                 shares.append(tagged)
         if not values:
             return (
-                np.empty((0, 3), dtype=np.float64),
-                np.empty((len(layout), 0, 2), dtype=np.float64),
+                np.empty((0, 5), dtype=np.float64),
+                np.empty((assembly_count, 0, 2), dtype=np.float64),
             )
         values = np.concatenate(values, axis=0)
         shares = np.concatenate(shares, axis=1)
         if not isinstance(component, UnitCell):
-            values, shares = _combine_tagged(
-                values, shares, density_count=density_count)
+            values, shares = _combine_tagged(values, shares)
         return values, shares
 
     def _surface_records(self, records):
@@ -1493,23 +1512,18 @@ class DWBAState:
             if cacheable:
                 self._batch_snapshot = snapshot
             return snapshot
-        records = self._live_records(already_stacked=already_stacked)
+        # A sampled solid profile can be assembled with Python optics alone.
+        records = self._live_records(already_stacked=already_stacked,
+                                     require_native=not raw_structure)
         record_count = len(records)
         layout = _layer_reference_layout(records)
         slot_count = len(layout)
-        # Carry areal optical inventory separately for whole-cell terminations.
-        # Their physical planes may fall on a different final midpoint grid
-        # after strain, coalescing and signed material replacement.
-        conservative = [slot for slot, (index, _) in enumerate(layout)
-                        if index != 0
-                        and not isinstance(records[index].cell, WaterModel)
-                        and len(records[index].cell.crystallinity_layers)
-                        > len(records[index].cell.layers)]
         plane_intervals = []
-        assembly_layout = layout + tuple(layout[slot] for slot in conservative)
-        assembly_count = len(assembly_layout)
         bulk_slots = [(slot, layer) for slot, (owner, layer) in enumerate(layout)
                       if owner == 0]
+        # All finite shares carry areal inventories. Only the substrate
+        # half-space also needs its native volume density.
+        assembly_count = slot_count + len(bulk_slots)
         period = 0.
         water = next((r.cell for r in records if r.role == "water"), None)
         bare = not self._crystal.uc_surface_list
@@ -1520,7 +1534,7 @@ class DWBAState:
                             and np.ptp(one[:, 2]) <= _OPTICAL_BETA_TOLERANCE)
         bare_water = (len(records) == 2 and water is not None
                       and uniform_bulk)
-        if bare and uniform_bulk:
+        if bare and uniform_bulk and not raw_structure:
             profile = homogeneous_bulk_profile(records[0].cell)
             shares = np.zeros((slot_count, 2, 2), dtype=np.float64)
             for slot, layer in bulk_slots:
@@ -1536,19 +1550,30 @@ class DWBAState:
         else:
             if bare_water:
                 bulk_profile = homogeneous_bulk_profile(records[0].cell).values[:1]
+                bulk_widths = np.array([records[0].cell.a[2]])
+                anchors = bulk_profile[:, 0]
             else:
                 bulk_profile = self._cell_profile(records[0].cell, kind="bulk")
+                planes = _optical_profile(
+                    records[0].cell, include_coherent_domains=False,
+                    thickness=True, stacking=True)
+                repeats = len(bulk_profile) // len(planes)
+                bulk_widths = np.tile(planes[:, 3], repeats)
+                anchors = bulk_profile[:, 0] + np.tile(
+                    planes[:, 4] - planes[:, 0], repeats)
             bulk_shares = np.zeros(
                 (assembly_count, len(bulk_profile), 2), dtype=np.float64
             )
-            for slot, layer in bulk_slots:
+            for extra, (slot, layer) in enumerate(bulk_slots):
                 cell = _masked_layer_cell(records[0].cell, layer)
                 partial = (
                     homogeneous_bulk_profile(cell).values[:1]
                     if bare_water
                     else self._cell_profile(records[0].cell, layer=layer, kind="bulk")
                 )
-                bulk_shares[slot] = partial[:, 1:]
+                bulk_shares[slot] = partial[:, 1:] * bulk_widths[:, None]
+                bulk_shares[slot_count + extra] = partial[:, 1:]
+            bulk_profile = _plane_rows(anchors, bulk_profile, bulk_widths)
             component_values = [bulk_profile]
             component_shares = [bulk_shares]
             for component_index, component in enumerate(
@@ -1560,7 +1585,7 @@ class DWBAState:
                     if record.component_index == component_index
                 ]
                 values, tagged = self._tagged_component_profile(
-                    component, selected, assembly_layout, slot_count, plane_intervals
+                    component, selected, layout, assembly_count, plane_intervals
                 )
                 if len(values):
                     component_values.append(values)
@@ -1586,8 +1611,13 @@ class DWBAState:
             structural, shares = _combine_tagged(
                 np.concatenate(component_values, axis=0),
                 np.concatenate(component_shares, axis=1),
-                density_count=slot_count,
             )
+            area, moment = structural[:, 3:].T
+            structural = structural[:, :3].copy()
+            structural[:, 0] += np.divide(
+                moment, area, out=np.zeros_like(area), where=area > 0)
+            order = np.argsort(structural[:, 0], kind="stable")
+            structural, shares = structural[order], shares[:, order]
             dz = (
                 top_layer_spacing(structural)
                 if len(structural) > 1
@@ -1618,19 +1648,22 @@ class DWBAState:
                 (shares, np.zeros((assembly_count, 1, 2), dtype=np.float64)),
                 axis=1,
             )
-            if conservative:
-                widths = np.diff(profile_boundaries(structural))
-                inventories = shares[slot_count:]
-                shares = shares[:slot_count].copy()
-                for extra, slot in enumerate(conservative):
-                    shares[slot, 1:-1] = inventories[extra, 1:-1] / widths[:, None]
-                structural[:, 1:] = shares.sum(axis=0)
+            edges = profile_boundaries(structural)
+            # Convert both integrated optical channels back to densities only
+            # once strain, coalescing and replacement have fixed the widths.
+            for extra, (slot, _) in enumerate(bulk_slots):
+                shares[slot, 0] = shares[slot_count + extra, 0]
+            shares = shares[:slot_count]
+            shares[:, 1:-1] /= np.diff(edges)[None, :, None]
+            if period:
+                # The bottom ghost is the final medium of the period,
+                # including its normalization on an unequal midpoint grid.
+                shares[:, 0] = shares[:, np.argmin(abs(edges - edges[0] - period))]
             if plane_intervals:
-                edges = profile_boundaries(structural)
                 for slot, centers, widths, values in plane_intervals:
                     shares[slot, 1:-1] += _project_plane_intervals(
                         edges, centers, widths, values)
-                structural[:, 1:] = shares.sum(axis=0)
+            structural[:, 1:] = shares.sum(axis=0)
             if raw_structure:
                 return structural
             if any(record.role == "water" for record in records):

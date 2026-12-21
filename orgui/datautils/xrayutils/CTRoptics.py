@@ -188,7 +188,10 @@ def optical_profile(unit_cell, include_coherent_domains=True):
     ``Q = 0`` plus the energy-dependent dispersion correction, matching the
     structure-factor kernels exactly. Whole-cell surface terminations retain
     one row per internal physical plane, independently of their stacking
-    selector. The densities use each source plane's transformed thickness;
+    selector. For atoms strictly inside a stacking interval the optical
+    center is their occupancy- and dispersion-weighted mean z. Motifs on
+    or spanning the declared origin retain that plane as their center.
+    The densities use each source plane's transformed thickness;
     crystal/DWBA assembly conserves its inventory on the final slab grid.
 
     :param UnitCell unit_cell:
@@ -223,8 +226,26 @@ def _internal_plane_geometry(unit_cell):
     return geometry
 
 
-def _optical_profile(unit_cell, include_coherent_domains=True, *, thickness=False):
-    """Optionally append each source plane's transformed thickness in Angstrom."""
+def _plane_centers(origins, widths, atom_groups):
+    """Resolve fractional optical centers without changing stacking origins."""
+    centers = origins.astype(np.float64, copy=True)
+    for i, (basis, factors) in enumerate(atom_groups):
+        z = basis[:, 3]
+        # A layer label can denote a plane (including a motif straddling
+        # that plane), or the start of an interval containing the plane.
+        # Only the latter needs a separate center. Do not wrap finite cells.
+        if not len(z) or not np.all((origins[i] < z) & (z < origins[i] + widths[i])):
+            continue
+        forward = factors[:, :5].sum(axis=1) + factors[:, 10] + factors[:, 11]
+        weights = basis[:, 6] * forward
+        centers[i] = (np.average(z, weights=weights) if weights.sum() > 0
+                      else np.mean(z))
+    return centers
+
+
+def _optical_profile(unit_cell, include_coherent_domains=True, *, thickness=False,
+                     stacking=False):
+    """Optionally append transformed width and stacking origin in Angstrom."""
     if not hasattr(unit_cell, "_E") or not hasattr(unit_cell, "f"):
         raise ValueError(
             "Set the UnitCell energy before calculating optical constants."
@@ -233,7 +254,7 @@ def _optical_profile(unit_cell, include_coherent_domains=True, *, thickness=Fals
     layers = unit_cell.split_in_layers(ordered=True)
     layer_ids = tuple(layers)
     if not layer_ids:
-        return np.empty((0, 3), dtype=np.float64)
+        return np.empty((0, 3 + int(thickness) + int(stacking)), dtype=np.float64)
 
     plane_geometry = _internal_plane_geometry(unit_cell)
     labels = unit_cell._crystallinity_labels()
@@ -272,6 +293,8 @@ def _optical_profile(unit_cell, include_coherent_domains=True, *, thickness=Fals
     if plane_geometry is None:
         atom_groups = [(cell.basis, cell.f) for cell in layers.values()]
 
+    anchors = origins
+    origins = _plane_centers(anchors, thickness_fraction, atom_groups)
     wavelength = HC_KEV_ANGSTROM / (unit_cell._E * 1e-3)
     scale = 2.8179403262e-5 * wavelength**2 / (2.0 * np.pi)
     if include_coherent_domains:
@@ -280,14 +303,19 @@ def _optical_profile(unit_cell, include_coherent_domains=True, *, thickness=Fals
     else:
         domain_matrices = [np.hstack((np.identity(3), np.zeros((3, 1))))]
         domain_occupancies = [1.0]
-    if HAS_CPP_ACCEL:
+    if HAS_CPP_ACCEL or stacking:
         matrices = np.asarray(domain_matrices, dtype=np.float64).reshape(-1, 3, 4)
         transformed = unit_cell.R_mat_inv @ matrices[:, :, :3] @ unit_cell.R_mat
-        return _CTRcalc_cpp._structural_optical_profile(
+    if stacking:
+        z = anchors[:, None] * transformed[:, 2, 2] + matrices[:, 2, 3]
+        stacking_z = z.ravel() * unit_cell.a[2]
+    if HAS_CPP_ACCEL:
+        profile = _CTRcalc_cpp._structural_optical_profile(
             atom_groups, origins, thickness_fraction, transformed[:, 2, 2],
             matrices[:, 2, 3], domain_occupancies, unit_cell.a[2],
             unit_cell.volume / unit_cell.uc_area, scale / unit_cell.volume, thickness,
         )
+        return np.column_stack((profile, stacking_z)) if stacking else profile
     profile = np.empty((len(layer_ids) * len(domain_matrices), 4 if thickness else 3),
                        dtype=np.float64)
     row = 0
@@ -333,7 +361,7 @@ def _optical_profile(unit_cell, include_coherent_domains=True, *, thickness=Fals
                 profile[row, 3] = (unit_cell.volume / unit_cell.uc_area
                                    * thickness_fraction[layer_index] * normal_stretch)
             row += 1
-    return profile
+    return np.column_stack((profile, stacking_z)) if stacking else profile
 
 
 def optical_profile_asbulk(unit_cell, noUC=30):
