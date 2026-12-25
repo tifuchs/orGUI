@@ -10,6 +10,10 @@ For a specular scan, :doc:`surface_xray_scattering/xrr` explains how to
 check the optical approximation against the full DWBA calculation and
 how to :ref:`stack optical layers and water <xrr-stacked-interfaces>`.
 
+.. contents:: On this page
+   :local:
+   :depth: 1
+
 Unit-cell distorted-wave Born amplitude
 ----------------------------------------
 
@@ -569,93 +573,51 @@ exceptions. No new fit-parameter cache survives into the next batch.
 The shared-field correction basis keeps its existing complete-amplitude reuse
 without these extra native or assembled-field caches.
 
-Comparing a DWBA rod with a kinematical rod
---------------------------------------------
+Finite-film dissolution ensembles
+-------------------------------------
 
-The :doc:`RuO2/TiO2 DWBA diagnostics tutorial
-<dwba/dwba_diagnostics>` works through the refractive-index split,
-specular Fresnel-plus-contrast amplitude, critical edge, extended specular
-rod, and fixed-incidence non-specular rods for flat and rough film models.
-Its executed plots compare each DWBA observable with the corresponding
-kinematical curve. A short :math:`00L` crystallinity sweep also shows the
-reflectivity through :math:`L=3` with a fixed optical profile.
+``SurfaceHeightDomains.dwba`` on a surface with ``FiniteFilmBoundary``
+evaluates complete native atomic states, including
+the protected bulk, all surviving mixed-interface populations and the selected
+exposed termination. It supports the usual geometry and polarization entry
+points. ``optical_reference="state_specific"`` recomputes each state's native
+optical medium; ``"shared"`` uses the native averaged material profile and a
+common slab grid. These are different physical optical approximations, not
+interchangeable numerical settings.
 
-``DWBAResult.F_h`` and ``SXRDCrystal.F`` are both amplitudes in
-electrons per reference lateral cell, and off specular they are directly
-comparable.  (Use ``F_effective`` instead when comparing on the specular rod,
-where ``F_h`` alone omits the unperturbed Fresnel amplitude.)  They are not identical even in the weak-scattering limit, and
-four separate terms account for the difference.  Three are physics and one is
-a difference of convention, so a comparison that does not separate them can be
-read the wrong way round.
+Amplitudes are transformed to a common ambient phase origin before mixing.
+For incoherent fraction kappa, the result is
+``(1-kappa)*abs(sum(p*A))**2 + kappa*sum(p*abs(A)**2)``. The shared-policy
+coherent endpoint equals ``crystal.dwba.evaluate(...)``. Both use the same
+all-state union optical grid, including boundaries introduced by exposed bulk.
+Native coherent kinematics do not construct optical grids or solve wavefields.
+Bare-bulk states on
+shared multilayer fields use the complete multilayer kernel, even though their
+atomic model contains only one record.
 
-Polarization
-   The DWBA matrix element contains the bilinear polarization contraction; for
-   ``"s"`` this is :math:`P_{ss}=\cos\varphi`, available as
-   ``PreparedCTR.cos_azimuth``.  ``SXRDCrystal.F`` is a bare structure factor
-   with no polarization factor, so the DWBA amplitude is smaller by
-   :math:`\cos\varphi`.  For an in-plane scattering angle of
-   :math:`12^\circ` this is a two percent effect.
+Each standalone call snapshots the current structure and parent distribution.
+``with model.dwba.batch():`` reuses a snapshot across rods and channels; do not
+mutate parameters inside that context. Unsupported dissolution configurations
+raise explicitly. See :doc:`ctr_structure_factors` for material ownership,
+exhaustion, numerical tail certificates and the frozen-interface closure.
 
-Optical field amplitude
-   Every record is weighted by :math:`A_i^{\sigma_i}A_f^{\sigma_f}` of the
-   medium that contains it, not of the ambient.  A film that is denser than
-   its substrate has its own, larger critical angle, and an incidence angle
-   chosen as a safe multiple of the *substrate* critical angle can still sit on
-   the flank of the *film* resonance.  Inspect ``field_i.n`` for the
-   per-medium :math:`\delta` and ``field_i.A_plus`` and ``field_i.A_minus``
-   for the branch amplitudes actually used.
+Optical-profile coalescing retains the existing origin-based merge groups and
+0.6 Angstrom tolerance. Within each group, its coordinate is the lowest origin
+with a nonzero optical contribution. Tagged assembly checks individual signed
+reference shares, including areal inventory, before cancellation. Exactly zero
+interface subtraction records therefore cannot select the coordinate of a
+nonempty group. Arbitrarily small nonzero tails still count; a wholly empty
+group retains its lowest coordinate so empty physical regions are preserved.
+The public ``combine_profiles`` API applies the same rule to delta/beta inputs.
 
-Bulk truncation
-   The kinematical bulk series is damped by the empirical scalar
-   ``SXRDCrystal.atten``; the DWBA series is damped by
-   :math:`\mathrm{Im}\,k_z`.  Off Bragg this changes the bulk term by a small
-   percentage, which is invisible while the bulk term dominates the rod.  It
-   is not invisible where the bulk term and a surface correction nearly
-   cancel: a rough or partly dissolved surface has such near-cancellations
-   between its Bragg poles, and there a one percent change of the bulk term
-   can be the size of the whole remaining amplitude.  Match the two
-   prescriptions with ``CTRutil.attenuation_from_dwba`` before comparing.
-
-Refraction
-   The internal normal wavevectors are smaller than the vacuum ones, so a DWBA
-   feature sits at slightly larger nominal :math:`l`.  The shift is a fixed
-   small number in r.l.u. and is negligible on a smooth part of a rod.  It
-   dominates at any sharp feature, because :math:`|\mathrm{d}F/\mathrm{d}l|`
-   is then large compared with :math:`|F|`.  The shift is medium dependent:
-   a bulk Bragg pole follows the substrate :math:`\delta`, while the film-
-   dominated rod between the poles follows the film :math:`\delta`.
-
-``examples/CTR/RuO2_TiO2_nonspecular_DWBA.ipynb`` works this decomposition
-through for the RuO2/TiO2 Poisson dissolution family on the ``(0, 1, L)``,
-``(1, 1, L)``, and ``(2, 0, L)`` rods, and shows that once the four terms are
-accounted for, the corrected kinematical rod converges onto the DWBA rod in the
-Born limit.
-
-DWBA diagnostics tutorial
--------------------------
-
-The executed tutorial below works through the refractive-index decomposition,
-specular reflectivity, and non-specular CTRs for flat and rough RuO2/TiO2 film
-systems. Its rendered plots include the corresponding kinematical curves.
-
-.. toctree::
-   :maxdepth: 1
-
-   dwba/dwba_diagnostics
-
-Kinematical attenuation and valid L range
------------------------------------------
-
-The attenuation tutorial uses a RuO2/TiO2 model with both surface and
-interfacial roughness set to zero. It answers how to set the empirical
-kinematical `atten` exponent from the DWBA wavevectors and how to derive
-a defensible minimum exit angle and minimum :math:`L` for a
-fixed-incidence rod.
-
-.. toctree::
-   :maxdepth: 1
-
-   dwba/kinematic_attenuation
+This corrects the reproduced interface-support displacement in ordinary native
+DWBA and both dissolution optical-reference policies. Run
+``python -m benchmarks.audit_dissolution_dwba_partition --diagnose-zero-anchors``
+to compare the correction with a temporary reproduction of the old coordinate
+rule. The regression verifies this fixture, not arbitrary material repartition:
+group membership still depends on input origins, and nonzero material tails
+still affect optics. Keep the interface representation explicit and verify
+optical-profile and observable convergence before a DWBA refit.
 
 Water ambient and analytic perturbations
 ----------------------------------------
@@ -829,48 +791,90 @@ intensity ratios for rough and flat surfaces.
    dwba/layered_water_damping
    dwba/water_model_comparison
 
-Finite-film dissolution ensembles
--------------------------------------
+Comparing a DWBA rod with a kinematical rod
+--------------------------------------------
 
-``SurfaceHeightDomains.dwba`` on a surface with ``FiniteFilmBoundary``
-evaluates complete native atomic states, including
-the protected bulk, all surviving mixed-interface populations and the selected
-exposed termination. It supports the usual geometry and polarization entry
-points. ``optical_reference="state_specific"`` recomputes each state's native
-optical medium; ``"shared"`` uses the native averaged material profile and a
-common slab grid. These are different physical optical approximations, not
-interchangeable numerical settings.
+The :doc:`RuO2/TiO2 DWBA diagnostics tutorial
+<dwba/dwba_diagnostics>` works through the refractive-index split,
+specular Fresnel-plus-contrast amplitude, critical edge, extended specular
+rod, and fixed-incidence non-specular rods for flat and rough film models.
+Its executed plots compare each DWBA observable with the corresponding
+kinematical curve. A short :math:`00L` crystallinity sweep also shows the
+reflectivity through :math:`L=3` with a fixed optical profile.
 
-Amplitudes are transformed to a common ambient phase origin before mixing.
-For incoherent fraction kappa, the result is
-``(1-kappa)*abs(sum(p*A))**2 + kappa*sum(p*abs(A)**2)``. The shared-policy
-coherent endpoint equals ``crystal.dwba.evaluate(...)``. Both use the same
-all-state union optical grid, including boundaries introduced by exposed bulk.
-Native coherent kinematics do not construct optical grids or solve wavefields.
-Bare-bulk states on
-shared multilayer fields use the complete multilayer kernel, even though their
-atomic model contains only one record.
+``DWBAResult.F_h`` and ``SXRDCrystal.F`` are both amplitudes in
+electrons per reference lateral cell, and off specular they are directly
+comparable.  (Use ``F_effective`` instead when comparing on the specular rod,
+where ``F_h`` alone omits the unperturbed Fresnel amplitude.)  They are not identical even in the weak-scattering limit, and
+four separate terms account for the difference.  Three are physics and one is
+a difference of convention, so a comparison that does not separate them can be
+read the wrong way round.
 
-Each standalone call snapshots the current structure and parent distribution.
-``with model.dwba.batch():`` reuses a snapshot across rods and channels; do not
-mutate parameters inside that context. Unsupported dissolution configurations
-raise explicitly. See :doc:`ctr_structure_factors` for material ownership,
-exhaustion, numerical tail certificates and the frozen-interface closure.
+Polarization
+   The DWBA matrix element contains the bilinear polarization contraction; for
+   ``"s"`` this is :math:`P_{ss}=\cos\varphi`, available as
+   ``PreparedCTR.cos_azimuth``.  ``SXRDCrystal.F`` is a bare structure factor
+   with no polarization factor, so the DWBA amplitude is smaller by
+   :math:`\cos\varphi`.  For an in-plane scattering angle of
+   :math:`12^\circ` this is a two percent effect.
 
-Optical-profile coalescing retains the existing origin-based merge groups and
-0.6 Angstrom tolerance. Within each group, its coordinate is the lowest origin
-with a nonzero optical contribution. Tagged assembly checks individual signed
-reference shares, including areal inventory, before cancellation. Exactly zero
-interface subtraction records therefore cannot select the coordinate of a
-nonempty group. Arbitrarily small nonzero tails still count; a wholly empty
-group retains its lowest coordinate so empty physical regions are preserved.
-The public ``combine_profiles`` API applies the same rule to delta/beta inputs.
+Optical field amplitude
+   Every record is weighted by :math:`A_i^{\sigma_i}A_f^{\sigma_f}` of the
+   medium that contains it, not of the ambient.  A film that is denser than
+   its substrate has its own, larger critical angle, and an incidence angle
+   chosen as a safe multiple of the *substrate* critical angle can still sit on
+   the flank of the *film* resonance.  Inspect ``field_i.n`` for the
+   per-medium :math:`\delta` and ``field_i.A_plus`` and ``field_i.A_minus``
+   for the branch amplitudes actually used.
 
-This corrects the reproduced interface-support displacement in ordinary native
-DWBA and both dissolution optical-reference policies. Run
-``python -m benchmarks.audit_dissolution_dwba_partition --diagnose-zero-anchors``
-to compare the correction with a temporary reproduction of the old coordinate
-rule. The regression verifies this fixture, not arbitrary material repartition:
-group membership still depends on input origins, and nonzero material tails
-still affect optics. Keep the interface representation explicit and verify
-optical-profile and observable convergence before a DWBA refit.
+Bulk truncation
+   The kinematical bulk series is damped by the empirical scalar
+   ``SXRDCrystal.atten``; the DWBA series is damped by
+   :math:`\mathrm{Im}\,k_z`.  Off Bragg this changes the bulk term by a small
+   percentage, which is invisible while the bulk term dominates the rod.  It
+   is not invisible where the bulk term and a surface correction nearly
+   cancel: a rough or partly dissolved surface has such near-cancellations
+   between its Bragg poles, and there a one percent change of the bulk term
+   can be the size of the whole remaining amplitude.  Match the two
+   prescriptions with ``CTRutil.attenuation_from_dwba`` before comparing.
+
+Refraction
+   The internal normal wavevectors are smaller than the vacuum ones, so a DWBA
+   feature sits at slightly larger nominal :math:`l`.  The shift is a fixed
+   small number in r.l.u. and is negligible on a smooth part of a rod.  It
+   dominates at any sharp feature, because :math:`|\mathrm{d}F/\mathrm{d}l|`
+   is then large compared with :math:`|F|`.  The shift is medium dependent:
+   a bulk Bragg pole follows the substrate :math:`\delta`, while the film-
+   dominated rod between the poles follows the film :math:`\delta`.
+
+``examples/CTR/RuO2_TiO2_nonspecular_DWBA.ipynb`` works this decomposition
+through for the RuO2/TiO2 Poisson dissolution family on the ``(0, 1, L)``,
+``(1, 1, L)``, and ``(2, 0, L)`` rods, and shows that once the four terms are
+accounted for, the corrected kinematical rod converges onto the DWBA rod in the
+Born limit.
+
+DWBA diagnostics tutorial
+-------------------------
+
+The executed tutorial below works through the refractive-index decomposition,
+specular reflectivity, and non-specular CTRs for flat and rough RuO2/TiO2 film
+systems. Its rendered plots include the corresponding kinematical curves.
+
+.. toctree::
+   :maxdepth: 1
+
+   dwba/dwba_diagnostics
+
+Kinematical attenuation and valid L range
+-----------------------------------------
+
+The attenuation tutorial uses a RuO2/TiO2 model with both surface and
+interfacial roughness set to zero. It answers how to set the empirical
+kinematical `atten` exponent from the DWBA wavevectors and how to derive
+a defensible minimum exit angle and minimum :math:`L` for a
+fixed-incidence rod.
+
+.. toctree::
+   :maxdepth: 1
+
+   dwba/kinematic_attenuation

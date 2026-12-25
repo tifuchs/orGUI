@@ -13,6 +13,10 @@ contrast you need to resolve.
   Compare it with DWBA over the measured range before using it to fit
   a cap, a film surface or a liquid interface.
 
+For method signatures, see the API entries for :ref:`crystal models
+<api-ctr-structure>`, :ref:`DWBA <api-dwba>` and :ref:`optical layers
+and water <api-xrr>`.
+
 .. toctree::
    :maxdepth: 1
    :numbered: 1

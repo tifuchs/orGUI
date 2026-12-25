@@ -9,6 +9,10 @@ interfaces change the density and reflectivity. The
 :doc:`worked notebook <xrr_cap_interfaces>` compares both cases with
 the same underlying crystal.
 
+.. contents:: On this page
+   :local:
+   :depth: 1
+
 Refining the crystal's optical profile with XRR
 -----------------------------------------------
 
@@ -102,34 +106,15 @@ DWBA R = 0.99275 with the recovered termination planes. The example budget there
 accepts no interval starting at that point. Apply the check to the actual
 CTR fit, uncertainty and measured range for the sample.
 
-.. _ctr-native-threads:
+Layer parameters
+----------------
 
-Native CTR threads
-------------------
-
-The native kinematic structure factors, layered DWBA record amplitudes,
-and XRR and DWBA slab solvers run serially by default. Set a process-wide
-thread limit or override it for one fit to evaluate independent scan
-points in parallel. Ordinary and prepared layered DWBA evaluations use
-the same setting. Continuous-reference water uses a separate evaluator.
-
-.. code-block:: python
-
-   from orgui.datautils.xrayutils import ctr_threads, set_default_ctr_threads
-
-   set_default_ctr_threads(8)
-   with ctr_threads(1):
-       result = least_squares(fit.weighted_residues, fit.get_parameters(),
-                              bounds=fit.get_bounds())
-
-``get_ctr_threads()`` in the same package returns the effective limit.
-The innermost context takes priority over the process default, which takes
-priority over the ``ORGUI_CTR_THREADS`` environment variable. With all three
-unset, the limit is 1. An explicit 0 lets the solver choose a thread count
-from the scan size, work per point, and available hardware threads.
-``set_default_ctr_threads(None)`` restores the environment default. Nested
-contexts restore the enclosing setting, including on exceptions. To configure
-spawned processes, set the environment variable before launching them.
+Use ``augment_film`` to densify or extend a film. Densification scales
+only the selected film's frozen contribution. Extension starts at the
+upper optical boundary of each growing terrace. A film-top cap and an
+extension both start from the original terrace boundary. If you combine
+them, set the cap offset to account for the extension. Attached water
+keeps its native separation from the solid edge as the film grows.
 
 Water above a film
 ------------------
@@ -230,16 +215,6 @@ terraces. For a negative offset it uses a conservative upper bound that
 allows the film and cap contributions to overlap fully. This can rule out
 some partially overlapping profiles. Reduce the occupied fraction only
 when the assumed packing permits it.
-
-Layer parameters
-----------------
-
-Use ``augment_film`` to densify or extend a film. Densification scales
-only the selected film's frozen contribution. Extension starts at the
-upper optical boundary of each growing terrace. A film-top cap and an
-extension both start from the original terrace boundary. If you combine
-them, set the cap offset to account for the extension. Attached water
-keeps its native separation from the solid edge as the film grows.
 
 .. _xrr-cap-interfaces:
 
@@ -657,3 +632,32 @@ isolated profile on either side. Overlapping contacts, erf transitions
 and p polarization use the sampled profile. A shared liquid contact uses
 the joint grid even with ``water_solver="native"``. Check convergence with
 both ``slab_size`` and ``water_slice_width`` for thin wet layers.
+
+.. _ctr-native-threads:
+
+Native CTR threads
+------------------
+
+The native kinematic structure factors, layered DWBA record amplitudes,
+and XRR and DWBA slab solvers run serially by default. Set a process-wide
+thread limit or override it for one fit to evaluate independent scan
+points in parallel. Ordinary and prepared layered DWBA evaluations use
+the same setting. Continuous-reference water uses a separate evaluator.
+
+.. code-block:: python
+
+   from orgui.datautils.xrayutils import ctr_threads, set_default_ctr_threads
+
+   set_default_ctr_threads(8)
+   with ctr_threads(1):
+       result = least_squares(fit.weighted_residues, fit.get_parameters(),
+                              bounds=fit.get_bounds())
+
+``get_ctr_threads()`` in the same package returns the effective limit.
+The innermost context takes priority over the process default, which takes
+priority over the ``ORGUI_CTR_THREADS`` environment variable. With all three
+unset, the limit is 1. An explicit 0 lets the solver choose a thread count
+from the scan size, work per point, and available hardware threads.
+``set_default_ctr_threads(None)`` restores the environment default. Nested
+contexts restore the enclosing setting, including on exceptions. To configure
+spawned processes, set the environment variable before launching them.

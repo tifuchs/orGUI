@@ -1,4 +1,4 @@
-CTR Resolution Modeling
+CTR resolution modeling
 =======================
 
 ``CTRresolution`` supplies optional instrumental-resolution broadening for
@@ -229,22 +229,5 @@ A complete runnable comparison using the bundled CTR reference data is in
 API reference
 -------------
 
-.. autoclass:: orgui.datautils.xrayutils.CTRresolution.ResolutionFunction
-   :members: width, weights, quadrature
-   :member-order: bysource
-
-.. autoclass:: orgui.datautils.xrayutils.CTRresolution.BoxResolution
-   :members:
-   :member-order: bysource
-
-.. autoclass:: orgui.datautils.xrayutils.CTRresolution.GaussianResolution
-   :members:
-   :member-order: bysource
-
-.. autofunction:: orgui.datautils.xrayutils.CTRresolution.fast_convolve
-
-.. autofunction:: orgui.datautils.xrayutils.CTRresolution.sample_structure_factor
-
-.. autofunction:: orgui.datautils.xrayutils.CTRresolution.fast_convolve_intensity
-
-.. autofunction:: orgui.datautils.xrayutils.CTRresolution.sample_intensity
+See :ref:`api-ctr-resolution` for the resolution functions, convolution
+and sampling methods.

@@ -1,4 +1,4 @@
-Wyckoff Symmetry And Fitting
+Wyckoff symmetry and fitting
 ============================
 
 The CTR symmetry helpers make Wyckoff information available as metadata on
@@ -416,52 +416,8 @@ Reloaded files can be queried and fitted with ``addWyckoffParameter`` and
 ``addWyckoffShift`` without PyXtal because the resolved couplings are already
 present in the file.
 
-API Reference
+API reference
 -------------
 
-.. automodule:: orgui.datautils.xrayutils.CTRsymmetry
-   :members: SurfaceCellSpec, SurfaceSymmetryModel, possible_wyckoff_positions,
-             sites_from_seed, model_from_seed, surface_unitcell_from_seed
-   :member-order: bysource
-   :no-index:
-
-.. autofunction:: orgui.datautils.xrayutils.CTRsymmetry.surface_terminations
-   :no-index:
-
-.. autofunction:: orgui.datautils.xrayutils.CTRsymmetry.structure_from_cif
-   :no-index:
-
-.. autoclass:: orgui.datautils.xrayutils.CTRsymmetry.SurfaceTermination
-   :members: build_unitcell, outermost_atoms
-   :no-index:
-
-.. autoclass:: orgui.datautils.xrayutils.CTRuc.UnitCell
-   :members: wyckoff_sites, wyckoff, set_wyckoff_atom_parameter,
-             set_wyckoff_site_parameter, wyckoff_couplings, wyckoff_site_couplings,
-             atom_wyckoff_metadata, addWyckoffParameter, addWyckoffParameters,
-             addWyckoffShift, addWyckoffShifts
-   :member-order: bysource
-   :no-index:
-
-.. autoclass:: orgui.datautils.xrayutils.CTRfilm.Film
-   :members: addWyckoffParameter, addWyckoffParameters, addWyckoffShift,
-             addWyckoffShifts
-   :member-order: bysource
-   :no-index:
-
-.. autoclass:: orgui.datautils.xrayutils.CTRfilm.EpitaxyInterface
-   :members: addWyckoffParameter, addWyckoffParameters, addWyckoffShift,
-             addWyckoffShifts
-   :member-order: bysource
-   :no-index:
-
-.. autoclass:: orgui.datautils.xrayutils.CTRfilm.PoissonSurface
-   :members: addWyckoffParameter, addWyckoffParameters, addWyckoffShift,
-             addWyckoffShifts
-   :member-order: bysource
-   :no-index:
-
-.. autoclass:: orgui.datautils.xrayutils.CTRcalc.SXRDCrystal
-   :members: addWyckoffParameter, addWyckoffShift
-   :member-order: bysource
-   :no-index:
+See :ref:`api-ctr-symmetry` for generating surface cells and
+:ref:`api-ctr-structure` for the Wyckoff methods on cells, films and crystals.
