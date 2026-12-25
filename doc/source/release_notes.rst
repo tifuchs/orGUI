@@ -9,7 +9,13 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- Optical layers and water can follow a cap's outer edge on each terrace in XRR and DWBA. Attached layers share a tanh transition by default. Choose ``interface="erf"`` for a Gaussian contact or ``share_interface=False`` to fit separate transitions.
+
+- XRR and DWBA optical layers can fit an independent inner width or a Maxwell transition at the film top. Use ``add_layer`` to fix the outer position or the deposited amount and ``layer_summary`` to inspect each terrace. Existing layers retain the shared Gaussian width.
+
 - ``CTROptimizer.toFile`` and ``fromFile`` save and restore constraints, scale policies, forward calculations and resolution settings alongside the crystal. Unevaluated unit-cell and optical-layer parameters now reload without warnings.
+
+- Fit companions store model sources and CTR data files relative to the companion, so projects stay valid when moved to another drive or mount point. Without a relative path only the file name and SHA-256 are kept, with a warning. Older absolute paths are still read, and a missing data file only warns.
 
 - XRR and DWBA now center optical slabs on atomic planes inside stacking intervals and conserve their integrated dispersion and absorption when slab widths change. This corrects film thickness and interface offsets in strained stacks. Recheck fits that used the earlier optical reference.
 

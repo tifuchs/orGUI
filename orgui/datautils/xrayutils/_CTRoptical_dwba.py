@@ -250,7 +250,9 @@ def _molecular_edit(model, state, native, prepared, mask_edges=None):
     if model is None or not isinstance(spec, _AnalyticWaterReference):
         return 0.0
     growth = tuple(model._attached_water_growth(state))
-    liquid = LiquidDisplacement(state, model.modifiers.values())
+    liquid = LiquidDisplacement(
+        state, model.modifiers.values(), attachment=model._water_attachment
+    )
     if (
         not growth
         and not liquid.masks

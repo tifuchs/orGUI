@@ -7,6 +7,16 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- Optical layers and water can follow a cap's outer edge on each terrace
+  in XRR and DWBA. Attached layers share a tanh transition by default.
+  Choose `interface="erf"` for a Gaussian contact or `share_interface=False`
+  to fit separate transitions.
+
+- XRR and DWBA optical layers can fit an independent inner width or a
+  Maxwell transition at the film top. Use `add_layer` to fix the outer
+  position or the deposited amount and `layer_summary` to inspect each
+  terrace. Existing layers retain the shared Gaussian width.
+
 - `CTROptimizer.toFile` and `fromFile` save and restore constraints, scale
   policies, forward calculations and resolution settings alongside the crystal.
   Unevaluated unit-cell and optical-layer parameters now reload without warnings.

@@ -202,14 +202,21 @@ class OpticalModifierParameters:
             raise ValueError("Optical fit parameter vector has incorrect length")
         return np.split(values, np.cumsum(sizes)[:-1])
 
-    def _validated_parameter_blocks(self, values):
+    def _has_coupled_layers(self):
+        return bool(self._water_attachment) or any(
+            isinstance(m, Layer) and (m.attached or m.interface == "maxwell")
+            for m in self.modifiers.values()
+        )
+
+    def _validated_parameter_blocks(self, values, *, structure_changed=False):
         blocks = self._split_modifiers(values)
+        proposed = {}
         for mod, x in zip(self.modifiers.values(), blocks):
             # Relative parameters may link multiple fields. Validate their
             # resulting physical basis as well as the registered bounds.
             if not np.all(np.isfinite(x)):
                 raise ValueError("Fit parameters must be finite")
-            basis = mod.basis_0.copy()
+            basis = mod.basis_0.copy() if len(x) else mod.basis
             for par, value in zip(mod.parameter_list(), x):
                 if not par.limits[0] <= value <= par.limits[1]:
                     raise ValueError(f"Parameter {par.name} lies outside its limits")
@@ -218,6 +225,11 @@ class OpticalModifierParameters:
                 else:
                     basis[par.indices] += par.factors * value
             mod._validate(basis)
+            if isinstance(mod, Layer):
+                proposed[mod.name] = basis
+        # A child can move or become infeasible when *only* its parent changes.
+        if (len(values) or structure_changed) and self._has_coupled_layers():
+            self._validate_layers(self.modifiers, proposed)
         return blocks
 
     def _apply_parameter_blocks(self, blocks):
@@ -263,6 +275,8 @@ class OpticalModifierParameters:
 class Modifier(LinearFitFunctions):
     """Named optical parameters using orGUI's absolute/relative fit machinery."""
 
+    _signed_fields = frozenset({"offset"})
+
     def __init__(self, name, **values):
         super().__init__()
         self.name = name
@@ -274,16 +288,21 @@ class Modifier(LinearFitFunctions):
 
     def _validate(self, values):
         for name, value in zip(self.parameterLookup, values):
-            if not np.isfinite(value) or (name != "offset" and value < 0.0):
+            if not np.isfinite(value) or (
+                name not in self._signed_fields and value < 0.0
+            ):
                 raise ValueError(f"{self.name}.{name} is outside its physical range")
 
     def addFitParameter(self, indexarray, limits=None, **kwargs):  # noqa: N802
         """Fit selected values with physical bounds (length parameters in Å)."""
-        idx = [
-            self.parameterLookup[key] if isinstance(key, str) else int(key)
-            for key in np.atleast_1d(indexarray)
-        ]
-        nonnegative = any(self.parameterLookup_inv[i] != "offset" for i in idx)
+        try:
+            fields = [
+                key if isinstance(key, str) else self.parameterLookup_inv[int(key)]
+                for key in np.atleast_1d(indexarray)
+            ]
+        except KeyError as exc:
+            raise ValueError(f"Invalid parameter index {exc}") from exc
+        nonnegative = any(key not in self._signed_fields for key in fields)
         if limits is None:
             limits = (0.0 if nonnegative else -np.inf, np.inf)
         if limits[0] > limits[1] or (nonnegative and limits[0] < 0):
@@ -291,8 +310,11 @@ class Modifier(LinearFitFunctions):
         return super().addFitParameter(indexarray, limits=limits, **kwargs)
 
 
+_ORIGINAL_LAYER_LAYOUT = "erf|offset|thickness|electron_density|roughness"
+
+
 class Layer(Modifier):
-    """Anchored cap; material is a named film or (delta,beta) per electron/Å³."""
+    """Anchored layer with one independent geometric or inventory coordinate."""
 
     def __init__(
         self,
@@ -304,7 +326,35 @@ class Layer(Modifier):
         electron_density,
         roughness,
         volume_fraction=None,
+        *,
+        interface="erf",
+        interface_width=None,
+        equivalent_thickness=None,
+        areal_density=None,
+        outer_position=None,
+        share_interface=None,
     ):
+        self._sharing = share_interface
+        if self.attached:
+            if not isinstance(share_interface, bool):
+                raise ValueError("share_interface must be a boolean")
+            if anchor == "surface" or anchor[1] != "top":
+                raise ValueError("A layer can attach only to a parent layer's top")
+            if interface not in ("erf", "tanh"):
+                raise ValueError("An attached interface must be 'tanh' or 'erf'")
+            if share_interface and (offset != 0 or interface_width is not None):
+                raise ValueError(
+                    "A shared contact inherits its position and width. "
+                    "Set share_interface=False for offset or interface_width."
+                )
+        elif interface not in ("erf", "maxwell"):
+            raise ValueError("interface must be 'erf' or 'maxwell'")
+        if interface == "maxwell":
+            if anchor == "surface" or anchor[1] != "top":
+                raise ValueError("Maxwell interface requires a (film, 'top') anchor")
+        elif not self.share_interface:
+            self._signed_fields = self._signed_fields | {"outer_position"}
+        self._interface = interface
         self._anchor = anchor
         self._material = material if isinstance(material, str) else tuple(material)
         if volume_fraction is not None:
@@ -312,13 +362,100 @@ class Layer(Modifier):
             if not np.isfinite(volume_fraction) or not 0.0 <= volume_fraction <= 1.0:
                 raise ValueError("volume_fraction must be finite and in [0, 1]")
         self._volume_fraction = volume_fraction
-        super().__init__(
-            name,
-            offset=offset,
-            thickness=thickness,
-            electron_density=electron_density,
+        sizes = dict(
+            thickness=thickness, outer_position=outer_position,
+            equivalent_thickness=equivalent_thickness, areal_density=areal_density,
+        )
+        chosen = {key: value for key, value in sizes.items() if value is not None}
+        if len(chosen) != 1:
+            raise ValueError("Specify exactly one of " + ", ".join(sizes))
+        self._size_parameter = next(iter(chosen))
+        # Preserve the original four basis indices. A linked width follows
+        # roughness throughout a fit, including after a file round trip.
+        values = dict(
+            offset=offset, **chosen, electron_density=electron_density,
             roughness=roughness,
         )
+        if self.share_interface:
+            del values["offset"]
+        if interface_width is not None:
+            values["interface_width"] = interface_width
+        super().__init__(name, **values)
+
+    @property
+    def interface(self):
+        """Return the inner interface model, erf, maxwell or tanh."""
+        return self._interface
+
+    @property
+    def attached(self):
+        """Whether the anchor is another optical layer."""
+        return self._sharing is not None
+
+    @property
+    def share_interface(self):
+        """Whether this layer shares its parent's falling edge."""
+        return self._sharing is True
+
+    @property
+    def size_parameter(self):
+        """Return the active geometry (Å) or amount (Å or e/Å²) fit key."""
+        return self._size_parameter
+
+    def _validate(self, values):
+        super()._validate(values)
+        index = self.parameterLookup
+        size = values[index[self.size_parameter]]
+        if self.size_parameter == "areal_density" and size > 0:
+            if values[index["electron_density"]] == 0:
+                raise ValueError(
+                    "Positive areal_density requires positive electron_density"
+                )
+        if (
+            self.interface == "erf"
+            and not self.attached
+            and self.size_parameter == "outer_position"
+            and "interface_width" not in index
+            and size < values[index["offset"]]
+        ):
+            raise ValueError("Linked erf outer_position must be at least offset")
+
+    def _fit_layout(self):
+        prefix = ""
+        if self.attached:
+            prefix = f"parent={self.anchor[0]}|shared={self.share_interface}|"
+        return prefix + "|".join((self.interface, *self.parameterLookup))
+
+    def parametersToDict(self):  # noqa: N802
+        """Record the meaning of indexed fit targets for extended layer fits."""
+        result = super().parametersToDict()
+        if self._fit_layout() != _ORIGINAL_LAYER_LAYOUT:
+            result["layer_layout"] = self._fit_layout()
+        return result
+
+    def parametersFromDict(self, d, override_values=True):  # noqa: N802
+        """Require the fit companion to use the model's interface and basis."""
+        if (
+            d.get("layer_layout", _ORIGINAL_LAYER_LAYOUT) != self._fit_layout()
+            or np.shape(d["basis_0"]) != self.basis.shape
+        ):
+            raise ValueError(f"Optical layer {self.name!r} has a different fit layout")
+        super().parametersFromDict(d, override_values)
+
+    def _fields(self, basis=None):
+        values = self.basis if basis is None else basis
+        fields = dict(zip(self.parameterLookup, values, strict=True))
+        fields.setdefault("offset", 0.0)
+        fields.setdefault("interface_width", None)
+        return dict(interface=self.interface, **fields)
+
+    def _resolve(self, state, basis=None):
+        from ._CTRoptical_layer_shapes import _resolve_layer
+
+        film_density = None
+        if self.interface == "maxwell":
+            film_density = state.films[self.anchor[0]].material_density
+        return _resolve_layer(film_density=film_density, **self._fields(basis))
 
     @property
     def anchor(self):
@@ -335,8 +472,27 @@ class Layer(Modifier):
         """Return the explicit cap occupancy, or None to use named-material density."""
         return self._volume_fraction
 
-    def liquid_exclusion(self, state):
+    def liquid_exclusion(self, state, basis=None, *, solution=None):
         """Return the fraction of liquid replaced on this cap's local footprint."""
+        fraction = self._nominal_fraction(state, basis)
+        if fraction and self.interface == "maxwell":
+            values = self.basis if basis is None else basis
+            if values[self.parameterLookup["electron_density"]] == 0:
+                raise ValueError(
+                    "Maxwell volume_fraction > 0 requires positive electron_density"
+                )
+            # A transition can start above the cap's nominal density. Validate
+            # packing before terrace averaging or mesh-dependent clipping.
+            if solution is None:
+                solution = self._resolve(state, basis)
+            if not solution.empty and fraction * solution.maximum_fraction > 1 + 1e-12:
+                raise ValueError(
+                    "Maxwell volume_fraction can exceed full occupancy at contact. "
+                    "Reduce volume_fraction or use zero for additive excess."
+                )
+        return fraction
+
+    def _nominal_fraction(self, state, basis):
         if self.volume_fraction is not None:
             return self.volume_fraction
         if not isinstance(self.material, str):
@@ -344,7 +500,8 @@ class Layer(Modifier):
                 "Wet cap with optical factors needs explicit volume_fraction"
             )
         bulk = state.films[self.material].material_density
-        density = self.basis[self.parameterLookup["electron_density"]]
+        values = self.basis if basis is None else basis
+        density = values[self.parameterLookup["electron_density"]]
         if bulk <= 0.0 or density > bulk * (1.0 + 1e-12):
             raise ValueError(
                 "Wet cap density exceeds named material density; "
@@ -352,32 +509,17 @@ class Layer(Modifier):
             )
         return min(1.0, density / bulk)
 
-    def occupied(self, state):
-        """Yield (shape, covered area, terrace top) for local water exclusion."""
-        offset, thickness, _, sigma = self.basis
-        if not thickness:
-            return
+    def _anchors(self, state):
+        """Yield anchor height, conditional weight and physical terrace top."""
         if self.anchor == "surface":
-            yield _Box(state.surface_z + offset, thickness, sigma), 1.0, None
+            yield state.surface_z, 1.0, None
         else:
             name, edge = self.anchor
             film = state.films[name]
             for height, weight in zip(film.growth_heights, film.growth_weights):
                 if weight:
                     start = height if edge == "top" else film.bottom
-                    yield _Box(start + offset, thickness, sigma), weight, height
-
-    def additions(self, state):
-        density = self.basis[self.parameterLookup["electron_density"]]
-        if density == 0.0:
-            return
-        optics = (
-            state.films[self.material].material_optics
-            if isinstance(self.material, str)
-            else self.material
-        )
-        for shape, weight, _ in self.occupied(state):
-            yield shape, density * weight, optics
+                    yield start, weight, height
 
 
 class FilmGain(Modifier):
@@ -412,6 +554,10 @@ def _modifier_to_config(modifier):
         **{k: float(modifier.basis[i]) for k, i in modifier.parameterLookup.items()},
     }
     if isinstance(modifier, Layer):
+        if modifier.attached:
+            config["share_interface"] = modifier.share_interface
+        if modifier.attached or modifier.interface != "erf":
+            config["interface"] = modifier.interface
         return dict(
             config, kind="layer", anchor=modifier.anchor, material=modifier.material,
             volume_fraction=modifier.volume_fraction,
@@ -440,5 +586,8 @@ def _modifier_from_config(entry):
                     or material[1] < 0):
                 raise ValueError("Invalid persisted optical material coefficients")
             config["material"] = tuple(material)
+        config.setdefault("thickness", None)
+        if config.get("share_interface") is True:
+            config.setdefault("offset", 0.0)
         return Layer(**config)
     raise ValueError(f"Unknown optical modifier kind {kind!r}")

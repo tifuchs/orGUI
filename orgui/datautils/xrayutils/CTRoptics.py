@@ -76,6 +76,14 @@ class StratifiedProfile:
     continuous: object = None
     # Rows 1..periodic_layers span one inward-repeating cell above boundary 0.
     periodic_layers: int = 0
+    # Optional constant-media equivalent for isolated s-polarized tanh
+    # contacts. Keep the sampled density available for plots and p fields.
+    analytic_s: object = None
+
+    def _for_polarization(self, polarization):
+        if polarization == "s" and self.analytic_s is not None:
+            return self.analytic_s
+        return self
 
     def _rows_at(self, z):
         """Locate points on the explicit grid or in a translated bulk cell."""
@@ -167,6 +175,10 @@ class StratifiedProfile:
             merging adjacent finite slabs for reflection. Zero merges identical
             media. Continuous solvers apply it only to homogeneous intervals.
         """
+        if self.analytic_s is not None and polarization == "s":
+            return self.analytic_s.reflection_amplitude(
+                energy_eV, alpha, polarization, slab_skip_rtol=slab_skip_rtol
+            )
         if self.continuous is not None:
             angles = np.asarray(alpha, dtype=float)
             with slab_skipping(_slab_rtol(slab_skip_rtol)):

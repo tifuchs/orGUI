@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.special import ndtr
 
-from ._CTRoptical_modifiers import FilmGain, Layer, _Growth, _log_loss
+from ._CTRoptical_modifiers import FilmGain, _Growth, _log_loss
+from ._CTRoptical_stack import _stack_groups
 
 
 def _rough_translation(column, edges, mean, width):
@@ -141,11 +142,12 @@ def _baseline_column(edges, values, base):
 class LiquidDisplacement:
     """Local terrace registration plus geometric exclusion of independent liquid."""
 
-    def __init__(self, state, modifiers):
+    def __init__(self, state, modifiers, *, attachment=None, stacks=None):
         water = state.water
         self.old = np.column_stack([water.delta_beta, water.rho])
         self.columns = {}
         self.masks = []
+        self.contact = None
 
         def column(top, index, weight):
             key = (top, index)
@@ -175,26 +177,42 @@ class LiquidDisplacement:
                         mask.append((_Growth(top, mean, width), weight))
                 if mask:
                     self.masks.append(mask)
-            elif isinstance(mod, Layer):
-                if not mod.basis[mod.parameterLookup["thickness"]]:
+
+        if stacks is None:
+            stacks = _stack_groups(state, modifiers, attachment)
+        for stack in stacks:
+            if (attachment and attachment["share_interface"]
+                    and stack[-1].layer.name == attachment["layer"]):
+                # The liquid onset is already the upper side of this contact.
+                # A second exclusion would turn P into P² at a full interface.
+                self.contact = stack[-1]
+                continue
+            anchor = stack[0].root.anchor
+            local = anchor != "surface" and anchor[0] == water.attached_film
+            # Sum complementary occupations *before* excluding liquid. Only
+            # independent groups multiply the fractions of water remaining.
+            mask = []
+            by_column = {}
+            for placed in stack:
+                if placed.result.empty:
                     continue
-                fraction = mod.liquid_exclusion(state)
+                fraction = placed.fraction()
                 if not fraction:
                     continue
-                local = mod.anchor != "surface" and mod.anchor[0] == water.attached_film
-                mask = []
-                occupied = list(mod.occupied(state))
                 if local:
-                    film = state.films[mod.anchor[0]]
-                    terraces = _attached_terraces(water, film)
-                    for (shape, _, _), (top, index, weight) in zip(
-                        occupied, terraces, strict=True
+                    terraces = _attached_terraces(water, state.films[anchor[0]])
+                    for (shape, _, _), key in zip(
+                        placed.occupied(), terraces, strict=True
                     ):
-                        column(top, index, weight).masks.append([(shape, fraction)])
+                        by_column.setdefault(key, []).append((shape, fraction))
                 else:
-                    mask.extend((shape, fraction * area) for shape, area, _ in occupied)
-                    if mask:
-                        self.masks.append(mask)
+                    mask.extend(
+                        (shape, fraction * area) for shape, area, _ in placed.occupied()
+                    )
+            for key, pieces in by_column.items():
+                column(*key).masks.append(pieces)
+            if mask:
+                self.masks.append(mask)
 
     def edges(self, step):
         for column in self.columns.values():
@@ -210,11 +228,59 @@ class LiquidDisplacement:
         """Return signed liquid-only changes (delta, beta, e/Å³) on the slab grid."""
         original = self.old[row]
         change = np.zeros_like(original)
+        if self.contact is not None:
+            change[1:-1] = self._shared_change(edges, original[1:-1])
         for column in self.columns.values():
             change += column.weight * column.difference(edges, centers)
         if self.masks:
             available = _remaining(self.masks, edges)
             change += (available - 1.0)[:, None] * (original + change)
+        return change
+
+    def _shared_change(self, edges, original):
+        """Pass only the volume surviving all earlier contacts to the liquid."""
+        from ._CTRoptical_stack_shapes import _stack_ambient
+
+        water = self.contact.state.water
+        scale = water.rho[-1] / water.bulk_rho if water.bulk_rho else 0.0
+        anchors = list(self.contact.anchors())
+        if not anchors or not scale:
+            return np.zeros_like(original)
+        bulk = np.r_[water.bulk_delta_beta, water.bulk_rho]
+        ambient = sum(
+            weight * _stack_ambient(self.contact.result, z).averages(edges)
+            for z, weight, _ in anchors
+        )
+        # Placements on uncovered terraces follow the original water plane.
+        # The binding lists the occupied terraces first, in film order.
+        for i in range(len(anchors), len(water.probabilities)):
+            cuts, optics, rho = water.column_at(i)
+            values = np.column_stack([optics, rho])
+            # Use the original local column average, including split slabs.
+            bounds, column = _baseline_column(cuts, values, edges)
+            centers = edges[:-1] + np.diff(edges) / 2
+            ambient += water.probabilities[i] * (
+                column[np.searchsorted(bounds, centers), 2] / water.bulk_rho
+            )
+        change = (scale * ambient)[:, None] * bulk - original
+        if water.reference_kind == "erf":
+            # Preserve the numerical reference's molecular form factors and
+            # adsorption. Correct only overlap of the continuum step.
+            from ._CTRoptical_stack_shapes import _Gate, _StackShape
+
+            height = self.contact.result.outer_position
+            layer = self.contact.layer
+            width = self.contact.basis[layer.parameterLookup["roughness"]]
+            free = _StackShape((_Gate(height, width, "erf"),), None)
+            correction = sum(
+                weight * (
+                    _stack_ambient(self.contact.result, z).averages(edges)
+                    - free.averages(edges - z)
+                ) for z, weight, _ in anchors
+            )
+            native = self.contact.state.native_profile.continuous.water
+            count = 3 if native.adsorption and native.basis[4] else 2
+            change[:, :count] = (scale * correction)[:, None] * bulk[:count]
         return change
 
 

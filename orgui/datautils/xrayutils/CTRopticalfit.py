@@ -10,10 +10,65 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from . import CTRoptics
+from ._CTRoptical_contacts import _analytical_profile, _contacts
 from ._CTRoptical_liquid import LiquidDisplacement, attached_water_growth
 from ._CTRoptical_modifiers import FilmGain, Layer, OpticalModifierParameters
 from ._CTRoptical_snapshot import freeze_model
+from ._CTRoptical_stack import _stack_groups
 from ._CTRslabs import _slab_rtol, _width, get_default_slab_size, slab_skipping
+
+
+@dataclass(frozen=True)
+class LayerTerrace:
+    """Local layer before multiplication by the joint area weight.
+
+    Positions are in Å relative to the anchor, except for the absolute
+    ``anchor_height``. Densities integrated over depth are in e/Å².
+    ``outer_parameter`` is the Maxwell parameter L or the erf midpoint.
+    Undefined quantities, e.g. an absent edge, are ``None``.
+    """
+
+    domain_id: tuple
+    state_id: object
+    anchor_height: float
+    weight: float
+    outer_position: float | None
+    outer_parameter: float | None
+    areal_density: float
+    equivalent_thickness: float | None
+    below_areal_density: float
+    minimum_areal_density: float
+    minimum_outer_position: float | None
+
+
+@dataclass(frozen=True)
+class LayerSummary:
+    """Resolved size and area-weighted inventory for one optical layer."""
+
+    size_parameter: str
+    terraces: tuple[LayerTerrace, ...]
+
+    @property
+    def areal_density(self) -> float:
+        """Return the added electron count in e/Å² of the whole specimen."""
+        return sum((t.weight * t.areal_density for t in self.terraces), 0.0)
+
+    @property
+    def feasibility_margin(self) -> float | None:
+        """Return the smallest local excess above the lower size limit.
+
+        For either geometry input this is the outer height margin in Å.
+        For either amount input it is the inventory margin in e/Å².
+        Return None if no terrace has a corresponding limit.
+        """
+        if self.size_parameter in ("thickness", "outer_position"):
+            margins = (
+                t.outer_position - t.minimum_outer_position for t in self.terraces
+                if t.minimum_outer_position is not None and t.outer_position is not None
+            )
+        else:
+            margins = (t.areal_density - t.minimum_areal_density for t in self.terraces)
+        return min(margins, default=None)
 
 
 @dataclass(frozen=True)
@@ -108,6 +163,7 @@ def _identity(profile):
         profile.boundaries.tobytes(),
         profile.values[:, 1:].tobytes(),
         continuous.fingerprint if continuous is not None else None,
+        profile.analytic_s.continuous.fingerprint if profile.analytic_s else None,
     )
 
 
@@ -141,15 +197,24 @@ def _state_key(state):
     return _identity(state.profile), state.surface_z, films, water
 
 
-def _render_state(state, modifiers, step):
+def _render_state(state, modifiers, step, stacks, attachment, contacts):
     baseline = state.profile
-    pieces = [piece for mod in modifiers for piece in mod.additions(state)]
+    pieces = [
+        piece for mod in modifiers if isinstance(mod, FilmGain)
+        for piece in mod.additions(state)
+    ]
+    for stack in stacks:
+        for placed in stack:
+            pieces.extend(placed.additions())
     gains = [
         (state.films[m.name], m.basis[0])
         for m in modifiers
         if isinstance(m, FilmGain) and m.basis[0] and np.any(state.films[m.name].rho)
     ]
-    liquid = LiquidDisplacement(state, modifiers) if state.water is not None else None
+    liquid = (
+        LiquidDisplacement(state, modifiers, attachment=attachment, stacks=stacks)
+        if state.water is not None else None
+    )
     wet_edges = list(liquid.edges(step)) if liquid is not None else []
     if not pieces and not gains and not wet_edges:
         return (
@@ -158,10 +223,10 @@ def _render_state(state, modifiers, step):
             _readonly(np.zeros_like(baseline.values[:, 1:])),
             _readonly(np.zeros(len(baseline.z))),
         )
-    edges, z = _grid(
-        [*(shape.edges(step) for shape, _, _ in pieces), *wet_edges],
-        baseline.boundaries,
-    )
+    grids = [*(shape.edges(step) for shape, _, _ in pieces), *wet_edges]
+    if contacts:
+        grids.append([contact[0] for contact in contacts])
+    edges, z = _grid(grids, baseline.boundaries)
     if baseline.periodic_layers:
         edges, _ = baseline._extend_bulk_grid(edges)
         edges, z = _grid([], edges)
@@ -176,7 +241,7 @@ def _render_state(state, modifiers, step):
         rho[1:-1] += added
         optical[1:-1] += added[:, None] * optics
     liquid_rho = np.zeros(len(z))
-    if wet_edges:
+    if liquid is not None and (wet_edges or liquid.contact is not None):
         change = liquid.difference(edges, z, row)
         optical += change[:, :2]
         liquid_rho = change[:, 2]
@@ -274,19 +339,26 @@ class OpticalProfileModel(OpticalModifierParameters):
             get_default_slab_size() if slice_width is None else slice_width
         )
         self.modifiers = {}
+        self._water_attachment = None
+        self._water_source = None
         self._render_key = None
         self._groups = ()
         self._amplitudes = {}
         self._stack_keys = {}
+        self._state_ids = self._state_indices(snapshot)
+
+    @staticmethod
+    def _state_indices(snapshot):
         # Numeric fingerprints are computed once. Keep only compact IDs when
         # distinct domain labels share the same profile and material state.
         keys = {}
-        self._state_ids = []
+        state_ids = []
         for group in snapshot.groups:
             ids = []
             for state in group.states:
                 ids.append(keys.setdefault(_state_key(state), len(keys)))
-            self._state_ids.append(ids)
+            state_ids.append(ids)
+        return state_ids
 
     @classmethod
     def from_model(
@@ -330,7 +402,40 @@ class OpticalProfileModel(OpticalModifierParameters):
         optical._use_native_baseline = owner.dwba.profile.water_solver == "native"
         optical.domain_id = copy.deepcopy(domain_id)
         optical.modifiers = copy.deepcopy(getattr(owner, "_optical_modifiers", {}))
+        optical._bind_attachment(model)
         return optical
+
+    def _attachment_key(self):
+        return tuple(
+            (m.name, m.anchor, m.interface, m.size_parameter, m.share_interface,
+             tuple(m.basis)) for m in self.modifiers.values() if isinstance(m, Layer)
+        )
+
+    def _bind_attachment(self, source):
+        """Retain frozen structural inputs for re-positioning a bound liquid."""
+        owner = getattr(source, "coherent_model", source)
+        attachment = getattr(owner, "_optical_water_attachment", None)
+        if attachment:
+            self._water_attachment = attachment.copy()
+            self._water_key = self._attachment_key()
+            self._water_source = copy.deepcopy(source)
+
+    def _refresh_attachment(self):
+        if self._water_source is None:
+            return
+        key = self._attachment_key()
+        if key == self._water_key:
+            return
+        source = self._water_source
+        owner = getattr(source, "coherent_model", source)
+        owner._optical_modifiers = self.modifiers
+        snapshot = freeze_model(
+            source, domain_id=self.domain_id, water_slice_width=self.water_slice_width
+        )
+        self.snapshot = snapshot
+        self._state_ids = self._state_indices(snapshot)
+        self._water_key = key
+        self._render_key = None
 
     @property
     def water_slice_width(self):
@@ -346,6 +451,7 @@ class OpticalProfileModel(OpticalModifierParameters):
         other = copy.copy(self)
         memo[id(self)] = other
         other.modifiers = copy.deepcopy(self.modifiers, memo)
+        other._water_source = copy.deepcopy(self._water_source, memo)
         other._groups, other._render_key = (), None
         other._amplitudes, other._stack_keys = {}, {}
         return other
@@ -414,19 +520,44 @@ class OpticalProfileModel(OpticalModifierParameters):
         name,
         *,
         anchor,
-        thickness,
+        thickness=None,
         electron_density,
         material,
         offset=0.0,
         roughness=0.0,
         volume_fraction=None,
+        interface=None,
+        interface_width=None,
+        equivalent_thickness=None,
+        areal_density=None,
+        outer_position=None,
+        share_interface=None,
     ):
-        """Add a Gaussian-smoothed slab of density in e/Å³ and lengths in Å.
+        """Add an optical layer with lengths in Å and density in e/Å³.
+
+        Specify exactly one size. ``thickness`` sets the outer edge at
+        ``offset + thickness`` above the anchor. ``outer_position`` sets
+        that half-height directly. ``areal_density`` fixes local added
+        electrons per Å². ``equivalent_thickness`` sets the same amount
+        divided by the nominal density. For either amount the edge is solved.
+
+        The default ``interface="erf"`` with no ``interface_width`` uses
+        the original Gaussian box with shared roughness. An explicit width
+        gives independent erf edges. ``interface="maxwell"`` uses a one-sided
+        transition from the frozen material density at a named film top.
+        Its inner standard deviation defaults to ``roughness``. An explicit
+        zero gives a sharp inner edge for either model.
 
         Use ``(film_name, 'top'|'bottom')`` for a film-linked cap or
         ``'surface'`` for a blanket cap at each state's exposed solid surface.
         Material is a frozen film name or a pair of optical factors
         (delta,beta) per e/Å³ for the snapshot energy.
+
+        For an existing optical layer, use (layer_name, 'top'). Its outer
+        edge and roughness define a shared tanh contact by default. Choose
+        interface="erf" for a shared Gaussian transition. Set
+        share_interface=False for an independent rise with its own offset
+        and interface_width relative to the resolved parent edge.
 
         In liquid, ``volume_fraction`` is the fraction of the local layer
         volume excluding water. A named film defaults to the supplied layer
@@ -435,6 +566,7 @@ class OpticalProfileModel(OpticalModifierParameters):
         added at fixed liquid occupation. Overlapping cap masks exclude a
         fraction of the liquid still present in their common footprint.
         """
+        attached = False
         if anchor == "surface":
             if any(s.surface_z is None for g in self.snapshot.groups for s in g.states):
                 raise ValueError(
@@ -449,7 +581,21 @@ class OpticalProfileModel(OpticalModifierParameters):
                 raise ValueError(
                     "anchor must be 'surface' or a (film, 'top'/'bottom') pair"
                 )
-            self._check_film(anchor[0])
+            attached = isinstance(self.modifiers.get(anchor[0]), Layer)
+            if attached:
+                if any(
+                    anchor[0] in s.films for g in self.snapshot.groups for s in g.states
+                ):
+                    raise ValueError(f"Ambiguous film and layer anchor {anchor[0]!r}")
+            else:
+                self._check_film(anchor[0])
+        if attached:
+            if share_interface is None:
+                share_interface = True
+        elif share_interface is not None:
+            raise ValueError("share_interface requires an optical parent layer")
+        if interface is None:
+            interface = "tanh" if attached else "erf"
         if isinstance(material, str):
             self._check_film(material)
         else:
@@ -471,14 +617,77 @@ class OpticalProfileModel(OpticalModifierParameters):
             electron_density,
             roughness,
             volume_fraction,
+            interface=interface,
+            interface_width=interface_width,
+            equivalent_thickness=equivalent_thickness,
+            areal_density=areal_density,
+            outer_position=outer_position,
+            share_interface=share_interface,
         )
-        for group in self.snapshot.groups:
-            for state in group.states:
-                if state.water is not None:
-                    layer.liquid_exclusion(state)
+        if name in self.modifiers:
+            raise ValueError(f"Duplicate optical modifier {name!r}")
+        self._validate_layers({**self.modifiers, name: layer})
         return self._register(layer)
 
+    def _validate_layers(self, modifiers, proposed=None):
+        """Check joint layer feasibility before registering or mutating a fit."""
+        if self._water_attachment and self._water_attachment["share_interface"]:
+            from ._CTRoptical_attachment import _validate_water_width
+
+            source = self._water_source
+            owner = getattr(source, "coherent_model", source)
+            _validate_water_width(owner, self._water_attachment, modifiers, proposed)
+        for group in self.snapshot.groups:
+            for state in group.states:
+                for stack in _stack_groups(
+                    state, modifiers.values(), self._water_attachment, proposed
+                ):
+                    if (
+                        self._water_attachment
+                        and self._water_attachment["share_interface"]
+                        and stack[-1].layer.name == self._water_attachment["layer"]
+                    ):
+                        continue
+                    if state.water is not None:
+                        for item in stack:
+                            item.fraction()
+
+    def layer_summary(self, name) -> LayerSummary:
+        """Return local edges (Å) and weighted inventory (e/Å²) of one layer."""
+        layer = self.modifiers[name]
+        if not isinstance(layer, Layer):
+            raise ValueError(f"{name!r} is not an optical layer")
+        layer._validate(layer.basis)
+        rows = []
+        for group in self.snapshot.groups:
+            for state in group.states:
+                placed = next(
+                    p for stack in _stack_groups(
+                        state, self.modifiers.values(), self._water_attachment
+                    ) for p in stack if p.layer is layer
+                )
+                result = placed.result
+                for anchor, area, _ in placed.anchors():
+                    weight = group.probability * state.probability * area
+                    if not weight:
+                        continue
+                    rows.append(LayerTerrace(
+                        domain_id=group.domain_id,
+                        state_id=state.state_id,
+                        anchor_height=anchor,
+                        weight=weight,
+                        outer_position=result.outer_position,
+                        outer_parameter=result.outer_parameter,
+                        areal_density=result.areal_density,
+                        equivalent_thickness=result.equivalent_thickness,
+                        below_areal_density=result.below_areal_density,
+                        minimum_areal_density=result.minimum_areal_density,
+                        minimum_outer_position=result.minimum_outer_position,
+                    ))
+        return LayerSummary(layer.size_parameter, tuple(rows))
+
     def _rendered_groups(self):
+        self._refresh_attachment()
         key = (
             self.slice_width,
             # Keep each modifier itself in the key. A removed layer and a new
@@ -491,19 +700,29 @@ class OpticalProfileModel(OpticalModifierParameters):
             modifier._validate(modifier.basis)
         rendered = {}
         groups = []
+        shared_water = (
+            self._water_attachment and self._water_attachment["share_interface"]
+        )
         for group, ids in zip(self.snapshot.groups, self._state_ids):
             states = []
             for state, idx in zip(group.states, ids):
                 if idx not in rendered:
+                    stacks = tuple(_stack_groups(
+                        state, self.modifiers.values(), self._water_attachment
+                    ))
+                    contacts = list(_contacts(stacks, self._water_attachment))
                     values = _render_state(
-                        state, self.modifiers.values(), self.slice_width
+                        state, self.modifiers.values(), self.slice_width, stacks,
+                        self._water_attachment, contacts,
                     )
-                    rendered[idx] = (
-                        *values,
-                        _propagation_profile(values[0], state.profile),
-                    )
+                    propagation = _propagation_profile(values[0], state.profile)
+                    if not self._use_native_baseline or not state.water or shared_water:
+                        propagation = _analytical_profile(
+                            propagation, contacts, state, self.energy_eV
+                        )
+                    rendered[idx] = (*values, propagation)
                 total, rho, optics, liquid_rho, propagation = rendered[idx]
-                if self._use_native_baseline:
+                if self._use_native_baseline and not shared_water:
                     propagation = _native_with_edits(
                         state.native_profile, state.profile, propagation
                     )
@@ -523,7 +742,8 @@ class OpticalProfileModel(OpticalModifierParameters):
                 )
             states = tuple(states)
             common = _common_profile(group, states)
-            if self._use_native_baseline and group.optical_reference != "single":
+            if (self._use_native_baseline and not shared_water
+                    and group.optical_reference != "single"):
                 common = _native_with_edits(group.native_profile, group.common, common)
             groups.append((group, common, states))
         self._groups = tuple(groups)
@@ -730,6 +950,7 @@ class CrystalOpticalProfile(OpticalModifierParameters):
             not evaluator.has_water and not self._crystal._uses_optical_profile()
         )
         evaluator.domain_id = copy.deepcopy(domain_id)
+        evaluator._bind_attachment(source)
         return evaluator
 
     def _input_key(self):
@@ -740,6 +961,12 @@ class CrystalOpticalProfile(OpticalModifierParameters):
         crystal = self._crystal
         structural = {k: v for k, v in vars(crystal).items()
                       if k != "_dwba_state" and not k.startswith("_optical_")}
+        if binding := getattr(crystal, "_optical_water_attachment", None):
+            structural["water_attachment"] = binding
+            structural["water_stack"] = [
+                (m.name, m.anchor, m.interface, m.size_parameter, m.share_interface,
+                 m.basis) for m in self.modifiers.values() if isinstance(m, Layer)
+            ]
         if self._source is not crystal:
             structural["ensemble"] = {
                 k: v for k, v in vars(self._source).items()
@@ -800,15 +1027,62 @@ class CrystalOpticalProfile(OpticalModifierParameters):
         )
 
     def add_layer(
-        self, name, *, anchor, thickness, electron_density, material, offset=0.0,
-        roughness=0.0, volume_fraction=None,
+        self, name, *, anchor, thickness=None, electron_density, material, offset=0.0,
+        roughness=0.0, volume_fraction=None, interface=None, interface_width=None,
+        equivalent_thickness=None, areal_density=None, outer_position=None,
+        share_interface=None,
     ):
-        """Register an anchored smooth layer (lengths in Å, density in e/Å³)."""
+        """Register an optical layer on the crystal or an earlier layer.
+
+        Supply one of ``thickness``, ``outer_position``, ``equivalent_thickness``
+        (Å) or ``areal_density`` (e/Å²). Electron density is in e/Å³ and
+        lengths are in Å. See :meth:`OpticalProfileModel.add_layer` for the
+        interface, offset and width conventions.
+        """
         return self._evaluator().add_layer(
             name, anchor=anchor, thickness=thickness, electron_density=electron_density,
             material=material, offset=offset, roughness=roughness,
-            volume_fraction=volume_fraction,
+            volume_fraction=volume_fraction, interface=interface,
+            interface_width=interface_width, equivalent_thickness=equivalent_thickness,
+            areal_density=areal_density, outer_position=outer_position,
+            share_interface=share_interface,
         )
+
+    @property
+    def _water_attachment(self):
+        return getattr(self._crystal, "_optical_water_attachment", None)
+
+    def attach_water(self, water, *, anchor=None, share_interface=True):
+        """Bind water to (layer_name, 'top') or detach with None.
+
+        A shared contact uses the parent's outer position and roughness in Å.
+        Set share_interface=False to apply the water model's own fractional
+        offset and width relative to the moving parent edge.
+        """
+        from ._CTRoptical_attachment import attach_water
+
+        return attach_water(self, water, anchor=anchor, share_interface=share_interface)
+
+    def _validate_layers(self, modifiers, proposed=None):
+        self._evaluator()._validate_layers(modifiers, proposed)
+
+    def _validated_crystal_blocks(self, structure, values):
+        # A lattice or occupancy trial can change the minimum Maxwell
+        # inventory. Test that joint proposal against the proposed film
+        # before committing either block to the live crystal.
+        if len(structure) and self._has_coupled_layers():
+            current = self._crystal.getInitialParameters()[:len(structure)]
+            if not np.array_equal(structure, current):
+                trial = copy.deepcopy(self._crystal)
+                trial._set_structural_parameters(structure)
+                return trial._live_optical_profile()._validated_parameter_blocks(
+                    values, structure_changed=True
+                )
+        return self._validated_parameter_blocks(values)
+
+    def layer_summary(self, name) -> LayerSummary:
+        """Resolve local edges (Å) and added electrons per Å² of one layer."""
+        return self._evaluator().layer_summary(name)
 
     def stratified_optical_profile(self):
         """Return the current single propagation stack, ordered substrate to ambient."""

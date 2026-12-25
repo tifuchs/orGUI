@@ -1908,8 +1908,14 @@ class SXRDCrystal(_IncCrystal):
         if getattr(self, "_optical_modifiers", None):
             optical = self._live_optical_profile()
             end = self.fit_metadata_cache["structural_count"]
-            blocks = optical._validated_parameter_blocks(x[end:])
+            blocks = optical._validated_crystal_blocks(x[:end], x[end:])
             x = x[:end]
+        self._set_structural_parameters(x)
+        if optical is not None:
+            optical._apply_parameter_blocks(blocks)
+
+    def _set_structural_parameters(self, x):
+        """Apply the structural block, including lattice and domain changes."""
         changed = []
         for owner, cell, axis, index in self.fit_metadata_cache.get("lattice", ()):
             value = x[index]
@@ -1963,8 +1969,6 @@ class SXRDCrystal(_IncCrystal):
                 par.value = float(fractions[par.indices[0]])
         if changed:
             self._refresh_lattice_geometry(changed)
-        if optical is not None:
-            optical._apply_parameter_blocks(blocks)
 
     def setLimits(self, lim):
         """fit bounds.
@@ -2377,7 +2381,7 @@ class SXRDCrystal(_IncCrystal):
         """
         profile = self._optical_reference_profile(
             delta_tolerance, beta_tolerance
-        )
+        )._for_polarization(polarization)
         if profile.continuous is not None:
             return profile.continuous.solve(alpha, polarization)
         return solve_electric_field(
@@ -2512,6 +2516,8 @@ class SXRDCrystal(_IncCrystal):
                 **overrides,
                 "modifiers": [_modifier_to_config(mod) for mod in modifiers.values()],
             }
+            if binding := getattr(self, "_optical_water_attachment", None):
+                metadata["optical_profile"]["water_attachment"] = binding
         s += "// CTRModel " + json.dumps(metadata, default=_json_default) + "\n"
         if self._stack_policy is not None or version >= 2:
             self.apply_stacking()
@@ -2788,6 +2794,12 @@ class SXRDCrystal(_IncCrystal):
                 if mod.name in xtal._optical_modifiers:
                     raise ValueError(f"Duplicate optical modifier {mod.name!r}")
                 xtal._optical_modifiers[mod.name] = mod
+            from ._CTRoptical_stack import _links
+
+            binding = optical.get("water_attachment")
+            _links(xtal._optical_modifiers.values(), binding)
+            if binding is not None:
+                xtal._optical_water_attachment = binding
         if forward_model and metadata.get("wrapper") is not None:
             from .CTRincoherent import create_incoherent_model_from_config
 

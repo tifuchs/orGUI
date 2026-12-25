@@ -1175,6 +1175,16 @@ class DWBAState:
                     water._dwba_domain_scale = scale
                 water.pos_absolute += shift
                 water._dwba_domain_pose = _hash_arrays(*pose)
+            if place and (
+                getattr(self._crystal, "_optical_water_attachment", None)
+                or getattr(self._crystal, "_optical_water_parent", None)
+            ):
+                from ._CTRoptical_attachment import _placed_water
+
+                source, state = getattr(
+                    self._crystal, "_optical_water_parent", (self._crystal, None)
+                )
+                water = _placed_water(source, water, state)
             physical.append((index, water))
         return physical
 
@@ -2251,6 +2261,8 @@ class DWBAState:
                 ((group, grid, states),) = optical._rendered_groups()
             else:
                 grid = self.profile._native_reference((records, atomic_model, profile))
+            if polarization_i == polarization_f == "s":
+                grid = grid._for_polarization("s")
             atomic_model, profile = _owned_profile_reference(
                 atomic_model, profile, grid
             )
@@ -2294,7 +2306,7 @@ class DWBAState:
         )
         if (
             optical is not None or self._crystal._uses_optical_profile()
-        ) and reference.continuous is not None:
+        ) and getattr(reference.continuous, "water_index", None) is not None:
             from ._CTRoptical_dwba import _frozen_water_edit, _profile_water_key
 
             if optical is not None and states:

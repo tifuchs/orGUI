@@ -20,6 +20,7 @@ large 2D detectors.
    ub_matrix
    image_integration
    reciprocal_space_reconstruction
+   surface_xray_scattering/index
    acceleration_backends
    entry_points
    benchmarks/ctr_accel_backends

@@ -169,6 +169,63 @@ def test_cap_occupancy_and_growth_do_not_remove_same_water_twice():
     assert_allclose(model.added_areal_density(), 3.0)
 
 
+@pytest.mark.parametrize("attached", [False, True])
+@pytest.mark.parametrize("interface", ["erf", "maxwell"])
+def test_wet_layer_excludes_water_by_resolved_local_amount(attached, interface):
+    model = _wet(attached, offset=0.0, coverage=0.4)
+    model.add_layer(
+        "cap", anchor=("film", "top"), material="film",
+        electron_density=0.25, areal_density=3.0, interface=interface,
+        interface_width=0.0 if interface == "erf" else 1.0, roughness=0.5,
+    )
+    (state,) = model.state_profiles()
+    # Neither profile penetrates the film. The named bulk density is 1 e/Å³.
+    loss = state.water_delta_rho[1:-1] @ np.diff(state.total.boundaries)
+    assert_allclose(loss, -0.33 * 0.4 * 3.0, atol=1e-10)
+    assert_allclose(model.added_areal_density(), 0.4 * 3.0)
+
+
+def test_zero_span_wet_erf_layer_can_still_displace_water():
+    model = _wet(offset=0.0)
+    model.add_layer(
+        "cap", anchor=("film", "top"), material="film", electron_density=0.5,
+        thickness=0.0, interface_width=0.0, roughness=2.0,
+    )
+    (state,) = model.state_profiles()
+    loss = state.water_delta_rho[1:-1] @ np.diff(state.total.boundaries)
+    assert_allclose(loss, -0.33 * 0.5 * 2.0 / np.sqrt(2 * np.pi))
+
+
+def test_wet_maxwell_contact_packing_and_zero_displacement():
+    model = _wet(offset=0.0)
+    options = dict(
+        anchor=("film", "top"), material="film", electron_density=0.25,
+        interface="maxwell", thickness=6.0, interface_width=1.0,
+    )
+    with pytest.raises(ValueError, match="volume_fraction"):
+        model.add_layer("overfilled", volume_fraction=1.0, **options)
+    with pytest.raises(ValueError, match="electron_density"):
+        model.add_layer(
+            "undefined", volume_fraction=0.1, **{**options, "electron_density": 0.0}
+        )
+    model.add_layer("excess", volume_fraction=0.0, **options)
+    (state,) = model.state_profiles()
+    assert_array_equal(state.water_delta_rho, 0.0)
+    assert model.added_areal_density() > 0.0
+
+
+def test_zero_density_linked_box_retains_explicit_liquid_occupation():
+    model = _wet(offset=0.0)
+    model.add_layer(
+        "cap", anchor=("film", "top"), material="film", electron_density=0.0,
+        thickness=4.0, volume_fraction=0.5,
+    )
+    (state,) = model.state_profiles()
+    loss = state.water_delta_rho[1:-1] @ np.diff(state.total.boundaries)
+    assert_allclose(loss, -0.33 * 0.5 * 4.0)
+    assert model.added_areal_density() == 0.0
+
+
 def test_wet_cap_with_only_optical_coefficients_requires_occupancy():
     model = _wet(False, offset=0.0)
     options = dict(

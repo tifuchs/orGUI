@@ -599,7 +599,8 @@ class _SurfaceStatePlan:
         water._placements = placements
         return water
 
-    def _crystal(self, records, *, water=None, combine_placements=False):
+    def _crystal(self, records, *, water=None, combine_placements=False,
+                 state_index=None):
         components = {}
         # Keep domains grouped to avoid one expensive optical component per
         # atomic plane. The native UnitCell still owns all scattering math.
@@ -655,6 +656,10 @@ class _SurfaceStatePlan:
             reference_uc=source.reference_uc,
             reference_rotation=source.reference_rotation, atten=source.atten)
         crystal.enable_uc_stacking = False
+        if getattr(source, "_optical_water_attachment", None):
+            # Keep the original Film identities for optical water placement.
+            # Materialized states contain only frozen atomic components.
+            crystal._optical_water_parent = (source, state_index)
         # Materialized states inherit solver choices; anchored edits are
         # rendered by the parent against the original film identities.
         for option in ("_optical_water_solver", "_optical_slab_size",
@@ -886,7 +891,9 @@ class _SurfaceStatePlan:
             protected = {r.owner or "__bulk__" for r in self._protected
                          if r.interval in intervals and r.weight > 0}
             exposed = tuple(sorted(set(exposed) | protected))
-        crystal = self._crystal(records, water=self._placed_water(height))
+        crystal = self._crystal(
+            records, water=self._placed_water(height), state_index=index
+        )
         return _SurfaceHeightState(index, float(height), exposed, inventory, crystal)
 
     def _weighted_kinematic_records(self, indices, probabilities):
