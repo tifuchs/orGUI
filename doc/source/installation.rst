@@ -1,6 +1,10 @@
 Installation
 ============
 
+.. image:: https://img.shields.io/pypi/v/orGUI.svg
+   :target: https://pypi.org/project/orGUI/
+   :alt: Latest orGUI release on PyPI
+
 orGUI requires Python 3.10 or newer. Source installations additionally need a
 C++17 compiler; pip installs the Meson build tools automatically, while matching
 binary wheels need no compiler.

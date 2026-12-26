@@ -1,6 +1,10 @@
 orGUI documentation
 ===================
 
+.. image:: https://img.shields.io/pypi/v/orGUI.svg
+   :target: https://pypi.org/project/orGUI/
+   :alt: Latest orGUI release on PyPI
+
 Use orGUI to reduce single-crystal X-ray diffraction data, model scattering
 from surfaces and thin films, or follow a measurement from detector images
 to fitted rods.

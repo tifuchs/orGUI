@@ -62,6 +62,15 @@ html_theme_options = {
     "navbar_align": "left",
     "navbar_persistent": ["search-button"],
     "github_url": "https://github.com/tifuchs/orGUI",
+    "icon_links": [
+        {
+            "name": "PyPI",
+            "url": "https://pypi.org/project/orGUI/",
+            # PyPI logo from silx.readthedocs.io/en/v3.1.3/_static/navbar_icons/pypi.svg
+            "icon": "_static/pypi.svg",
+            "type": "local",
+        },
+    ],
     "navigation_depth": 5,
     "footer_start": ["orgui-version", "copyright"],
 }

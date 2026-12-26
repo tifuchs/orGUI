@@ -1,5 +1,5 @@
-Worked notebooks
-================
+Example notebooks
+=================
 
 Each example shows saved plots and results. To change parameters,
 download the notebook from its page and run it in Jupyter with
