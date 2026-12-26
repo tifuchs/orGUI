@@ -144,7 +144,14 @@ def render_release_notes(releases: list[ReleaseNote]) -> str:
         lines.extend(release.lines)
         lines.append("")
 
-    return "\n".join(lines).rstrip() + "\n"
+    # GitHub and Sphinx assign different anchors to numeric release headings.
+    # Link to the reST section by name so Sphinx can choose its own HTML ID.
+    page = "\n".join(lines).rstrip() + "\n"
+    for release in releases:
+        title = f"{release.version} ({release.date})"
+        fragment = re.sub(r"[^\w-]", "", title.lower().replace(" ", "-"))
+        page = page.replace(f"<#{fragment}>`_", f"<{title}_>`_")
+    return page
 
 
 def main() -> None:

@@ -410,7 +410,7 @@ Thanks to Finn Schröter (Finnjek) for the NumPy 2.x miscut fix and Bragg reflec
 1.5.0-rc.1 (2026-05-15)
 -----------------------
 
-Release candidate for v1.5.0. The full user-facing release notes are included in the final `1.5.0 <#150-2026-06-07>`_ section above.
+Release candidate for v1.5.0. The full user-facing release notes are included in the final `1.5.0 <1.5.0 (2026-06-07)_>`_ section above.
 
 1.4.1 (2026-03-27)
 ------------------

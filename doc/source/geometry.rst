@@ -264,7 +264,7 @@ The detector image is displayed with the row index increasing downwards. The
 detector is found in the same place of the reciprocal-space image.
 
 In the ordinary upward-scattering geometry the out-of-plane coordinate
-*de*creases with the row index, and the ordinate points upwards as usual. An
+*decreases* with the row index, and the ordinate points upwards as usual. An
 azimuthal reference that points the surface normal the other way — the
 inverted, downward-scattering setup used at ID31 — reverses this: ``gamma``
 comes out negative over the whole detector and :math:`q_\perp` grows towards

@@ -14,7 +14,7 @@ keeps it in sync with releases:
 - `source/release_procedure.rst`: the authoritative step-by-step release
   checklist (changelog, tagging, publishing, verification).
 - `source/developer.rst`: developer-facing toctree root.
-- `source/conf.py`: Sphinx configuration (`furo` theme, `nbsphinx`, autodoc).
+- `source/conf.py`: Sphinx configuration (PyData theme, `nbsphinx`, autodoc).
 - `generate_release_notes.py`: extracts hand-written release notes from
   `../CHANGELOG.md` into `source/release_notes.rst`.
 - `design/*.md`: engineering design records, **not** part of the Sphinx
@@ -52,11 +52,14 @@ prediction that turned out wrong is worth recording rather than deleting.
   *docstrings*; the `source/*.rst` files today are conventional Sphinx reST —
   match what is already there rather than introducing a new dialect.)
 - Before creating a new page, look for an existing one that already covers the
-  topic (e.g. reconstruction changes usually belong in
-  `reciprocal_space_reconstruction.rst`, CTR model changes in
-  `ctr_structure_factors.rst`). Prefer extending an existing page.
-- If you do add a new page, add it to the toctree in `source/index.rst` —
-  pages not listed there are unreachable from the built docs.
+  topic. Keep `ctr_structure_factors.rst` focused on amplitude normalization.
+  For CTR models and fitting, follow the topic trees in
+  `surface_xray_scattering/models.rst` and `surface_xray_scattering/refinement.rst`.
+- Add new pages to the relevant section's toctree. The top-level entries in
+  `source/index.rst` form the PyData header. The two workflow roots are
+  `data_reduction.rst` and `surface_xray_scattering/index.rst`.
+- Keep notebooks static. Save reviewed outputs before committing and leave
+  execution disabled in both Sphinx and notebook metadata.
 - State units and coordinate conventions the same way the code does. Do not
   invent a different convention for the doc page than the one in the
   docstring or `orgui/datautils/xrayutils/AGENTS.md` / `orgui/app/AGENTS.md`.

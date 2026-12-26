@@ -144,3 +144,6 @@ and the number of independent HKL points, angles, depths or profile rows cap
 the team size. With ``force=True``, each participating thread takes one
 contiguous range even for a short scan. Python model assembly and sequential
 slab recursion for an individual angle remain outside the parallel ranges.
+
+For fits that evaluate the same rods many times, see
+:ref:`ctr-performance` for amplitude caching and prepared form factors.

@@ -34,21 +34,38 @@ autodoc_default_options = {
     "show-inheritance": True,
 }
 autosummary_generate = True
+# Publish saved figures and tables. Run Python callbacks only in Jupyter.
 nbsphinx_execute = "never"
+nbsphinx_requirejs_path = ""
+nbsphinx_widgets_path = ""
+nbsphinx_prolog = """
+.. container:: notebook-download
+
+   :download:`Download notebook </{{ env.docname }}.ipynb>`
+   to run in Jupyter. This page shows saved outputs.
+"""
 
 templates_path = ["_templates"]
 exclude_patterns = [
     "**/.ipynb_checkpoints",
     "**/.virtual_documents",
+    # Draft with widget-only plots and a pixel displacement labelled in µm.
+    "parallax/sensor_thickness_corrections.ipynb",
 ]
 
 # -- Options for HTML output -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
 
-html_theme = "furo"
+html_theme = "pydata_sphinx_theme"
+html_title = "orGUI"
 html_theme_options = {
-    "sidebar_hide_name": True,
+    "navbar_align": "left",
+    "navbar_persistent": ["search-button"],
+    "github_url": "https://github.com/tifuchs/orGUI",
+    "navigation_depth": 5,
+    "footer_start": ["orgui-version", "copyright"],
 }
+html_sidebars = {"index": []}
 html_logo = "../../orgui/resources/icons/logo_v1.svg"
 html_static_path = ["_static", "../../orgui/resources/icons"]
 html_css_files = ["custom.css"]

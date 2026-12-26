@@ -1,34 +1,44 @@
-orGUI Documentation
+orGUI documentation
 ===================
 
-.. image:: https://readthedocs.org/projects/orgui/badge/?version=latest
-   :target: https://orgui.readthedocs.io/en/latest/
-   :alt: Documentation Status
+Use orGUI to reduce single-crystal X-ray diffraction data, model scattering
+from surfaces and thin films, or follow a measurement from detector images
+to fitted rods.
 
-orGUI is a GUI and analysis toolkit for surface X-ray diffraction data from
-large 2D detectors.
+.. container:: workflows
+
+   .. container:: workflow
+
+      .. rubric:: :doc:`Data reduction <data_reduction>`
+
+      Start with 2D detector images. Orient a crystal, integrate stationary
+      and rocking scans, and reconstruct reciprocal space.
+
+      :doc:`GUI overview <gui_overview>` ·
+      :doc:`Image integration <image_integration>`
+
+   .. container:: workflow
+
+      .. rubric:: :doc:`Surface X-ray scattering <surface_xray_scattering/index>`
+
+      Start with measured rods or a crystal model. Fit crystal truncation
+      rods (CTRs), compare kinematic scattering with DWBA and calculate
+      X-ray reflectivity (XRR).
+
+      :doc:`Fit measured rods <ctr_data_workflow>` ·
+      :doc:`XRR example <surface_xray_scattering/xrr_cap_interfaces>`
+
+**New to orGUI?** See :doc:`installation` for the Python package and Qt bindings.
+For Python classes and methods, see the :doc:`API reference <api>`.
 
 .. toctree::
-   :maxdepth: 2
-   :caption: Contents:
+   :hidden:
 
    installation
-   gui_overview
-   startup_configuration
-   beamline_backends
-   geometry
-   ub_matrix
-   image_integration
-   reciprocal_space_reconstruction
-   surface_xray_scattering/index
-   acceleration_backends
-   entry_points
-   benchmarks/ctr_accel_backends
-   benchmarks/ctr_zdensity_accel
-   benchmarks/roi_sum_accel
+   Data reduction <data_reduction>
+   Surface scattering <surface_xray_scattering/index>
    api
-   release_notes
-   developer
+   Project <project>
 
 AI use in development
 ---------------------

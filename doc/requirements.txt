@@ -1,5 +1,5 @@
-sphinx>=8
-furo
+sphinx>=8.2
+pydata-sphinx-theme>=0.25
 nbsphinx
 ipykernel
 PySide6

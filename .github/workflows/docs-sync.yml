@@ -87,12 +87,13 @@ jobs:
                If not, add a short prose bullet under a fitting existing or new theme
                heading matching the existing style (see the `[1.5.0]` section as the
                pattern). Do not write `###`-style generated-group headings by hand.
-            3. If the change clearly affects an existing `doc/source/*.rst` topic page
+            3. If the change clearly affects an existing topic page under `doc/source/`
                (e.g. reconstruction changes -> `reciprocal_space_reconstruction.rst`,
-               CTR model changes -> `ctr_structure_factors.rst`), check if that page
+               CTR modelling or fitting -> the relevant guide under
+               `surface_xray_scattering/`), check if that page
                already reflects it; if not, make a small, localized edit. Don't create
                a new page unless nothing existing fits, and if you do, add it to the
-               toctree in `source/index.rst`. Skip the edit if you can't verify a
+               relevant section's toctree. Skip the edit if you can't verify a
                scientific convention/unit statement from the diff — check the
                underlying code and its local `AGENTS.md` instead of guessing.
             4. Skip anything not clearly user-facing, and skip anything already

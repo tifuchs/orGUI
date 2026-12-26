@@ -7,31 +7,22 @@ crystal at the surface produces crystal truncation rods (CTRs) through
 its Bragg reflections. A surface superstructure can also produce rods
 at fractional substrate indices.
 
-**Build a model.** Start with :ref:`ctr-amplitudes` to see how the
-unit-cell and bulk amplitudes combine. Choose the surface cell and its
-atomic sites using :doc:`/wyckoff_fitting`, then define the
-:ref:`film and its interfaces <ctr-film-structure>`. For an older fit,
-check :doc:`/ctr_film_migration` before changing the termination.
+**Calculate a rod.** Start with :ref:`ctr-amplitudes` to see how the
+unit-cell and bulk amplitudes combine. For a coherent crystal,
+``SXRDCrystal.F`` gives the complex amplitude and ``SXRDCrystal.F2``
+gives its squared magnitude. Use ``F2`` for an incoherent mixture of
+domains, where there is no unique complex amplitude.
 
-**Model the exposed surface.** Use :ref:`ctr-surface-structure` for a
-rough film or a relaxed termination. The :doc:`dissolution example
-</ctr_film_dissolution>` follows specular and non-specular rods as a film
-disappears. See :ref:`ctr-domains` for averaging over terraces and
-placing water above them.
+**Check the range of the approximation.** For a fixed incidence angle,
+the :doc:`attenuation notebook </dwba/kinematic_attenuation>` compares
+the kinematic and DWBA predictions along a non-specular rod. It shows
+how to estimate the lowest exit angle at which a single bulk attenuation
+parameter works for the example film.
 
-**Fit measured rods.** Identify the :ref:`measured quantity
-<ctr-measurements>` before comparing a prediction with the data.
-The :doc:`measurement tutorial </ctr_data_workflow>` follows a rod from
-loading through fitting. Use :doc:`/ctr_resolution` to account for the
-instrumental width and :ref:`ctr-fitting` to choose scales and inspect
-the residuals.
+To calculate rods for a specific sample, :doc:`build a model <models>`
+and :doc:`fit the measured rods <refinement>`.
 
 .. toctree::
    :maxdepth: 1
 
    /ctr_structure_factors
-   /wyckoff_fitting
-   /ctr_film_migration
-   /ctr_film_dissolution
-   /ctr_data_workflow
-   /ctr_resolution

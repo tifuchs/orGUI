@@ -17,6 +17,13 @@ For a smaller installation with only the core dependencies, use:
 
    pip install orGUI
 
+For a worked example of fitting rods or calculating reflectivity, see
+:doc:`surface_xray_scattering/notebooks`. You can read the saved results
+in the documentation without installing Jupyter.
+
+Starting the GUI
+----------------
+
 Neither command installs Qt, which is large and often supplied by the
 surrounding environment. Install one binding yourself —
 `PyQt5 <https://pypi.org/project/PyQt5/>`_, `PyQt6 <https://pypi.org/project/PyQt6/>`_
@@ -50,6 +57,8 @@ restart. Conversely, ``--opengl`` (or ``--gl``) enables OpenGL for one launch.
 Machine and crystal parameters are available from the GUI through
 ``Config -> Machine parameters`` and ``Config -> Crystal parameters``.
 Example configuration files are distributed with the source code release.
+
+To reduce a scan, continue with :doc:`data_reduction`.
 
 Data Loading
 ------------

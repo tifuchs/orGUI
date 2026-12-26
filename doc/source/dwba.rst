@@ -291,9 +291,9 @@ members are not independent.
       =\frac{r_e^2\lambda^2}{A_{\mathrm{ref}}^2\sin\alpha_i\sin\alpha_f}
        \,|F_{\mathbf{h}}|^2 ,
 
-   the same relation :doc:`ctr_structure_factors` uses to convert between
-   reflectivity and structure-factor data.  :math:`R` is symmetric in the two
-   angles; ``field_intensity`` is not.
+   the same relation used to :ref:`convert between reflectivity and
+   structure factors <ctr-reflectivity-conversion>`. :math:`R` is symmetric
+   in the two angles. The value of ``field_intensity`` depends on their order.
 
    This is the primary intensity observable.  On the specular rod at small angles it is
    *exact* up to the first-order truncation in the contrast: the problem is
@@ -393,8 +393,8 @@ stored R is compared directly with :math:`\widehat R`. The optimizer never
 converts measured values or uncertainties between F and R. Signed and zero
 observations are therefore retained, while uncertainties must be finite and
 strictly positive. Analytical ``fixed``, ``scaled``, and ``global`` policies
-are applied to the prediction only; see :doc:`ctr_structure_factors` for the
-common fitting-result and grouping contract.
+are applied to the prediction only. See :ref:`ctr-fit-statistics` for the
+common fitting results and grouping rules.
 
 Geometry is measurement-owned. Without resolution, and for convolution on the
 measured L grid, point-aligned six-circle records in radians are sufficient.
@@ -573,6 +573,8 @@ exceptions. No new fit-parameter cache survives into the next batch.
 The shared-field correction basis keeps its existing complete-amplitude reuse
 without these extra native or assembled-field caches.
 
+.. _dwba-dissolution:
+
 Finite-film dissolution ensembles
 -------------------------------------
 
@@ -598,7 +600,7 @@ atomic model contains only one record.
 Each standalone call snapshots the current structure and parent distribution.
 ``with model.dwba.batch():`` reuses a snapshot across rods and channels; do not
 mutate parameters inside that context. Unsupported dissolution configurations
-raise explicitly. See :doc:`ctr_structure_factors` for material ownership,
+raise explicitly. See :ref:`ctr-dissolution` for material ownership,
 exhaustion, numerical tail certificates and the frozen-interface closure.
 
 Optical-profile coalescing retains the existing origin-based merge groups and
@@ -618,6 +620,8 @@ rule. The regression verifies this fixture, not arbitrary material repartition:
 group membership still depends on input origins, and nonzero material tails
 still affect optics. Keep the interface representation explicit and verify
 optical-profile and observable convergence before a DWBA refit.
+
+.. _dwba-water:
 
 Water ambient and analytic perturbations
 ----------------------------------------
