@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from types import MethodType, SimpleNamespace
+import io
 import json
 
 import h5py
@@ -487,6 +488,34 @@ def test_save_mixed_acceptance_across_tiles(tmp_path, monkeypatch, sparse, histo
             np.testing.assert_equal(np.isfinite(reduced[key][:]), [False, True])
         np.testing.assert_equal(
             np.isfinite(reduced["counters/croibg"][:]), [not sparse, True],
+        )
+
+
+def test_edited_bands_are_on_disk_before_reduction(tmp_path, monkeypatch):
+    """An interrupted reduction can restart with the last edited window bounds."""
+    checkpoint = tmp_path / "before_reduction.h5"
+    edited = np.linspace(0.5, 2.0, 946)
+    backing = io.BytesIO()
+    with h5py.File(backing, "w") as file:
+        source = file.create_group("scan/measurement/line")
+        bound = source.create_dataset(
+            "integration/sig/from", data=np.zeros_like(edited), compression="gzip"
+        )
+        file.flush()
+        bound[:] = edited
+        reader = _Reader(file, np.arange(10.0))
+
+        def stop_at_reduction_start(*args, **kwargs):
+            checkpoint.write_bytes(backing.getvalue())
+            raise RuntimeError("interrupted")
+
+        monkeypatch.setattr(reader, "_prepareFootprintAction", stop_at_reduction_start)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            reader.integrate()
+
+    with h5py.File(checkpoint) as saved:
+        np.testing.assert_array_equal(
+            saved["scan/measurement/line/integration/sig/from"][:], edited
         )
 
 

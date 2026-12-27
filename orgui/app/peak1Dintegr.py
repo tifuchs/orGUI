@@ -2686,6 +2686,9 @@ class RockingPeakIntegrator(qt.QMainWindow):
             raise ValueError("No rocking scan selected.")
         name = self._currentRoInfo["name"]
         h5_obj = self.database.nxfile[name]
+        # Interactive edits can resize compressed chunks. Flush both their
+        # data and HDF5 chunk indexes before starting a new reduction.
+        h5_obj.file.flush()
         stored_record = self._prepareFootprintAction(h5_obj, lazy=True)
         cnters = h5_obj["rois"]
         row_axis = "s" if "s" in cnters else "point_index"
