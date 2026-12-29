@@ -134,8 +134,9 @@ crystal unit cell, a backend file for scan loading, and explicit GUI settings.
    [Mask]
    # Optional invalid/dead-pixel mask. Path may be absolute or relative to this
    # config file. Masks are loaded with FabIO, so EDF, NumPy .npy, and other
-   # FabIO-readable 2D image formats are supported.
-   mask = ./masks/dead_pixels.edf
+   # FabIO-readable 2D image formats are supported. Uncomment and supply
+   # your own mask file to use this option.
+   # mask = ./masks/dead_pixels.edf
 
    [Mask.PixelRepair]
    # Optional conservative repair of tiny masked defects during ROI summing.
@@ -201,16 +202,17 @@ For structure-factor based calculations, add ``crystal = ...``:
    crystal = ./crystal_files/Pt_mp-126_symmetrized.cif
    refractionindex = 1.1415e-06
 
-If both ``crystal`` and explicit lattice constants are present, orGUI keeps the
-relative atomic coordinates from the crystal file and overrides the lattice
-constants with the values in the config.
+To override the lattice from ``crystal`` while keeping the relative atomic
+coordinates, supply all three lengths and all three angles. A partial set
+leaves the crystal file's lattice unchanged.
 
 Diffractometer Section
 ----------------------
 
 The ``[Diffractometer]`` section sets the instrument orientation used by the
-detector-to-reciprocal-space transform. These values are user-facing GUI/config
-values and are written in degrees.
+detector-to-reciprocal-space transform. Enter angles in degrees.
+``polarization_factor`` is the dimensionless fraction of horizontal
+polarization, from 0 to 1.
 
 .. code-block:: ini
 
@@ -287,15 +289,19 @@ The GUI mask editor can still be used interactively.
 Pixel Repair Settings
 ~~~~~~~~~~~~~~~~~~~~~
 
-``[Mask.PixelRepair]`` enables conservative repair of tiny masked defects
-during ROI summing. It is optional. Missing ``[Mask.PixelRepair]`` or
-``enabled = False`` disables repair.
+``[Mask.PixelRepair]`` controls repair of tiny masked defects during ROI
+summing. The config reader ignores this section unless ``[Mask]`` is present,
+even if the mask will be drawn in the GUI. Missing ``[Mask.PixelRepair]``
+or ``enabled = False`` disables repair.
 
 Pixel repair requires the C++ ROI backend. If repair is enabled in the config
 but the C++ backend is unavailable, orGUI logs a warning and continues without
 repair.
 
 .. code-block:: ini
+
+   [Mask]
+   mask = ./masks/dead_pixels.edf
 
    [Mask.PixelRepair]
    enabled = True

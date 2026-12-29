@@ -724,8 +724,7 @@ class DWBAResult:
     ``contributions``            stored.  Per-record ``F_atomic`` and
                                  ``F_reference``.
     ``F_atomic``                 derived.  The actual-density part of ``F_h``.
-    ``F_reference``              derived.  The planar-reference slab term,
-                                 positive, with
+    ``F_reference``              derived.  The complex slab amplitude in
                                  ``F_h == F_atomic - F_reference``.  Zero off
                                  specular.
     ``scattered_amplitude``      derived.  :math:`r_{\\mathbf{h}}`.

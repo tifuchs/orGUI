@@ -53,7 +53,8 @@ rotates a film and its cap together about the surface normal.
     reference = crystal.F2(h, k, l, cache_domains=False)
 
 ``iter_inc_domains()`` yields the names and unconditional probability of each
-complete realization. An explicit crystal population table can override the
+populated realization. Use ``include_zero=True`` to include zero-probability
+selections. An explicit crystal population table can override the
 local fractions. For a surface-height wrapper, ``height_distribution`` and
 ``iter_height_amplitudes`` expose signed structural-layer numbers for one
 orientation. Compare the complex amplitude at a given layer with the
@@ -79,10 +80,10 @@ Incoherent height domains
 -------------------------
 
 A :class:`~orgui.datautils.xrayutils.CTRfilm.PoissonSurface` describes a
-distribution of surface heights.  By default those heights are added as
-*amplitudes*, which is the coherent limit: every height lies inside one
-coherence patch, and the height distribution enters through the squared
-modulus of its characteristic function.
+distribution of surface heights. In the coherent limit, the default for
+kinematic scattering, each coherence patch samples the height distribution.
+Average the complex amplitudes over heights before taking the squared
+modulus.
 
 When the lateral height domains are large compared with the projected
 coherence area, each patch instead sees a single flat height and the patches
@@ -168,13 +169,17 @@ unchanged.  Note the approximation this carries: in a strict large-domain
 limit an overlayer would follow each domain's own height rather than the
 mean.
 
-Height states are indexed by the structural layer :math:`n` of the top filled
-layer, and the mass of that state is ``probability(n + 1)``: layer :math:`n`
-is the top filled layer exactly when the signed height change equals
-:math:`n + 1`.  The retained interval is chosen from the calculated
-probability masses and the profile's tail target, never from measured CTR
-values, and is renormalized once.  ``exact_layer_count`` (default 10) retains
-every state for a narrow distribution; it is a policy switch, not a cap.
+With the default finite boundary, height states are indexed by the signed
+change in structural layers. Index zero is the nominal Film boundary. The
+exhausted state collects the entire lower tail, and only the remaining states
+are rescaled to account for the omitted upper tail. The surface's
+``height_support`` controls the numerical budgets. See :ref:`ctr-dissolution`.
+
+With ``LegacySurfaceBoundary()``, the index :math:`n` identifies the top filled
+layer. Its mass before normalization is ``probability(n + 1)``, so the nominal
+boundary corresponds to :math:`n=-1`. For legacy Poisson surfaces,
+``exact_layer_count`` (default 10) retains every populated state for a narrow
+distribution and sets a minimum interval size for a wider one.
 
 See :ref:`api-ctr-domains` for the domain classes and :ref:`ctr-water` for
 water that follows the height of each terrace.

@@ -217,7 +217,7 @@ Reciprocal-space frames
 the sample surface. The drop-down next to the ``Q-plot`` action selects which
 frame the image is displayed in; the remaining frames are reached by undoing
 the sample rotations, following
-:math:`\vec{H} = UB^{-1}\,\Phi^{-1}\,X^{-1}\,\Omega^{-1}\,\vec{Q}_\alpha`.
+:math:`\vec{H} = (UB)^{-1}\,\Phi^{-1}\,X^{-1}\,\Omega^{-1}\,\vec{Q}_\alpha`.
 
 .. list-table::
    :header-rows: 1
@@ -251,7 +251,7 @@ sum images combine many ``omega`` angles, so the frames that undo ``omega`` are
 refused for them. ``Q_cryst`` additionally needs the orientation matrix.
 
 ``Q_cryst`` is the Cartesian reciprocal-space frame of the crystal, so it holds
-:math:`B\vec{H}`. Multiplying ``Q_phi`` by :math:`UB^{-1}`, or equivalently
+:math:`B\vec{H}`. Multiplying ``Q_phi`` by :math:`(UB)^{-1}`, or equivalently
 ``Q_cryst`` by :math:`B^{-1}`, gives the reciprocal lattice coordinates
 :math:`\vec{H} = (h, k, l)^T`, the same result as
 :meth:`~orgui.datautils.xrayutils.HKLVlieg.VliegAngles.anglesToHkl`.

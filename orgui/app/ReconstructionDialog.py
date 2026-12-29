@@ -1138,9 +1138,9 @@ class ReconstructionDialog(qt.QDialog):
             memory_tooltip,
         )
         accumulation_tooltip = (
-            "Maximum reduced-record RAM retained by each image worker before "
-            "it writes a larger Parquet segment. The global memory budget "
-            "also reserves space for sorting and Arrow conversion."
+            "Extra memory allowance per image worker when estimating how "
+            "many workers can run concurrently. Checkpoint accumulation "
+            "has a separate memory budget."
         )
         self.accumulation_memory = self._optional_spin(
             1, 1024 * 1024, accumulation_tooltip, suffix=" MiB"
@@ -1279,7 +1279,7 @@ class ReconstructionDialog(qt.QDialog):
         storage_group = qt.QGroupBox("Storage")
         storage_form = qt.QFormLayout(storage_group)
         scratch_tooltip = (
-            "Writable directory for immutable Parquet partitions and the "
+            "Writable directory for HDF5 checkpoints and the "
             "checksummed job asset bundle."
         )
         self._add_form_row(

@@ -49,8 +49,9 @@ at half maximum (FWHM). Setting both angle-dependent contributions to zero
 creates a constant function; setting all contributions to zero disables
 broadening.
 
-Angle-dependent models require angle records on their input collection. They
-can be calculated for all rods at once:
+For the standalone helpers, angle-dependent models require angle records
+on their input collection. For non-specular rods measured at a common
+fixed incidence angle, calculate them together:
 
 .. code-block:: python
 
@@ -62,6 +63,9 @@ can be calculated for all rods at once:
        fixedangle=np.deg2rad(0.1),
        fixed="in",
    )
+
+For a specular 00L scan, use ``ctrs.calcAnglesZmode(angle_calculator, fixed="eq")``
+so the incidence and exit angles vary together.
 
 Fast convolution on existing points
 -----------------------------------
@@ -168,8 +172,9 @@ where P is the central conventional polarization factor for F data and
 their uncertainties are not broadened or converted.
 
 ``calculation="convolve"`` evaluates that intensity at the existing measured
-points and applies the optimizer's convolution kernel. Point-aligned six-circle
-records in radians are sufficient, so no scan rule is required. Like
+points and applies the optimizer's convolution kernel. For dry samples,
+point-aligned six-circle records in radians suffice. With water, use a
+scan rule in the incident liquid as described in :ref:`dwba-water`. Like
 ``fast_convolve``, this mode cannot recover unresolved detail between measured
 L points.
 

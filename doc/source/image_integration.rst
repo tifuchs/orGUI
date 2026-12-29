@@ -14,14 +14,17 @@ database file.
 
 The executed :doc:`scan_mode_equivalence` notebook compares stationary,
 rocking and HKL-map integration on synthetic detector data generated from
-smooth RuO2/TiO2 thin-film CTRs, including plots of normalization and resolution
-effects. A three-frame illustration marks the stationary and rocking ROIs
+smooth RuO2/TiO2 thin-film CTRs. It uses 17.7 keV for the geometry and
+17,700 eV for atomic dispersion. Separate controls test normalization and
+resolution. A three-frame illustration marks the stationary and rocking ROIs
 and compares zero, uniform and oblique gradient Poisson backgrounds. The uniform
 background example has a peak-pixel signal-to-noise ratio of one.
 The noiseless control compares the original full-detector stationary aperture
 with the smaller ROI, displaying the latter's peak-capture loss explicitly.
 
-The notebook also reduces the complete noisy scans through all three techniques.
+All three techniques use the same noisy detector counts. Stationary integration
+uses the central frame of each scan. Rocking integration and HKL reconstruction
+use all 161 frames.
 The comparison below subtracts the known background mean and retains the
 original observed photon counts as the variance. Stationary and rocking error
 bars are read from the saved app integration results, using its ROI-mean
@@ -30,16 +33,19 @@ checkpointing and HDF5 finalization, then reduced by the structure-factor
 scripting API. That API returns no integrated uncertainty, so map points have
 no error bars. The notebook does not replace this missing production behavior
 with a separate uncertainty calculation.
-Dotted curves are each technique's noiseless result for the same
-continuous CTR, so the residual plots isolate photon noise from L resolution.
+The gray curve shows the pointwise film CTR. Dotted lines join each
+technique's noiseless results. The lower panels show deviations from those
+results, separating photon noise from differences in L resolution.
 
 .. figure:: _static/scan_mode_equivalence/noisy_ctrs.png
    :alt: Noisy CTRs with saved stationary and rocking error bars; map integral uncertainty is unavailable.
    :width: 100%
 
    Integrated RuO2/TiO2 (1,1,L) CTRs for zero, uniform and oblique gradient
-   backgrounds. Stationary and rocking show their saved one-standard-deviation
-   errors; the current map integration API supplies no integrated error.
+   backgrounds. The stationary and map markers are shifted by −0.012 and
+   +0.012 r.l.u. respectively for display. The intensity scale is linear
+   below 100 electrons² to show the full one-standard-deviation error bars
+   for stationary and rocking integration. Map uncertainties are unavailable.
 
 Sample-shape interception
 -------------------------
@@ -312,7 +318,7 @@ trajectories.
 
 This mode is the usual choice for crystal truncation rods in stationary
 rotation scans. To preview the calculated ROI positions, enable
-``View -> Show ROI``.
+``View -> show ROI``.
 
 Use ``Integration lines…`` to integrate several lines in the same scan. Each
 row has a unique ID and its own :math:`\vec{H}_0` and :math:`\vec{H}_1` in
@@ -356,8 +362,9 @@ Saved line IDs, sampled-point indices and effective step sizes identify the
 original points even when a line has no detector coverage or masked points
 are omitted.
 
-To restrict each ROI to its predicted peak, select **Limit to predicted peak**
-and enter the **Half-width** in motor degrees. A value of 5 includes both
+To restrict each ROI to its predicted peak, open **Config → Rocking integration
+window…**, select **Limit to predicted peak** and enter the **Half-width**
+in motor degrees. A value of 5 includes both
 endpoints of the interval from −5° to +5° around each prediction. A value of
 zero selects exact angle matches. Theta windows repeat every 360° and mu
 windows follow the linear mu axis. Leaving the box clear uses the full scan.
@@ -420,7 +427,9 @@ Scripts can set line collections and execution limits explicitly::
     window.roPkIntegrTab.rocking_batch_options = window.rocking_batch_options
     window.rocking_extraction()
 
-Set ``peak_window_half_width_deg`` to ``None`` to restore full scan coverage.
+Set ``peak_window_half_width_deg`` to ``None`` in ``set_integration_options``
+to restore full scan coverage. Passing ``None`` to ``rocking_extraction``
+uses the current setting.
 In windowed mode, an explicit ``frames`` value limits the maximum batch width.
 Omitting it lets the planner use the available budget up to the full scan.
 
@@ -535,16 +544,16 @@ integration. The current implementation records the applied ROI sizes,
 reciprocal-space coordinates, detector coordinates, and relevant scan metadata
 with the integrated intensities.
 
-The **polarization correction follows the detector arm**. Its per-pixel array
-is built from the calibrated geometry, which is correct only while the arm
-stays there; on a scan that drives the arm the same pixel looks in a different
-direction on every frame, and the calibrated-position value understates the
-correction by 3 % at a scattering angle of 10 degrees, 10 % at 18 and 33 % at
-30. Both integration paths therefore apply a per-frame factor that moves the
-correction onto the arm position each frame was measured at. It is exactly one
-while the arm is at its calibrated position, so a fixed-arm scan is unchanged.
-The reciprocal-space reconstruction applies the polarization per pixel and
-does not carry this correction.
+The **polarization correction follows the detector arm**. In per-pixel mode,
+both ROI integration paths adjust the calibrated correction by the ratio of
+the mean inverse polarization at the measured arm position to that at the
+calibrated position. This factor is exactly one at the calibrated position.
+For example, at the detector centre in a specular scan with the arm following
+the reflection in the plane of polarization, the correction for a fully
+polarized beam increases by about 3 % at a scattering angle of 10 degrees,
+11 % at 18 and 33 % at 30 relative to a direct-beam calibration.
+Reciprocal-space reconstruction applies polarization per pixel at the
+calibrated detector position and rejects scans with a moving detector arm.
 
 In **Corrections and normalization → Detector signal**, polarization offers
 two ROI integration methods:
@@ -1178,8 +1187,8 @@ Pixel Repair Algorithm
 ~~~~~~~~~~~~~~~~~~~~~~
 
 Pixel repair is an optional, conservative correction for tiny masked defects
-inside signal ROIs. It is configured by ``[Mask.PixelRepair]`` and is disabled
-unless that section exists and ``enabled = True``. It requires the C++ ROI
+inside signal ROIs. To enable it in the config, include ``[Mask]`` and set
+``enabled = True`` in ``[Mask.PixelRepair]``. It requires the C++ ROI
 backend. If the C++ backend is unavailable, orGUI logs a warning and continues
 without repair.
 

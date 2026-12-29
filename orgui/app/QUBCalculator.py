@@ -275,8 +275,10 @@ class QUBCalculator(qt.QSplitter):
             "solution.<br>"
             "3 or more reflections: fit one rotation to all normalized "
             "reflection vectors using the Kabsch algorithm.<br><br>"
-            "This button calculates U only. Use <i>Fit U / experiment</i> "
-            "to refine lattice or detector parameters."
+            "By default this calculates U only. If selected in "
+            "<i>fit U / experiment</i>, the common lattice scale (4 or more "
+            "reflections) or all three lattice lengths (6 or more) are "
+            "also refined. Detector parameters stay fixed."
         )
 
         vertCalUSplitter = qt.QSplitter()

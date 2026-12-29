@@ -78,7 +78,8 @@ Integration Modes
 * **Stationary reciprocal-space integration:** Integrates a scan along a line
   in reciprocal lattice coordinates, such as a crystal truncation rod (CTR).
   orGUI calculates the line intersections with the Ewald sphere and places ROIs
-  at the corresponding detector positions. Each image produces one I(hkl).
+  at the corresponding detector positions. Each image can contribute an
+  intensity for each line and Ewald-sphere intersection on the detector.
   This is the fastest way to get integrated CTRs from large 2D detectors.
 
 * **Fixed-pixel integration:** Integrates a detector ROI at a fixed pixel

@@ -2531,9 +2531,11 @@ ub : gui for UB matrix and angle calculations
     def searchPixelCoordHKL(self, hkl):
         """Find detector coordinates and image numbers for a reflection.
 
-        This calculates the two possible diffractometer solutions for ``hkl``
-        with :meth:`QUBCalculator.calcReflection`, which uses
-        :meth:`HKLVlieg.VliegAngles.anglesZmode`. The angle calculation follows
+        :meth:`QUBCalculator.calcReflection` uses
+        :meth:`HKLVlieg.VliegAngles.anglesZmode` for the two branches of a
+        ``th`` scan. For a ``mu`` scan it uses
+        :meth:`HKLVlieg.VliegAngles.anglesMuMode` at fixed theta and returns
+        the same solution in both entries. The angle calculation follows
         the six-circle geometry described by Lohmeier & Vlieg, J. Appl. Cryst.
         26, 706-716 (1993), https://doi.org/10.1107/S0021889893004868.
 
@@ -2557,9 +2559,8 @@ ub : gui for UB matrix and angle calculations
             ``xy_2`` are detector pixel coordinates as ``(x, y)``.
         :rtype: dict
 
-        .. note::
-           CLI-capable for active ``mu`` and ``th`` scans. Unsupported scan
-           axes are reported through logging and return ``None``.
+        :raises ValueError: If the scan axis is unsupported or theta varies
+            during a ``mu`` scan.
         """
         refldict = self.ubcalc.calcReflection(hkl)
         dc = self.ubcalc.detectorCal

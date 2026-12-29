@@ -21,8 +21,9 @@ is required for manual UB work:
 3. Load or enter the crystal lattice and structure model. Calculated
    reflection norms and relative intensities come from this model.
 4. Set the X-ray energy or wavelength.
-5. Set the diffractometer geometry in the advanced UB settings. For surface
-   diffraction this usually means the grazing-incidence / z-mode geometry.
+5. Check the starting orientation in ``Reciprocal space -> Edit orientation
+   matrix``. To restore a preset, select it under ``Default geometries`` and
+   click ``reset``.
 6. Set a detector mask if one is available. The automatic search can run
    without a mask, but masked-pixel rejection and mask-aware peak refinement are
    disabled. In GUI mode orGUI asks before continuing without a mask.
@@ -61,7 +62,8 @@ The ``seed UB`` button performs the following sequence:
    significant excess, convert the refined peak to a measured momentum-transfer
    norm and generate candidate ``hkl`` assignments.
 4. For each candidate ``hkl``, calculate a one-reflection ``U`` matrix using
-   the selected default geometry.
+   the z-mode assumption that the reciprocal ``L`` direction points along
+   ``z``.
 5. Predict additional allowed Bragg reflections from the trial ``U`` matrix.
 6. Refine the predicted confirmation reflection by another local
    three-dimensional peak search.
@@ -277,7 +279,7 @@ failure mode:
 ``no second Bragg peak confirmed``
    A seed candidate could be constructed, but its predicted confirmation peak
    was not found within the detector and rocking angle tolerances. Check the
-   geometry mode, current ``U`` convention, and confirmation tolerances.
+   z-mode assumption, current ``U`` convention, and confirmation tolerances.
 
 ``intensity check failed``
    The geometry looked plausible, but the observed rocking-curve intensity was
@@ -289,7 +291,7 @@ failure mode:
    The search can proceed, but bright bad pixels or detector artifacts may be
    selected as candidates. Set a mask when possible.
 
-After automatic setup, validate the result exactly as for manual UB setting:
-inspect the reference-reflection mismatch table, step through the scan with
-calculated Bragg or CTR overlays enabled, and confirm that predicted positions
-track real peaks across the detector and scan axis.
+After automatic setup, inspect the reference-reflection mismatch table. For a
+``th`` scan, step through the scan with calculated Bragg or CTR overlays enabled
+and confirm that predicted positions track real peaks across the detector and
+scan axis.

@@ -260,7 +260,7 @@ local strain due to the offset is
 .. math::
 
    \epsilon_o(z)
-   = \frac{\mathrm{d}u_C}{\mathrm{d}z}
+   = \frac{\mathrm{d}u_\kappa}{\mathrm{d}z}
    = \kappa\Delta\frac{\mathrm{d}\widehat P}{\mathrm{d}z}.
 
 This separates three named regimes:

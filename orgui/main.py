@@ -21,7 +21,7 @@
 # THE SOFTWARE.
 #
 # ###########################################################################*/
-"""Module descripiton"""
+"""Start the orGUI application or dispatch reciprocal-space reconstruction."""
 
 __author__ = "Timo Fuchs"
 __copyright__ = "Copyright 2020-2026 Timo Fuchs"
@@ -69,14 +69,10 @@ def writable_file(path: str):
 
 logger = logging.getLogger(__name__)
 
-description = """Load th scans of HESXRD reciprocal space mappings from
-single crystal surfaces. Allows maximum image calculation and setting of
-an orientation matrix for that scan. The angles for a reciprocal space
-coordinate can be subsequently calculated.
-"""
+description = """Load surface X-ray diffraction scans, determine the crystal
+orientation, calculate reflection positions and integrate detector images."""
 
-epilog = """The reflection list allows calculation of binned reciprocal
-space using the HESXRD backends of binoculars."""
+epilog = """Run orGUI rsmap --help for reciprocal-space reconstruction commands."""
 
 usage = """orGUI [options] [configfile]
        orGUI rsmap ..."""

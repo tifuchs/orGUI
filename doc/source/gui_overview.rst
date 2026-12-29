@@ -5,9 +5,9 @@ The normal graphical user interface (GUI) is organized around three main
 tasks: loading scans, inspecting detector images, and connecting image features
 to reciprocal-space coordinates for orientation and integration.
 
-The screenshot below shows the default layout after starting orGUI with
-``examples/config_minimal``. The numbered regions are the main visible working
-areas.
+The numbered regions in this screenshot identify the main working areas.
+The screenshot shows an earlier version of the backend selector and UB
+controls. Section 9 describes the current orientation and fitting buttons.
 
 .. image:: _static/orgui_gui_overview_annotated.png
    :alt: Annotated orGUI main window showing the main GUI regions
@@ -156,21 +156,18 @@ on the active interaction mode.
 
 The lower part of the ``Reciprocal space navigation`` dock contains the
 orientation and HKL tools. The visible HKL spin boxes and search action calculate
-where a requested reflection should appear. The fit options control how much
-the lattice is adjusted when calculating the orientation matrix:
+where a requested reflection should appear.
 
-``don't fit lattice``
-   Keep lattice parameters fixed and fit orientation from the selected
-   reflections.
+``Set U from reflections``
+   Calculate the orientation matrix with the detector geometry fixed.
+   By default the lattice stays fixed too. If the common scale or all three
+   lattice lengths are selected in ``fit U / experiment``, this button also
+   refines them with at least four or six reflections, respectively.
 
-``fit scale of lattice``
-   Fit a lattice scale factor when enough reflections are available.
-
-``fit all lattice parameters``
-   Fit all lattice parameters when enough reflections are available.
-
-``calculate U``
-   Calculate the orientation matrix from the current reference reflections.
+``fit U / experiment``
+   With at least three reference reflections, refine the orientation and
+   selected detector geometry parameters or lattice lengths. Fit individual
+   lengths or a common scale for all three.
 
 ``calculate miscut``
    Estimate the miscut from the deviation between the current orientation matrix
@@ -184,7 +181,7 @@ Typical First Workflow
 2. Select the scan file, scan number, and backend in the ``Scan data`` dock.
 3. Open a scan and inspect the detector image in ``Scan Image browser``.
 4. Add or edit reference reflections in ``Reciprocal space navigation``.
-5. Click ``calculate U`` and verify that calculated reflections match observed
-   image features.
+5. Click ``Set U from reflections`` and verify that calculated reflections
+   match observed image features.
 6. Switch to ``ROI integration`` in the ``Scan data`` dock, set ROI parameters,
    and integrate the desired scan.

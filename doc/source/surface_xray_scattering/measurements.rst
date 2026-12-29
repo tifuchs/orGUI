@@ -107,11 +107,12 @@ handling: Vlieg (1997) equation (63) relates them by
             {A_u^2\,\sin\alpha\,\sin\beta_\mathrm{out}}\,|F_{hkl}|^2 ,
 
 with :math:`A_u` the surface unit-cell area and
-:math:`\alpha`, :math:`\beta_\mathrm{out}` the incidence and exit angles that
-``CTRScanGeometry`` already records.
+:math:`\alpha`, :math:`\beta_\mathrm{out}` the physical incidence and exit
+angles in radians at each point. Derive them from the measured angles or
+the scan rule. ``CTRScanGeometry`` stores only the rule and any fixed angle.
 :func:`orgui.datautils.xrayutils.corrections.measurement.structure_factor_from_reflectivity`
-and its inverse implement it, so an absolutely scaled reflectivity curve and a
-set of truncation rods can be brought onto one scale before they are combined.
+returns :math:`|F_{hkl}|^2` in electron units squared from absolute
+reflectivity. Its inverse accepts the same squared quantity.
 The relation is kinematical: it does not hold near a bulk Bragg peak, nor below
 the critical angle, where the distorted-wave treatment of :doc:`/dwba` applies.
 

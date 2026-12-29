@@ -22,7 +22,7 @@ reference reflections:
 4. Enter or correct the reflection ``h``, ``k``, and ``l`` values in the
    reference-reflection table.
 5. Repeat for a second linearly independent reflection when possible.
-6. Click ``Calculate U``.
+6. Click ``Set U from reflections``.
 
 Two linearly independent reflections fully determine the orientation matrix.
 For the common surface-diffraction case, orGUI can also estimate an orientation
@@ -55,23 +55,22 @@ contains the manual tools for adjusting the selected reference reflection.
 Adding Calculated Bragg Reflections Manually
 --------------------------------------------
 
-The ``Auto UB`` group also contains ``add Bragg reflection``. This
-is a semi-manual helper for cases where a usable ``UB`` matrix already exists.
-It calculates allowed Bragg reflections from the current crystal, detector
-calibration, scan range, and current ``UB`` matrix, then orders candidates by
-how much new reciprocal-space information they add relative to the already
-selected reference reflections.
+For a ``th`` scan with a usable ``UB`` matrix and at least one reference
+reflection, enable ``View -> allowed Bragg reflections`` to calculate the
+positions. Then click ``add Bragg reflection`` in the ``Auto UB`` group.
+The helper ranks new candidates by the sum of their reciprocal-space
+distances from the existing reference reflections, largest first.
 
 The opened dialog lets the user step through the candidate list, jump to the
 predicted image, run the same local peak search used by the manual reflection
 tools, and accept selected candidates into the reference-reflection table.
-After accepting useful reflections, click ``Calculate U`` again to update the
-orientation matrix.
+After accepting useful reflections, click ``Set U from reflections`` again to
+update the orientation matrix.
 
 Expert Matrix Editing
 ---------------------
 
-The menu entry ``Reciprocal Space -> Edit orientation matrix`` opens the expert
+The menu entry ``Reciprocal space -> Edit orientation matrix`` opens the expert
 path for editing the matrix directly. This is intended for cases where the
 orientation can be inferred from known symmetry or from an already established
 experiment geometry. It is less forgiving than the reference-reflection method,
@@ -80,8 +79,8 @@ especially in grazing-incidence geometries.
 Validation
 ----------
 
-After calculating the matrix, enable ``View -> CTR reflections`` and step
-through the active scan. The calculated CTR or Bragg positions should follow the
+For a ``th`` scan, enable ``View -> CTR reflections`` or ``View -> allowed Bragg
+reflections`` and step through the scan. The calculated positions should follow the
 features in the detector images. If they do not, check the assigned ``hkl``
 values, the selected image number of each reference reflection, the detector
 calibration, and the beamline scan-axis convention.
@@ -207,7 +206,7 @@ The pixel-equivalent mismatch score is
 Thus :math:`s_i \le 1` means that the reflection mismatch is within roughly one
 local detector pixel of the current instrumental angular resolution. The
 ``Resolution`` control in the reference-reflection panel sets the maximum
-allowed value of :math:`s_i` for this absolute test. Reflections below that
-limit are marked blue to indicate that the agreement is resolution-limited.
+allowed value of :math:`s_i` for this absolute test. Reflections at or below
+that limit are marked blue to indicate that the agreement is resolution-limited.
 All other reflections keep the relative green-to-red coloring from
 :math:`r_i`.

@@ -22,7 +22,8 @@ XRR and DWBA then use the same edited propagation slabs for each physical
 state. DWBA also evaluates the crystalline scattering and any localized
 molecular-water contrast. Supply a CTRCollection of specular reflectivities
 with uncertainties in the same units, polarization metadata and measured
-angles or an equal-angle scan rule. Absolute reflectivity is the default.
+angles or an equal-angle scan rule. For a wet sample, supply the equal-angle
+rule without measured angle records. Absolute reflectivity is the default.
 For relative intensities, pass the same ``scale_policy`` to validation and
 fitting. Use ``{"R": "scaled"}`` for an independent multiplier per rod or
 ``{"R": "global"}`` when the rods share a normalization.

@@ -7,7 +7,10 @@ Surface structure on a rough Film
 ---------------------------------
 
 A ``PoissonSurface`` is stacked immediately above a ``Film`` and replaces the
-Film structure only on the fraction that is truly exposed.  Let
+Film structure only on the fraction that is truly exposed. The following
+expressions describe a Film thick enough to supply the full termination
+slab at every represented height. See :ref:`ctr-dissolution` for thinner
+states and complete exhaustion. Let
 :math:`\theta_i` be the cumulative material occupancy of structural layer
 :math:`i`, ordered from bottom to top.  Its exposed surface occupancy is
 
@@ -137,8 +140,9 @@ variant per Film-cycle state.
 Recentered Skellam surface roughness
 ------------------------------------
 
-``SkellamSurface`` adds two-sided integer-layer roughness to a ``Film`` while
-keeping its mean layer coverage fixed. Its basis is ``[t, k_up, k_down, offset]``:
+``SkellamSurface`` adds two-sided integer-layer roughness to a ``Film`` with a
+fixed mean displacement before finite-film exhaustion. Its basis is
+``[t, k_up, k_down, offset]``:
 time is in seconds, each rate is in inverse seconds for a single structural-layer
 event, and ``offset`` is the target mean displacement in structural layers.
 All parameters are fixed until selected for fitting. For a single snapshot,
@@ -155,15 +159,15 @@ For independent Poisson variables, define
    H &= X+m+B,\qquad B\sim\mathrm{Bernoulli}(f).
 
 The independent Bernoulli variable mixes two adjacent integer translations.
-Atomic planes retain their crystallographic positions. The actual mean and
-variance are
+Atomic planes retain their crystallographic positions. The parent distribution
+has mean and variance
 
 .. math::
 
    \langle H\rangle=\mathrm{offset},\qquad
    \operatorname{Var}(H)=(k_++k_-)t+f(1-f).
 
-In the repository convention, layer :math:`n` is filled when :math:`H>n` and is
+In the parent distribution, layer :math:`n` is filled when :math:`H>n` and is
 exposed when :math:`H=n+1`. At zero offset the summed occupancy correction to the
 sharp Film boundary is zero. This conserves physical mass when each transported
 layer has the same inventory per lateral area. Alternating chemically different
@@ -195,13 +199,14 @@ at most 0.25 layers squared of variance.
    crystal = SXRDCrystal(bulk_cell, film, surface, stacking=np.array([1, 2]))
    surface.addFitParameter("k_up", limits=(0, 1), name="up_rate")
 
-Choose a Film thick enough to contain the retained etching support. The new
-surface rejects support extending below its underlying Film rather than
-clipping and renormalizing it. ``tail_probability`` bounds omitted probability;
-``moment_tolerance`` bounds the omitted absolute first moment in structural
-layers. Both default to ``1e-10``. The model retains all bins in this support
-for coherent scattering and height-domain averaging. A probability-only cutoff
-would not by itself bound lost material.
+By default, the entire lower tail at or below the exhaustion boundary
+accumulates at the exhausted state. This can change the realized mean and
+variance. See :ref:`ctr-dissolution` for the removable inventory and numerical
+support. With ``boundary=LegacySurfaceBoundary()`` from ``CTRfilm``, the surface
+rejects etching support extending below its underlying Film.
+``tail_probability`` and ``moment_tolerance`` bound omitted probability and
+absolute first moment in structural layers, respectively. Both default to
+``1e-10``.
 
 When ``k_up=0``, the raw profile is negative Poisson. With
 ``lam=k_down*t`` the recentered profile is exactly equivalent to
@@ -211,8 +216,9 @@ Zero time and zero offset recover the sharp surface. The existing
 ``PoissonSurface`` and interface ``SkellamProfile`` retain their definitions.
 
 ``SkellamSurface`` supports complete termination banks, attached water,
-local-depth crystallinity profiles, native text/HDF5 saves, fitting, and coherent
-kinematical/DWBA evaluation. To average large height domains in intensity, use
+native text/HDF5 saves, fitting, and coherent kinematical/DWBA evaluation.
+Local-depth crystallinity profiles require ``LegacySurfaceBoundary()``.
+To average large height domains in intensity, use
 ``SurfaceHeightDomains(crystal, surface="surface", incoherent_fraction=...)``
 from ``CTRincoherent``. This wrapper accepts either surface family and has the
 same complete-crystal averaging convention as ``PoissonHeightDomains``.
@@ -244,6 +250,7 @@ form NiO2, the constructor is:
 
 .. code-block:: python
 
+   import numpy as np
    from orgui.datautils.xrayutils.CTRcalc import SXRDCrystal
    from orgui.datautils.xrayutils.CTRfilm import (
        EpitaxyInterface, Film, PoissonSurface, SkellamSurface, SublatticeFilm,

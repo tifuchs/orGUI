@@ -44,15 +44,18 @@ layer. A layered model is a progressively broadened Gaussian stack. Both use
 normalized to ten forward electrons before anomalous corrections. They do not
 read the unavailable historical measured molecular form-factor dataset.
 
-``optical_reference="tanh"`` selects analytic Epstein interface coefficients
-for s polarization; ``"sharp"`` uses Fresnel interfaces for s or p. Both
-families support either choice. The water perturbation is an analytic
+XRR and DWBA use slabs for smooth water references by default. New steps
+default to ``optical_reference="tanh"`` and layered models to ``"sharp"``.
+Both families support either reference.
+
+With ``crystal.dwba.profile.water_solver = "native"``, a finite-width
+``"tanh"`` reference uses analytic Epstein interfaces for s polarization
+and rejects p polarization. A ``"sharp"`` reference uses Fresnel interfaces
+for s or p. These paths evaluate the water perturbation as an analytic
 step/adsorption transform or infinite Hosemann sum in constant-medium DWBA
-channels. Neither fitting path samples or slices the water density.
-``"erf"`` explicitly selects slower continuous numerical confirmation for
-step models. These settings preserve physical densities, form factors, and
-kinematic amplitudes. New steps default to ``"tanh"``. Analytic tanh rejects
-p polarization instead of silently falling back to numerical integration.
+channels. For step models, the native solver with ``"erf"`` uses continuous
+numerical integration. The choice of solver preserves physical densities,
+form factors and kinematic amplitudes.
 The full molecular factors also supply the atomic-size convolution in density.
 
 ``pw`` is number density in scattering units per cubic Angstrom (molecules for

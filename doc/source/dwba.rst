@@ -212,8 +212,8 @@ members are not independent.
    component there.
 ``F_atomic`` and ``F_reference``
    *Derived.*  The coherent sums of the actual atomic amplitude and the planar
-   optical-reference amplitude.  ``F_reference`` is **positive** and
-   enters by subtraction, ``F_h == F_atomic - F_reference``; the design note
+   optical-reference amplitude.  The complex amplitude ``F_reference``
+   enters by subtraction, ``F_h == F_atomic - F_reference``. The design note
    writes the same physics as one Fourier coefficient whose contrast
    :math:`\Delta\rho_f` already carries :math:`-\overline{\rho}_{f,m}`.  It is
    identically zero on every non-specular point, where all records share one
@@ -225,8 +225,8 @@ members are not independent.
    and role, optional structural layer, and exposes read-only ``F_atomic`` and
    ``F_reference`` amplitudes plus the derived ``F_h``.  Roles are ``bulk``,
    ``unit_cell_layer``, ``film_layer``, ``interface_top``,
-   ``interface_bottom``, ``surface_termination``, ``covered_film``, and
-   ``sharp_film_correction``, and ``water``.
+   ``interface_bottom``, ``interface_reference``, ``surface_termination``,
+   ``covered_film``, ``sharp_film_correction``, and ``water``.
 ``unperturbed_amplitude``
    *Stored.*  The Fresnel reference amplitude :math:`r_0` for specular points and zero
    for non-specular points.
@@ -344,7 +344,8 @@ Fitting measured CTRs with DWBA
 -------------------------------
 
 ``CTROptimizer`` can evaluate the live DWBA model instead of the default
-kinematical structure factor. The switch is explicit and runtime-only:
+kinematical structure factor. Enable DWBA before preparing the fit.
+``CTROptimizer.toFile`` saves this choice in the fit companion.
 
 .. code-block:: python
 
@@ -387,8 +388,9 @@ the conventional polarization factor stored for F data, then
    \widehat R = R_{\mathrm{res}}, \qquad
    \widehat F = \frac{\sqrt{I_{\mathrm{res}}/P}}{|c|}.
 
-The two differ only off specular, by the flux factor
-:math:`\sin\alpha_f/\sin\alpha_i` in a transparent ambient, so stored R on a
+At each sampled geometry in a transparent ambient, the flux reflectivity
+equals the field intensity times :math:`\sin\alpha_f/\sin\alpha_i`.
+This factor is one on the specular rod. Stored R on a
 non-specular rod must be the absolutely or relatively scaled flux
 reflectivity, as produced by
 :func:`orgui.datautils.xrayutils.corrections.measurement.reflectivity_from_structure_factor`.
@@ -400,22 +402,28 @@ strictly positive. Analytical ``fixed``, ``scaled``, and ``global`` policies
 are applied to the prediction only. See :ref:`ctr-fit-statistics` for the
 common fitting results and grouping rules.
 
-Geometry is measurement-owned. Without resolution, and for convolution on the
-measured L grid, point-aligned six-circle records in radians are sufficient.
-Alternatively attach a z-mode scan rule before constructing the optimizer:
+Geometry is measurement-owned. For a dry crystal, point-aligned six-circle
+records in radians suffice for direct evaluation and measured-grid convolution.
+For a wet crystal, omit external angle records and use a scan rule in the
+incident liquid (see :ref:`dwba-water`). For example, for a specular scan
+and non-specular rods measured at fixed incidence, set the rules before
+constructing the optimizer:
 
 .. code-block:: python
 
    from orgui.datautils.xrayutils.CTRplotutil import CTRScanGeometry
 
    for rod in measured_ctrs:
-       rod.scan_geometry = CTRScanGeometry(
-           fixed="in", angle=np.deg2rad(0.3), mirrorx=False
-       )
+       if rod.hk == (0, 0):
+           rod.scan_geometry = CTRScanGeometry("eq")
+       else:
+           rod.scan_geometry = CTRScanGeometry(
+               fixed="in", angle=np.deg2rad(0.3), mirrorx=False
+           )
 
 Fixed-width quadrature sampling requires this rule because displaced L points
-need new physical angles. If both records and a rule are present, the rule must
-reproduce the measured central physical geometry and scattering branch.
+need new physical angles. For sampling with both records and a rule, the rule
+must reproduce the measured central physical geometry and scattering branch.
 Every record is checked against its H, K, and L coordinates; periodic rotations
 such as an omega shift by :math:`2\pi` remain equivalent. The existing
 ``chi=phi=0`` limitation of the measured-angle DWBA path still applies.
@@ -729,7 +737,8 @@ The solid still uses the native DWBA kernel.
 Analytic tanh supports **s polarization**. It raises for p instead of
 silently invoking an ODE; sharp interfaces support both s and p. For
 explicit numerical confirmation of step models, choose
-``optical_reference="erf"``. That separate path solves the full physical
+``optical_reference="erf"`` with ``crystal.dwba.profile.water_solver = "native"``.
+That separate path solves the full physical
 erf/adsorption profile with Maxwell integration and continuous DWBA matrix
 elements. It preserves the same physical density and form factors, but also
 tests the constant-medium approximation, so agreement is not guaranteed.

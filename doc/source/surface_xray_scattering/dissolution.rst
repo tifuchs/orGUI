@@ -68,7 +68,8 @@ Configure the native surface when constructing the stack::
         optical_reference="shared")
     intensity = model.F2(h, k, l)
 
-The same policy works with ``PoissonSurface(profile=PoissonProfile(...))``.
+The same policy works with
+``PoissonSurface(surface_cell, profile=PoissonProfile(...))``.
 Its native ``W``, ``alpha`` and ``offset`` parameters remain unchanged. The
 parent mean is ``W + offset``; the variance includes Poisson variance and
 fractional structural-step variance. Explicit ``boundary=LegacySurfaceBoundary()`` preserves
@@ -169,14 +170,12 @@ the requested accuracy cannot be represented; it never clips a distribution.
 using the existing probability/first-moment budgets. It does not change legacy
 surface support or opt old models into dissolution.
 
-The first version rejects surface-attached water, overlapping interfaces, non-unit
-component weights or differing outer domains within the dissolving stack,
-and depth-dependent surface/interface
-crystallinity profiles. Common outer domains and constant native crystallinity
-remain supported. Fit parent parameters on the native surface; only the
-incoherent fraction belongs to ``SurfaceHeightDomains``. Existing legacy models
-retain their finite-support rejection. No fit data or saved crystals are
-migrated implicitly.
+Overlapping interface supports are rejected. Common outer domains and
+constant native crystallinity remain supported. Fit parent parameters on
+the native surface. Only the incoherent fraction belongs to
+``SurfaceHeightDomains``. Legacy Skellam surfaces still reject etching
+support extending below the underlying Film. No fit data or saved crystals
+are migrated implicitly.
 
 Saved models and scattering calculations
 ----------------------------------------

@@ -1,8 +1,10 @@
 Entry Points
 ============
 
-The installed command line entry point is ``orGUI``. It calls
-``orgui.main:main`` and then starts either the normal Qt graphical user
+The ``orGUI`` command calls ``orgui.main:main``. The ``orGUI rsmap`` subcommand
+and the separate ``orGUI-rsmap`` command both dispatch to the
+:doc:`reconstruction CLI <reciprocal_space_reconstruction>`.
+Otherwise, ``orGUI`` starts either the normal Qt graphical user
 interface (GUI) or the command-line interface (CLI) / headless startup path. In
 both cases, the entry point prepares the runtime environment, loads the
 requested orGUI configuration, creates the main orGUI application object, and
@@ -33,8 +35,8 @@ not exist, orGUI starts without a preloaded configuration.
 Useful options:
 
 ``--cli``, ``--nogui``, ``--headless``
-   Start the CLI path. A Qt application is still created, but
-   ``QT_QPA_PLATFORM`` is set to ``minimal`` and the main window is not shown.
+   Create a Qt application without showing the main window.
+   ``QT_QPA_PLATFORM`` defaults to ``offscreen``.
 
 ``-i FILE``, ``--input FILE``
    Execute ``FILE`` as a Python script after orGUI has been created. The script
@@ -98,13 +100,14 @@ CLI mode is selected with ``--cli``, ``--nogui``, or ``--headless``:
 
 The startup path:
 
-1. Sets ``QT_QPA_PLATFORM=minimal``.
-2. Creates a ``QApplication`` and the same top-level ``orGUI`` object used by
-   GUI mode.
-3. Creates an embedded IPython shell when no ``-i`` script is supplied, or when
+1. Sets ``QT_QPA_PLATFORM=offscreen`` unless the variable is already set.
+2. Initializes an embedded IPython shell when no ``-i`` script is supplied, or when
    ``--keep-running`` is supplied.
+3. Creates a ``QApplication`` and the same top-level ``orGUI`` object used by
+   GUI mode.
 4. Optionally executes the ``-i`` script with ``app``, ``orgui``, and ``ub`` in
    its global namespace.
+5. Enters the shell if one was initialized.
 
 CLI mode is not Qt-free. Scripts can use the same objects as the GUI, including
 widgets and actions, but they must not rely on blocking dialogs or user clicks.
@@ -142,7 +145,10 @@ and makes it easy to run setup alone in GUI mode for inspection.
 The following ``setup()`` function loads a configuration, selects a scan file
 and scan number, disables automatic max/sum image loading, applies a detector
 mask, loads reference reflections, calculates the orientation matrix, and sets
-common integration corrections.
+common integration corrections. The example assumes a
+:doc:`backend <beamline_backends>` selected by ``[backend]`` in the config
+file, since ``_onLoadScan()`` cannot auto-detect it. Supply at least six
+indexed reflections for the individual lattice-length fit.
 
 Values shown here follow the normal orGUI conventions: energy in keV,
 wavelength in Angstrom when user-facing, detector distances and pixel sizes in
@@ -181,10 +187,12 @@ degrees in the UI/config, and angles in radians in lower-level calculations.
        ref_refls = np.loadtxt(data_root / "scan60_Bragg.dat")
        orgui.reflectionSel.refleditor.updateArrayData(ref_refls)
        orgui.reflectionSel.refleditor.sigDataLoaded.emit()
-       orgui.ubcalc.latfitall.setChecked(True)
+       orgui.ubcalc.fitDialog.setLegacyLatticeMode("individual")
        orgui.ubcalc._onCalcU()
 
        logger.info("Set default HKL line and ROI sizes")
+       # Use the single-line controls for both stationary and rocking scans.
+       orgui.scanSelector.set_integration_lines("stationary", [])
        orgui.scanSelector.vsize.setValue(6)
        orgui.scanSelector.hsize.setValue(6)
        orgui.scanSelector.left.setValue(10)
@@ -194,19 +202,19 @@ degrees in the UI/config, and angles in radians in lower-level calculations.
        orgui.scanSelector.H_1[2].setValue(1.0)
 
        rocking_options = {
-           "DetectorInclination": True,
-           "ProjectSampleSize": True,
-           "xoffset": 0.0,
-           "yoffset": 0.0,
-           "sizeX": 0.0005,
-           "sizeY": 0.012,
-           "sizeZ": 0.005,
+           "detector_inclination": True,
+           "project_sample_size": True,
+           "offset_x": 0.0,
+           "offset_y": 0.0,
+           "sample_size_x": 0.0005,
+           "sample_size_y": 0.012,
+           "sample_size_z": 0.005,
            "factor": 1.0,
        }
 
        orgui.scanSelector.set_integration_options({
            "mask": True,
-           "solidAngle": True,
+           "solid_angle": True,
            "polarization": True,
            "advanced": rocking_options,
        })
@@ -229,22 +237,22 @@ Run it in CLI mode when the same setup is known to be reproducible:
 Example: Batch Processing Script
 --------------------------------
 
-The next example continues the same script. Put the integration code in a
-separate function, such as ``process_ctrs()``, and call ``setup()`` before it.
+Replace the final ``setup()`` call above with the following block so that
+``setup()`` runs once before ``process_ctrs()``.
 This guarantees that a script submitted with ``orGUI --cli -i batch_sample.py``
 loads the config, scan source, mask, reference reflections, UB matrix, and
 integration options before processing.
 
-The function loops over CTR scans and ``(H, K)`` rods, creates one Nexus output
-file per rod, chooses an available Ewald-sphere intersection at ``L = 1``,
-integrates a rocking ``hklscan``, and then runs a stationary ``hklscan`` for
-the same rod.
+For each scan and ``(H, K)`` rod, the function looks for an on-detector
+intersection at ``L = 1`` with negative delta inside the scan range.
+If it finds one, it creates a NeXus file for that scan and rod, integrates
+a rocking ``hklscan`` and then runs a stationary ``hklscan``.
 
 .. code-block:: python
 
    def process_ctrs():
        ctr_scans = [60, 62, 64]
-       rods_hk = np.loadtxt(data_root / "CTRs_available.txt").T[:2].T
+       rods_hk = np.loadtxt(data_root / "CTRs_available.txt", usecols=(0, 1), ndmin=2)
 
        for scanno in ctr_scans:
            logger.info("Load scan %s", scanno)
@@ -266,7 +274,6 @@ the same rod.
                    continue
 
                logger.info("Integrate %s/%s: H=%s K=%s", i, len(rods_hk), h, k)
-               orgui.database.createNewDBFile(str(outfile))
 
                # Rocking hklscan tab. The HKL line is H_0 + s H_1 in r.l.u.
                orgui.scanSelector.scanstab.setCurrentIndex(2)
@@ -280,14 +287,17 @@ the same rod.
                    logger.warning("No reflection calculation for H=%s K=%s", h, k)
                    continue
 
-               if refl["selectable_1"] and refl["angles_1"][1] < 0.0:
+               if ("imageno_1" in refl and refl["selectable_1"]
+                       and refl["angles_1"][1] < 0.0):
                    orgui.scanSelector.intersS1Act.trigger()
-               elif refl["selectable_2"] and refl["angles_2"][1] < 0.0:
+               elif ("imageno_2" in refl and refl["selectable_2"]
+                     and refl["angles_2"][1] < 0.0):
                    orgui.scanSelector.intersS2Act.trigger()
                else:
                    logger.warning("No usable negative-delta intersection")
                    continue
 
+               orgui.database.createNewDBFile(str(outfile))
                orgui.scanSelector.ro_H_0_dialog.set_hkl([h, k, 0.0])
                orgui.scanSelector.ro_H_1_dialog.set_hkl([0.0, 0.0, 1.0])
                orgui.integrateROI()
@@ -333,7 +343,7 @@ array task and avoids concurrent writes to the same Nexus output file.
    task_count = last - first + 1
    task_index = task_id - first
 
-   rods_hk = np.loadtxt("CTRs_available.txt").T[:2].T
+   rods_hk = np.loadtxt("CTRs_available.txt", usecols=(0, 1), ndmin=2)
    rods_for_this_task = np.array_split(rods_hk, task_count)[task_index]
 
    for h, k in rods_for_this_task:
@@ -355,7 +365,9 @@ Batch Processing Notes
   integration when each rod or scan should be written to a separate file.
 * ``orgui.searchPixelCoordHKL([H, K, L])`` returns angles in radians and
   detector positions in pixels. The ``selectable_1`` and ``selectable_2`` flags
-  indicate whether each solution falls on the detector.
+  indicate whether each solution falls on the detector. Check for the
+  corresponding ``imageno_1`` or ``imageno_2`` key to verify that the angle
+  also falls within the loaded scan.
 * ``orgui.integrateROI()`` uses the active integration tab and current widget
   state. Set ``orgui.scanSelector.scanstab`` before calling it.
 * In CLI mode, logging an ``ERROR`` through the ``orgui`` logger raises an

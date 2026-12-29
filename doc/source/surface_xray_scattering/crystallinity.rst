@@ -150,8 +150,12 @@ retaining the current crystallinity value.
 Independent order and occupancy profiles
 ----------------------------------------
 
-``PoissonSurface`` and ``EpitaxyInterface`` can also own independent
-``CrystallinityProfile`` objects. The existing probability distribution still
+``PoissonSurface``, ``SkellamSurface`` and ``EpitaxyInterface`` can own independent
+``CrystallinityProfile`` objects. In a stack with a rough surface, construct
+the surface with ``boundary=LegacySurfaceBoundary()`` from ``CTRfilm`` to use
+these profiles. The default :ref:`finite boundary <ctr-dissolution>` rejects
+depth-dependent order on the surface and its underlying interfaces.
+The existing probability distribution still
 sets material occupancy. The added profile sets coherent order as a function
 of depth from the **local** surface or interface boundary. Both profiles can
 therefore coexist and be fitted independently.

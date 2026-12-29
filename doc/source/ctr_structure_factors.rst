@@ -69,17 +69,13 @@ repeat phase are each applied once.
 .. warning::
 
    Versions up to and including v1.5.0 used the raw, untransformed ``l`` in
-   this denominator instead of the reference-transformed index. This was only
-   correct when ``refHKLTransform``'s third row equals ``(0, 0, 1)``, i.e.
-   only when the bulk cell's own out-of-plane reciprocal axis exactly
-   coincides with the reference cell's, in both direction and length. Since
-   ``refHKLTransform = B_mat_inv @ rotMatrix @ uc.B_mat`` (see
-   ``UnitCell.setReferenceUnitCell``), this held only for the default case of
-   a component using its own bulk cell as the reference (no ``reference_uc``
-   set). Any explicit ``reference_uc`` whose out-of-plane reciprocal axis
-   differs from the bulk's was affected — including a plain scale difference
-   between the reference and bulk out-of-plane axis length, not only a
-   rotated or reindexed reference.
+   this denominator instead of the reference-transformed index. The indices
+   agree for all reflections when the third row of ``refHKLTransform`` is
+   ``(0, 0, 1)``. This holds for the default bulk reference and can also
+   hold for an explicit ``reference_uc``, for example an in-plane supercell
+   with unchanged out-of-plane repeat. A change in the out-of-plane repeat
+   length alone can already change the index. Check the transform computed by
+   ``UnitCell.setReferenceUnitCell`` as ``B_mat_inv @ rotMatrix @ uc.B_mat``.
 
 Crystal composition
 ~~~~~~~~~~~~~~~~~~~

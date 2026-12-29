@@ -113,10 +113,12 @@ settings are refreshed.
    mapping, task layout, geometry-step estimation, and coverage accounting.
 
 ``Missing exact angle bounds``
-   Selects the policy used when a scan backend has no exact encoder start/end
+   Selects the policy for sample circles without exact encoder start/end
    positions. ``Stationary exposure`` uses identical start and end positions.
-   ``Midpoint inference`` explicitly estimates boundaries halfway between
-   adjacent nominal positions. Exact backend bounds always take precedence.
+   ``Midpoint inference`` estimates boundaries halfway between adjacent nominal
+   positions. Exact backend bounds take precedence. Reconstruction uses the
+   calibrated detector position and rejects scans with varying detector-arm
+   angles.
 
 ``User note``
    Optional free text stored in the job descriptor and final provenance.
@@ -268,9 +270,10 @@ Each row describes one independent output coordinate system.
 
       N_1 N_2 N_3 \times 32\ \mathrm{bytes}.
 
-   The 32 bytes comprise float64 intensity, variance, and weight plus uint64
-   contributors. Sparse HDF5 chunk allocation and compression usually reduce
-   payload size; axes, metadata, and HDF5 structures add a smaller overhead.
+   The GUI estimates 32 bytes per voxel. The four output arrays actually
+   store 28 bytes per voxel before compression, with float64 intensity,
+   variance and weight plus uint32 contributors. Sparse chunk allocation and
+   compression can reduce file size. Axes and HDF5 metadata add overhead.
 
 Below the grid table, an estimated checkpoint scratch-file and cluster-job
 count is shown, from a short live calibration probe against the active scan
@@ -436,7 +439,7 @@ calibration covariance.
 HDF5 Settings
 -------------
 
-``HDF5 settings`` is available from the grid tab and the main Configuration
+``HDF5 settings`` is available from the grid tab and the main ``Config``
 menu. These values are shared by all reconstruction grids.
 
 ``Chunk shape (voxels)``
@@ -561,15 +564,14 @@ job.
    between concurrent image workers and native threads within each image.
 
 ``Native threads per image``
-   C++ threads assigned to one image. Remaining threads can run other images
-   concurrently. By default (``Override`` unchecked) this is chosen
-   automatically: mapping starts image-parallel (one native thread per image)
-   and periodically rebalances native threads per image against concurrent
-   images while running, using the real, currently measured image delivery
-   rate for this job's storage -- not a value that can be predicted or
-   configured ahead of time. Check ``Override`` to pin a fixed value for the
-   whole job instead (the previous, always-static behavior). Either way the
-   actual value is bounded by the total thread and memory budgets.
+   For per-frame mapping with the legacy scheduler, the automatic setting
+   divides the thread budget across the images that fit in memory and can
+   be processed concurrently. It periodically rebalances this split using
+   the measured image delivery rate. Check ``Override`` to pin the thread
+   count per image within the total thread budget. When mapping groups of
+   frames, orGUI sizes the group workers and their native threads separately.
+   The local CLI defaults to :ref:`shared-native-execution`, which uses
+   a single pool across mapping kernels.
 
 Mapping overlaps image loading with image processing: a small prefetch-reader
 pool loads images ahead of the compute workers that process them, growing and
@@ -579,8 +581,7 @@ workers and native threads per image.
 
 ``Total memory budget``
    Optional per-job replacement for ``orGUI.maxMemory``, in MiB. It bounds
-   image workers, native working memory, retained records, sorting, and Arrow
-   conversion.
+   image workers, native working memory and checkpoint accumulation.
 
 ``Accumulation per worker``
    Optional conservative per-image-worker memory margin used only to size
@@ -601,11 +602,10 @@ workers and native threads per image.
    or reapplying full-image corrections.
 
 ``Native block pixels``
-   Flattened pixels in one C++ scheduling and local-reduction block inside a
-   detector tile. It is not the tile area. For example, a 1024 by 1024 tile
-   and a 65,536-pixel block create 16 blocks. Multiple blocks are necessary
-   for native threads to share a tile; very small blocks add scheduling,
-   sorting, and merge overhead.
+   Select a preset for the number of detector pixels in a native work block.
+   The default ``Medium`` starts at 16,384 pixels at depth 0. Each additional
+   depth halves the preset count, and the memory budget can reduce it further.
+   Grouped mapping can split surviving blocks into smaller tasks.
 
 ``Checkpoint count``
    Minimum number of resumable HDF5 checkpoint files per output grid,
@@ -994,12 +994,11 @@ inspection, scheduling, and provenance:
    Optional per-job replacements for the captured defaults.
 
 ``threads_per_image``
-   Requested native threads per concurrent image, or ``null`` for automatic
-   (the default): chosen at run time and periodically rebalanced live against
-   the measured image delivery rate, instead of a single fixed value.
+   Requested native threads per concurrent image for the legacy per-frame
+   scheduler, or ``null`` for automatic allocation (the default).
 
 ``accumulation_budget_bytes``
-   Optional retained-record bytes per image worker.
+   Optional extra memory margin per image worker for concurrency estimates.
 
 ``angle_fallback``
    ``stationary`` or explicitly selected ``midpoint`` inference.
@@ -1057,9 +1056,10 @@ Output File Layout
 
 The final file contains an ``NXentry`` at ``/entry``. The reconstruction
 ``NXprocess`` stores the frozen compute configuration, scientific context,
-provenance, marginal-variance warning, and central orGUI scan configuration.
+provenance and marginal-variance warning. The orGUI scan configuration is
+stored at ``/entry/configuration``.
 
-Each selected coordinate system is an ``NXdata`` group below
+Each output grid has its own ``NXdata`` group below
 ``/entry/reconstruction/results``. It contains:
 
 * voxel-center axes ``h``, ``k``, ``l`` in r.l.u. or ``qx``, ``qy``, ``qz`` in
@@ -1067,7 +1067,7 @@ Each selected coordinate system is an ``NXdata`` group below
 * float64 ``intensity``;
 * float64 marginal ``variance``;
 * float64 ``weight``;
-* uint64 ``contributors``;
+* uint32 ``contributors``;
 * coordinate-frame, weighting-mode, signal, axes, and units attributes.
 
 All scientific arrays default to float64 except the contributor count. The
@@ -1257,6 +1257,8 @@ last floating-point bits through summation order. Profile output reports
 ``coarse_bricks``, ``rejected_coarse_bricks``, ``fine_task_samples``, and the
 number of submitted tasks in ``bricks``. Existing sample counters include
 samples rejected at the coarse stage.
+
+.. _shared-native-execution:
 
 Shared Native Execution
 ~~~~~~~~~~~~~~~~~~~~~~~

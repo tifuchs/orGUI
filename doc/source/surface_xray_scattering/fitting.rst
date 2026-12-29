@@ -64,8 +64,9 @@ the coherent crystal separately.
 Choose the scattering calculation and scale policy
 -------------------------------------------------------
 
-The default scattering calculation is kinematical and accepts F datasets only.
-For R data, mixed F/R collections, or distorted-wave calculations, enable
+The default crystal calculation is kinematical and accepts F datasets only.
+For optical fits of specular R data, see :doc:`xrr`. For mixed F/R collections,
+non-specular R data, or other distorted-wave calculations, enable
 ``opt.set_dwba()`` before preparation and provide the measurement
 geometry and polarization described in :ref:`dwba-fitting`.
 
@@ -167,8 +168,10 @@ Constructing a ``CTROptimizer`` does not evaluate the model. Call
 ``prepareFit()`` after defining fitted parameters, callbacks, resolution-width
 parameters, or displacement constraints. Prediction, residual, likelihood,
 and statistics methods reject an unprepared layout with a message directing
-the caller back to ``prepareFit()``. Fixed scale-policy and resolution-model
-changes only invalidate the current result; the next evaluation refreshes it.
+the caller back to ``prepareFit()``. Scale-policy changes invalidate the
+current result, which the next evaluation refreshes. Changing a fixed
+resolution model works the same way for kinematic and DWBA fits. For XRR,
+call ``prepareFit()`` again after changing the resolution.
 
 ``flat_prediction(x=None, specular=True)`` is the quantity-neutral flattened
 prediction API. It returns the final model values after analytical scaling, in
@@ -225,9 +228,9 @@ Instrumental resolution for mixed acquisition modes
 
 See :doc:`/ctr_resolution` for the convolution and sampling conventions.
 
-For a rod containing more than one acquisition mode, assign one resolution
-label per observation before constructing the optimizer. Set the resolution
-model for each label and the source L grid for each rod:
+For a kinematic fit of a rod containing more than one acquisition mode,
+assign one resolution label per observation before constructing the optimizer.
+Set the resolution model for each label and the source L grid for each rod:
 
 .. code-block:: python
 
@@ -279,7 +282,8 @@ weights, reduction, scan geometry, measured angles and resolution labels.
 The loader checks the supplied measurements before preparing the fit.
 ``CTRCollection.fromCTRFile`` and file-based ``fromANAROD`` record a SHA-256
 digest at import. The companion stores that digest and the data path relative
-to the companion (absolute across Windows drives). For externally
+to the companion. If the file is on another Windows drive, the writer warns
+and stores only the file name and digest. For externally
 imported arrays, ``data_file=`` on
 ``opt.toFile`` records a file reference at save time.
 

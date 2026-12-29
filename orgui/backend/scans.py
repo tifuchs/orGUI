@@ -86,7 +86,7 @@ class Scan(ABC):
         *  axis : data value of the axis (should be a numpy array)
         *  title : a meaningful title of the scan (e.g. "ascan th 0 90 90 1")
         *  th : motor value (as array)
-        *  om : = -th (just populate the value)
+        *  omega : negative of th, in degrees
         *  mu : motor value
         with actual data
 
