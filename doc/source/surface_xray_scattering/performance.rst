@@ -245,6 +245,29 @@ the structural inputs match. A cap-only change renders new optical stacks.
 A change in the height distribution recomputes the weighted average and
 can reuse unchanged terrace profiles. Up to 32 MiB of flat terrace arrays
 are retained for the last structure, independently of the form-factor budget.
+Within one optical snapshot, dry placements that preserve the same normal
+stretch and height can share flat terrace inventories. Each domain keeps
+its own scattering phases. The optimizer still checks the cap against
+the current film at every step.
+
+For native dry finite films with a common placement across the stack,
+``ctr_fitting()`` can build the optical profile directly from the material
+remaining at each height. Only the average scattering crystal is needed
+for each pose. The fit stores each component's optical planes and signed
+contributions in ``dwba_work_bytes``. For example, a substrate occupancy
+edit can reuse the film planes while rebuilding the combined profile.
+Water, separate overlayers and domain-specific material changes retain
+the individual terrace calculation.
+
+Dry films without incoherent domains also benefit from this reuse.
+For a structural change, XRR and DWBA can use the optical snapshot
+already checked during the parameter update. Changing only the cap
+reuses the underlying film. For a single Maxwell cap on one native dry
+film with an optional finite surface, a kinematic fit checks the proposed
+local film density (electrons per cubic angstrom) without building the optical
+stack. Linked layers and water still require full validation.
+Keep purely optical cap parameters fixed during a kinematic fit because
+the kinematic structure factors do not constrain them.
 
 Within ``ctr_fitting()``, matching trials can reuse detached finite-film
 domains, terrace arrays and water anchor placements. When only the
@@ -252,6 +275,14 @@ incoherent height fraction changes, the optimizer can mix the stored
 coherent and incoherent intensities again for each domain and polarization.
 It still applies resolution, measurement reduction and scale fitting.
 If either intensity is missing, the optimizer computes the scattering.
+
+For a native finite film with incoherent domains or a dry finite film
+without them, the same budget can
+hold the summed field intensity, flux reflectivity and amplitude prefactor
+for matching scans. Changes to the crystal, cap, angles or polarization
+require new scattering. On dry stacks, the fit also stores Vlieg conversions
+separately so an optical change can reuse geometry while solving new fields.
+The optimizer checks the converted HKL against the measured rod on every call.
 
 Check ``ctr_fitting_info()["dwba_work"]`` for hits, misses and evictions.
 The byte count estimates stored payloads and excludes active scratch
@@ -280,7 +311,8 @@ In the :doc:`single-rod benchmark </benchmarks/dwba_evaluation>`, 1,025
 entries held all the fields for 1,024 points. Increasing the limit beyond
 that did little. The :doc:`two-rod occupancy benchmark </benchmarks/dwba_fitting>`
 revisited nine optical states. Keeping all 18,441 fields cut the median
-trial from 85.6 to 66.4 ms. If every trial uses new optical constants,
+trial from 76.2 to 64.9 ms and eliminated all 30,735 timed misses.
+If every trial uses new optical constants,
 a larger cache cannot avoid those first solves.
 
 The default allows up to 32 MiB for fit-local complex form factors.
@@ -294,9 +326,10 @@ have a different complex :math:`Q_x^2 + Q_y^2 + Q_z^2` grid. A kinematic
 HKL table cannot supply these values. Set ``dwba_cache_bytes=0``
 to disable the fit-local tables while keeping the process cache active.
 In the :doc:`two-rod fit </benchmarks/dwba_fitting>`, the extra table
-removed every process-cache lookup during lateral position trials but
-had little effect on runtime. Check the time per trial before increasing
-the budget.
+removed all 1,560 process-cache lookups during lateral position trials
+and reduced the median from 9.70 to 8.73 ms. Occupancy changes still
+required 644 process-cache misses and the median barely changed
+(11.49 to 11.47 ms). Check the time per trial before increasing the budget.
 
 XRR fits
 ~~~~~~~~
@@ -361,8 +394,8 @@ weights while preserving the same integration rule. After preparation,
 weights. It excludes explicit source grids and streamed rows.
 
 In the :doc:`three-rod benchmark </benchmarks/kinematic_fitting>` with
-a dense source grid, caching weights cut the median trial from 92 to
-37 ms. Adding the amplitude cache brought it to 26 ms. See
+a dense source grid, caching weights cut the median trial from 91.5 to
+36.8 ms. Adding the amplitude cache brought it to 26.7 ms. See
 :doc:`/ctr_resolution` for angle-dependent widths, fitting the resolution
 with ``opt.fit_resolution()`` and checking the Gaussian cutoff near Bragg
 peaks.
@@ -498,7 +531,9 @@ The native kernels run serially by default. Use ``ctr_fitting(threads=4)``
 for a whole fit or ``ctr_threads(4)`` for a direct calculation. The limit
 includes the caller. Workers can share the work over kinematic HKL points,
 layered DWBA scattering points, XRR and DWBA slab angles, and optical
-profile rows. Propagation through the slabs at a single angle is sequential.
+profile rows. The layered DWBA kernel also distributes wave channels and
+form factors across occupied media. Propagation through the slabs at a
+single angle is sequential.
 
 The adaptive kinematic scheduler uses the point, atom and coherent-domain
 counts to choose how many workers to use. Workers process contiguous ranges
@@ -508,9 +543,11 @@ Compare one and four threads with identical caches and parameter vectors.
 Short scans and cache hits can leave too little work to offset scheduling
 costs.
 In the :doc:`kinematic scan benchmarks </benchmarks/kinematic_evaluation>`,
-forcing four threads changed the 200-point median from 0.085 to 0.090 ms.
+forcing four threads increased the 200-point median from 0.0811 to
+0.1545 ms, but cut the 4,000-point median from 0.593 to 0.231 ms.
 On a :doc:`warm 1,024-point DWBA scan </benchmarks/dwba_evaluation>`,
-four threads reduced it from 16.14 to 8.12 ms.
+four threads reduced the median from 14.99 to 6.30 ms. With a retained
+preparation, the corresponding times were 13.91 and 4.98 ms.
 
 Use ``ctr_fitting(threads=0)`` for automatic selection. With a positive limit and
 ``force=True``, each participating thread takes one contiguous range. The

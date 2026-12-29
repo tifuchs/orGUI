@@ -1240,7 +1240,7 @@ class CTROptimizer:
 
     def _validate_dwba_central_coordinates(self, ctr, angles):
         """Require every central Vlieg record to reconstruct the measured HKL."""
-        geometry = self.xtal.dwba._geometry_from_vlieg(
+        geometry = self.xtal.dwba._fit_vlieg_geometry(
             *(angles[name] for name in _DWBA_ANGLE_NAMES),
             angles_in_ambient=getattr(ctr, "angles", None) is None,
         )
@@ -1313,12 +1313,16 @@ class CTROptimizer:
 
     @contextmanager
     def _dwba_channels(self):
-        """Share dimensionless terrace endpoints before flux and data reduction."""
+        """Reuse matching domain intensities before resolution and reduction."""
         state = self.model.dwba
         cache = _dwba_work.get()
         structure = None
-        if cache is not None and type(self.model) in (
-            SurfaceHeightDomains, PoissonHeightDomains
+        model = self.model
+        native = type(model) is SXRDCrystal
+        if cache is not None and (
+            type(model) in (SurfaceHeightDomains, PoissonHeightDomains)
+            or (native and model._has_height_boundary()
+                and (model._has_inc_domains() or state.profile._single_dry_fit()))
         ):
             structure = _dwba_crystal_key(self.xtal)
         if structure is None:
@@ -1326,10 +1330,12 @@ class CTROptimizer:
                 yield self._dwba_channel
             return
 
-        model = self.model
-        fraction = model._validated_fraction()
-        base = ("height_endpoints", structure, model.surface, model.exact_layer_count,
-                model.optical_reference)
+        if native:
+            base = ("domain_intensity", structure)
+        else:
+            fraction = model._validated_fraction()
+            base = ("height_endpoints", structure, model.surface,
+                    model.exact_layer_count, model.optical_reference)
         domains = self.xtal._has_inc_domains()
         active = False
 
@@ -1340,6 +1346,8 @@ class CTROptimizer:
             key = (*base, _fingerprint(*angles), tuple(options.items()))
             cached = cache.get(key)
             if cached is not None:
+                if native:
+                    return cached[observable], cached["prefactor"]
                 endpoints, flux, prefactor = cached
                 intensity = 0.
                 for probability, coherent, incoherent in endpoints:
@@ -1355,6 +1363,17 @@ class CTROptimizer:
             if not active:
                 stack.enter_context(state.batch())
                 active = True
+            if native:
+                result = state.evaluate_from_vlieg(*angles, **options)
+                # Preserve the domain sum's original flux weighting for R.
+                # Do not keep the large prepared waves alive via the result.
+                values = dict(field_intensity=np.asarray(result.field_intensity),
+                              reflectivity=np.asarray(result.reflectivity),
+                              prefactor=np.asarray(result.amplitude_prefactor))
+                for array in values.values():
+                    array.setflags(write=False)
+                cache.put(key, values, sum(a.nbytes for a in values.values()))
+                return values[observable], values["prefactor"]
             endpoints = []
             if domains:
                 options["_fit_endpoints"] = endpoints
@@ -1765,7 +1784,13 @@ class CTROptimizer:
 
     def _set_model_parameters(self, parameters):
         """Set parameters owned by the fitted forward model."""
-        self.model.setParameters(parameters)
+        if (not self._dwba_enabled and not self._optical_fit
+                and type(self.model) is SXRDCrystal
+                and "setParameters" not in vars(self.model)
+                and getattr(self.model, "_optical_modifiers", None)):
+            self.model._set_fit_parameters(parameters, kinematic=True)
+        else:
+            self.model.setParameters(parameters)
 
     def _set_crystal_optical_parameters(self, parameters):
         """Update the modifier block alone when the fitted structure is unchanged."""
@@ -1783,10 +1808,10 @@ class CTROptimizer:
     def _refresh_crystal_optics(self):
         """Freeze crystalline optics and bind the fitted crystal's live modifiers."""
         profile = self.xtal.dwba.profile
-        if self.callbacks and self.model is self.xtal:
+        if self.model is self.xtal and (self.callbacks or profile._single_dry_fit()):
             # Callbacks can update arbitrary crystal arrays, even when their
-            # numeric arguments repeat. Compare the same structural contents
-            # as live profile calls before reusing a frozen reference.
+            # numeric arguments repeat. A dry structural proposal may also
+            # have frozen its validated stack already. Check live contents.
             optical = profile._evaluator()
         else:
             optical = profile.freeze(self.model)

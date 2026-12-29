@@ -95,6 +95,12 @@ Calling ``CTRuc.ctr_numba_accel_available()`` imports the optional Numba CTR
 module when it has not already been probed. ``CTRuc.set_accel_backend("numba")``
 raises ``ValueError`` if the optional Numba backend cannot be imported.
 
+The :doc:`calculation backend benchmark <benchmarks/ctr_accel_backends>`
+compares NumPy, C++ and Numba on the same Pt rods with form-factor
+caching disabled. It also measures cold DWBA calls at native thread
+limits of one, two, four and eight. For repeated scans and fit trials,
+see the :doc:`surface scattering benchmarks <benchmarks/ctr>`.
+
 Native threads for XRR, DWBA and kinematic structure factors
 ------------------------------------------------------------
 

@@ -14,13 +14,13 @@ from .CTRcalc import SXRDCrystal
 from .CTRdwba import _hash_record_geometry, _record_descriptor
 from .CTRfilm import (
     EpitaxyInterface, Film, PoissonSurface, RoughSurface, SkellamSurface,
-    SublatticeFilm,
+    SublatticeFilm, _FrozenMaterial,
 )
 from .CTRincoherent import SurfaceHeightDomains
 from .CTRoptics import HC_KEV_ANGSTROM, StratifiedProfile, _optical_profile
 from .CTRuc import UnitCell, WaterModel
 from .CTRutil import Parameter, atomic_number, special_numbers
-from ._CTRfit_cache import _dwba_crystal_key, _dwba_work
+from ._CTRfit_cache import _dwba_crystal_key, _dwba_work, _fingerprint
 from ._CTRincoherent_dwba import _flat_crystal
 from ._CTRoptical_modifiers import Layer
 from ._CTRoptical_water import FrozenWater, freeze_water
@@ -83,7 +83,7 @@ class OpticalSnapshot:
 class SourceState:
     state_id: object
     probability: float
-    crystal: SXRDCrystal
+    crystal: SXRDCrystal | None
     front: object = None
 
 
@@ -99,13 +99,14 @@ class SourceGroup:
     height_plan: object = None
 
 
-def _source_groups(model, *, domain_id=None):
+def _source_groups(model, *, domain_id=None, direct=False):
     """Materialize terrace states conditional on each populated outer domain."""
     if not isinstance(model, (SXRDCrystal, SurfaceHeightDomains)):
         raise TypeError(f"Optical fitting does not support {type(model).__name__}")
     model = copy.deepcopy(model)
     wrapper = isinstance(model, SurfaceHeightDomains)
     source = model.coherent_model if wrapper else model
+    shared_plan = None
     for ids, probability in source._domain_plan().select(domain_id):
         parent = source._materialize_inc(ids) if source._has_inc_domains() else source
         if any(isinstance(c, SublatticeFilm) for c in parent.uc_surface_list):
@@ -128,11 +129,22 @@ def _source_groups(model, *, domain_id=None):
             continue
         plan = None
         if parent._has_height_boundary():
-            plan = parent._surface_state_plan(model.surface if wrapper else None)
+            if shared_plan is None:
+                plan = parent._surface_state_plan(model.surface if wrapper else None)
+            else:
+                plan = shared_plan._with_placement(parent)
+            # Only the dry, native placement path has identical material
+            # selection across poses. Defer selection until after projection.
+            use_records = (direct and not plan._overlayers
+                           and plan._accepts_placement(parent))
+            if use_records:
+                shared_plan = plan
             _, indices, masses, _ = plan._snapshot()
             states = []
             for i, p in zip(indices, masses):
-                if p > 0:
+                if p > 0 and use_records:
+                    states.append(SourceState(int(i), float(p), None))
+                elif p > 0:
                     front = plan.state(int(i))
                     states.append(SourceState(int(i), float(p), front.crystal, front))
             # Keep the tagged atomic reference separate. The renderer already
@@ -221,11 +233,8 @@ class _TerraceCache:
         # A rate change can add heights or change their probabilities without
         # changing the material at a given height. Include the entire detached
         # material, placement and orientation, never just the height index.
-        try:
-            key = (_terrace_token({k: v for k, v in vars(crystal).items()
-                                   if k != "_dwba_state"}),
-                   crystal.dwba.orientation.tobytes())
-        except (pickle.PicklingError, AttributeError, TypeError):
+        key = _dwba_crystal_key(crystal)
+        if key is None:
             return crystal.dwba._atomic_model_snapshot()
         if key in previous.flats:
             model, profile = previous.flats[key]
@@ -233,7 +242,13 @@ class _TerraceCache:
         else:
             # Validation can follow an ensemble evaluation in the same fit.
             # Consume its material without duplicating this private flat cache.
-            records, model, profile = _fit_atomic_snapshot(crystal, publish=False)
+            records, model, profile = _fit_atomic_snapshot(
+                crystal, publish=False, token=key
+            )
+        self._retain(key, model, profile)
+        return records, model, profile
+
+    def _retain(self, key, model, profile):
         # Only the planar arrays feed the per-film inventory. Reacquire live
         # record ownership on every hit. No detached flat crystals survive.
         size = (model.reference_shares.nbytes + model.layer_reference_shares.nbytes
@@ -241,17 +256,79 @@ class _TerraceCache:
         if size <= self.remaining:
             self.flats[key] = model, profile
             self.remaining -= size
+
+
+class _DryMaterial:
+    """Assemble native dry terraces directly in their average's reference frame."""
+
+    def __init__(self, plan, common):
+        self.plan = plan
+        self.common = common
+        self.templates = {}
+        bulk = self.common.uc_bulk
+        # The substrate composition enters the whole stack. Only its reciprocal
+        # frame enters a finite component's normal transform and shift in Å.
+        self.frame = _fingerprint(
+            self.common.dwba.orientation, bulk.B_mat, bulk.refHKLTransform
+        )
+        try:
+            self.bulk = _terrace_token(bulk)
+        except (pickle.PicklingError, AttributeError, TypeError, RecursionError):
+            self.bulk = None
+
+    def _cell_key(self, cell, origin):
+        # The same immutable plan motif occurs at many heights. Serialize it
+        # once per pose, then include the actual selected translations, signed
+        # weights and optical bookkeeping. Never use object IDs across trials.
+        if id(origin) not in self.templates:
+            self.templates[id(origin)] = origin, _terrace_token(origin)
+        return (self.templates[id(origin)][1], _fingerprint(
+            cell.coherentDomainMatrix, cell.coherentDomainOccupancy,
+            cell._optical_bookkeeping_domains,
+            getattr(cell, "_optical_anchor_shift", ()),
+        ))
+
+    def _snapshot(self, selected, current=None, previous=None):
+        origins = {}
+        parts = self.plan._material_components(selected, origins=origins)
+        for part in parts:
+            part.setReferenceUnitCell(self.common.reference_uc,
+                                      self.common.reference_rotation)
+        native = self.common.dwba
+        records = tuple(native._solid_records(
+            parts, [1.] * len(parts), [self.plan.domains] * len(parts)
+        ))
+        if self.bulk is None:
+            return native._assemble_atomic_snapshot(records, parts)
+        try:
+            keys = tuple(("terrace_planes", _terrace_token((
+                self.frame, part.name, self.plan.domains,
+                self.common._selected_placements.get(part.name),
+                tuple(self._cell_key(cell, origins[id(cell)]) for cell in part.cells),
+            ))) for part in parts)
+        except (pickle.PicklingError, AttributeError, TypeError, RecursionError):
+            return native._assemble_atomic_snapshot(records, parts)
+        key = ("dry", self.bulk, self.frame, keys)
+        if previous is not None and key in previous.flats:
+            model, profile = previous.flats[key]
+        else:
+            _, model, profile = native._assemble_atomic_snapshot(
+                records, parts, component_keys=keys
+            )
+        if current is not None:
+            current._retain(key, model, profile)
         return records, model, profile
 
 
-def _fit_atomic_snapshot(crystal, *, publish=True):
+def _fit_atomic_snapshot(crystal, *, publish=True, token=None):
     """Reuse detached terrace arrays and rebind records to this trial's cells."""
     native = crystal.dwba
     work = _dwba_work.get()
     if (work is None or native._batch_snapshot is not None
             or crystal._has_height_boundary()):
         return native._atomic_model_snapshot()
-    token = _dwba_crystal_key(crystal)
+    if token is None:
+        token = _dwba_crystal_key(crystal)
     if token is None:
         return native._atomic_model_snapshot()
     key = ("terrace_material", token)
@@ -284,10 +361,14 @@ def _fit_atomic_snapshot(crystal, *, publish=True):
     return records, model, profile
 
 
-def _capture(crystal, digest, water_slice_width, profiles, terraces=None):
+def _capture(crystal, digest, water_slice_width, profiles, terraces=None,
+             *, material=None):
     with crystal.dwba.batch():
         crystal.dwba._batch_profiles = profiles
-        if terraces is None:
+        if material is not None:
+            assembly, selected = material
+            records, model, profile = assembly._snapshot(selected, *terraces)
+        elif terraces is None:
             records, model, profile = _fit_atomic_snapshot(crystal)
         else:
             current, previous = terraces
@@ -426,19 +507,30 @@ def _normal_placement(parent, component, cell):
     return stretch, dz
 
 
-def _film(parent, film, weight, surface, state, captured):
-    records, atomic, profile, _, _ = captured
+def _film_material(parent, film, weight):
+    """Resolve local factors, density in e/Å³, normal stretch, shift in Å and weight."""
     cell = film.unitcell
     count, forward = _composition(cell)
     if count <= 0:
         raise ValueError(f"Film {film.name!r} has no defined material composition")
     material_optics = forward / count
     stretch, dz = _normal_placement(parent, film, cell)
-    domains = parent.domains[parent.getUcIndex(film.name)]
     material_density = count / (
         cell.volume * cell.coherentDomainMatrix[0][2, 2] * stretch
     )
+    domains = parent.domains[parent.getUcIndex(film.name)]
     weight *= sum(p for _, p in domains) * sum(cell.coherentDomainOccupancy)
+    if weight < 0:
+        raise ValueError(f"Film {film.name!r} has negative material coverage")
+    return material_optics, material_density, stretch, dz, weight
+
+
+def _film(parent, film, weight, surface, state, captured):
+    records, atomic, profile, _, _ = captured
+    cell = film.unitcell
+    material_optics, material_density, stretch, dz, weight = _film_material(
+        parent, film, weight
+    )
     bottom = float(film.below_H * stretch + dz)
     top = float(film.height_absolute * stretch + dz)
     # Native surface bookkeeping can also etch the film *below* the selected
@@ -507,7 +599,7 @@ def _film(parent, film, weight, surface, state, captured):
         top = optical_top if optical_top is not None else top
         heights, weights = [top], [weight if len(occupied) else 0.0]
     weights = np.asarray(weights)
-    if weight < 0 or np.any(weights < 0):
+    if np.any(weights < 0):
         raise ValueError(f"Film {film.name!r} has negative material coverage")
     active = weights > 0
     return FrozenFilm(
@@ -565,6 +657,39 @@ def _surface_height(group, state, films, surfaces, captured):
     return float(profile.boundaries[occupied[-1]]) if len(occupied) else None
 
 
+def _dry_projection(group, films):
+    """Compare only poses of one fixed native dry stack within a single freeze."""
+    plan = group.height_plan
+    parent = group.parent
+    if plan is None or plan._overlayers or not plan._accepts_placement(parent):
+        return None
+    # Every component has the same external placement. Check the actual
+    # Cartesian normal stretch of each distinct motif frame, including rare
+    # terminations. A lateral rotation can change scattering while preserving
+    # the complete one-dimensional film inventory. Never round a z displacement.
+    rotation, delta = parent._selected_placements.get(
+        plan.surface.name, (np.eye(3), np.zeros(3))
+    )
+    frames = {}
+    # The uncompressed average contains every populated motif frame,
+    # including the signed terminations of low-probability heights.
+    for component in group.common_crystal.uc_surface_list:
+        if type(component) is not _FrozenMaterial:
+            return None
+        for cell in component.cells:
+            frame = cell.B_mat.tobytes(), cell.refHKLTransform.tobytes()
+            if frame not in frames:
+                frames[frame] = tuple(
+                    parent.dwba._live_position_transform(cell, m @ rotation)[2, 2]
+                    for m, _ in plan.domains
+                )
+    return (
+        parent.dwba._lab_shift(delta)[2], tuple(frames.items()),
+        tuple(_normal_placement(parent, f, f.unitcell) for f, _ in films.values()),
+        tuple((s.state_id, s.probability) for s in group.states),
+    )
+
+
 def freeze_model(model, *, domain_id=None, water_slice_width=None, terraces=None,
                  dwba_source=None):
     """Capture immutable, substrate-to-ambient optical arrays at the source energy."""
@@ -588,7 +713,17 @@ def freeze_model(model, *, domain_id=None, water_slice_width=None, terraces=None
     profiles = ({} if dwba_source is None else
                 dwba_source.common_crystal.dwba._batch_profiles)
     has_water = False
-    sources_to_freeze = (_source_groups(model, domain_id=domain_id)
+    projections = {}
+    share_poses = (
+        model is source and source._has_height_boundary()
+        and not source._has_terrace_water()
+        and source._can_reuse_placement_geometry(
+            source._domain_plan(), source._coherent_inc_intensity
+        )
+    )
+    direct = (terraces is not None and _dwba_work.get() is not None
+              and (share_poses or not source._has_inc_domains()))
+    sources_to_freeze = (_source_groups(model, domain_id=domain_id, direct=direct)
                          if dwba_source is None else (dwba_source,))
     for group in sources_to_freeze:
         digest.update(
@@ -612,14 +747,27 @@ def freeze_model(model, *, domain_id=None, water_slice_width=None, terraces=None
                 "reference; use state_specific for water."
             )
         sources, surfaces = _material_sources(group.parent)
-        states = []
-        for state in group.states:
-            data = (
-                common
-                if state.crystal is group.common_crystal
-                else _capture(state.crystal, digest, water_slice_width, profiles,
-                              terraces)
-            )
+        # Capture the average separately for each pose. Its coordinates and
+        # phases remain specific to that pose even when the flat optics match.
+        projection = _dry_projection(group, sources) if share_poses else None
+        states = projections.get(projection)
+        pending = group.states if states is None else ()
+        if states is None:
+            states = []
+        assembly = None
+        for state in pending:
+            if state.crystal is None:
+                if assembly is None:
+                    assembly = _DryMaterial(group.height_plan, group.common_crystal)
+                front, records = group.height_plan._front(state.state_id)
+                state = replace(state, front=front)
+                data = _capture(group.common_crystal, digest, water_slice_width,
+                                profiles, terraces, material=(assembly, records))
+            elif state.crystal is group.common_crystal:
+                data = common
+            else:
+                data = _capture(state.crystal, digest, water_slice_width, profiles,
+                                terraces)
             profile = data[2]
             has_water |= any(isinstance(r.cell, WaterModel) for r in data[0])
             films = {
@@ -653,6 +801,8 @@ def freeze_model(model, *, domain_id=None, water_slice_width=None, terraces=None
                     data[4],
                 )
             )
+        if projection is not None:
+            projections[projection] = states
         if terraces is not None and group.height_plan is not None and not has_water:
             # The dry finite-boundary DWBA reference uses the same average
             # and the same individual terraces. Keep only the average records

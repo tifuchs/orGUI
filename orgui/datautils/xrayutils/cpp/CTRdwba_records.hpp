@@ -293,17 +293,18 @@ py::tuple unitcell_F_DWBA_records_uncached(
 #endif
     {
     py::gil_scoped_release release;
-    const auto geometry_index = [points](
+    // The optical grid can contain thousands of propagation-only slabs.
+    // Index wave channels only for media used in the scattering integral.
+    std::vector<std::size_t> channel_offset(media);
+    const auto geometry_index = [points, &channel_offset](
         const py::ssize_t medium,
         const int channel,
         const py::ssize_t point
     ) {
-        return (medium * 4 + channel) * points + point;
+        return channel_offset[medium] + channel * points + point;
     };
-    const std::size_t geometry_size = static_cast<std::size_t>(media * 4 * points);
-    std::vector<complex128> channel_Qz(geometry_size);
-    std::vector<complex128> channel_coefficient(geometry_size);
-    for (py::ssize_t medium = 0; medium < media; ++medium) {
+    std::vector<complex128> channel_Qz, channel_coefficient;
+    const auto fill_medium = [&](py::ssize_t medium) {
         for (int channel = 0; channel < 4; ++channel) {
             for (py::ssize_t point = 0; point < points; ++point) {
                 const auto incident_offset = medium * incident_fields
@@ -325,8 +326,8 @@ py::tuple unitcell_F_DWBA_records_uncached(
                     channel_coefficient[index] = complex128(0.0, 0.0);
                     continue;
                 }
-                const double incident_sine = std::sin(alphai_data[point]);
-                const double exit_sine = std::sin(alphaf_data[point]);
+                const double incident_sine = p_i ? std::sin(alphai_data[point]) : 0.;
+                const double exit_sine = p_f ? std::sin(alphaf_data[point]) : 0.;
                 complex128 vector_weight;
                 if (!p_i && !p_f) {
                     vector_weight = incident_amplitude * exit_amplitude
@@ -367,9 +368,26 @@ py::tuple unitcell_F_DWBA_records_uncached(
                 channel_coefficient[index] = vector_weight * reference_phase;
             }
         }
-    }
+    };
+    const auto fill_channels = [&](const std::vector<py::ssize_t> &active) {
+        const auto stride = static_cast<std::size_t>(4 * points);
+        for (std::size_t i = 0; i < active.size(); ++i)
+            channel_offset[active[i]] = i * stride;
+        channel_Qz.resize(active.size() * stride);
+        channel_coefficient.resize(active.size() * stride);
+        for_ctr_profile_items(active.size(), threads,
+            1 + 1023 / std::max<py::ssize_t>(1, points),
+            [&](py::ssize_t begin, py::ssize_t end) {
+                for (auto i = begin; i < end; ++i) fill_medium(active[i]);
+            });
+    };
 
 #if DWBA_REUSE_FINITE
+    // The finite cache's zero-channel mask covers the complete grid, even
+    // if later reuse allows the finite scattering pairs to be omitted.
+    std::vector<py::ssize_t> all_media(media);
+    for (py::ssize_t m = 0; m < media; ++m) all_media[m] = m;
+    fill_channels(all_media);
     std::string finite_key;
     if (finite_cache) {
         const std::array<const py::buffer_info *, 12> inputs = {
@@ -604,6 +622,32 @@ py::tuple unitcell_F_DWBA_records_uncached(
         if (std::find(rows.begin(), rows.end(), row) == rows.end()) rows.push_back(row);
     }
 
+    // Density is independent of the scattering point. Keep the original
+    // record/medium summation order but skip empty shares on every point.
+    std::vector<std::vector<std::pair<py::ssize_t, complex128>>> densities;
+    std::vector<bool> planar_medium(media);
+    if (semi_infinite && std::any_of(
+            specular_data, specular_data + points, [](auto s) { return s != 0; })) {
+        densities.resize(records);
+        for (py::ssize_t r = 0; r < records; ++r) {
+            for (py::ssize_t m = 1; m < media - (periodic_layers ? 1 : 0); ++m) {
+                const auto offset = (r * media + m) * 2;
+                const auto density = (k0 * k0 / (2.0 * pi * classical_electron_radius))
+                    * complex128(share_data[offset], share_data[offset + 1]);
+                if (density == complex128(0., 0.)) continue;
+                densities[r].emplace_back(m, density);
+                planar_medium[m] = true;
+            }
+        }
+    }
+#if !DWBA_REUSE_FINITE
+    std::vector<py::ssize_t> active;
+    for (py::ssize_t m = 0; m < media; ++m) {
+        if (!occupied[m].empty() || planar_medium[m]) active.push_back(m);
+    }
+    fill_channels(active);
+#endif
+
     // Snapshot the exact inputs to Q², including the mapping of repeated
     // angles into the field tables. Live packing determines which rows are
     // needed even for frozen optics. Ignore empty media and field amplitudes.
@@ -631,11 +675,18 @@ py::tuple unitcell_F_DWBA_records_uncached(
         }
         saved = factor_cache->find(factor_key);
     }
-    DWBAFactors to_store;
-    std::size_t next = 0;
+    // Separate media write disjoint four-channel slots. Keep publication
+    // order deterministic regardless of the native worker count.
+    std::vector<std::size_t> row_start(media + 1);
+    std::vector<py::ssize_t> factor_media;
     for (py::ssize_t medium = 0; medium < media; ++medium) {
+        row_start[medium + 1] = row_start[medium] + occupied[medium].size();
+        if (!occupied[medium].empty()) factor_media.push_back(medium);
+    }
+    DWBAFactors to_store(factor_cache && !saved ? row_start.back() : 0);
+    const auto fill_factors = [&](py::ssize_t medium) {
         const auto &rows = occupied[medium];
-        if (rows.empty()) continue;
+        auto next = row_start[medium];
         const auto offset = medium * 4;
         if (saved) {
             for (auto row : rows) {
@@ -643,7 +694,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
                 std::copy(vectors.begin(), vectors.end(),
                           form_factor_groups[row].factors.begin() + offset);
             }
-            continue;
+            return;
         }
 
         // Reversing both wave signs normally yields the same complex Q².
@@ -699,10 +750,15 @@ py::tuple unitcell_F_DWBA_records_uncached(
         if (factor_cache) {
             for (auto row : rows) {
                 const auto start = form_factor_groups[row].factors.begin() + offset;
-                std::copy_n(start, 4, to_store.emplace_back().begin());
+                std::copy_n(start, 4, to_store[next++].begin());
             }
         }
-    }
+    };
+    for_ctr_profile_items(factor_media.size(), threads,
+        saved ? 512 : 1 + 1023 / std::max<py::ssize_t>(1, points),
+        [&](py::ssize_t begin, py::ssize_t end) {
+            for (auto i = begin; i < end; ++i) fill_factors(factor_media[i]);
+        });
     if (factor_cache && !saved && !to_store.empty())
         factor_cache->store(std::move(factor_key), std::move(to_store));
 
@@ -1031,16 +1087,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
 
             if (semi_infinite && specular_data[point] != 0) {
                 for (py::ssize_t record = 0; record < records; ++record) {
-                    for (py::ssize_t medium = 1; medium < media - (periodic_layers ? 1 : 0); ++medium) {
-                        const auto share_offset = (record * media + medium) * 2;
-                        const complex128 density = (
-                            k0 * k0 / (2.0 * pi * classical_electron_radius)
-                        ) * complex128(
-                            share_data[share_offset], share_data[share_offset + 1]
-                        );
-                        if (density == complex128(0.0, 0.0)) {
-                            continue;
-                        }
+                    for (const auto &[medium, density] : densities[record]) {
                         for (int channel = 0; channel < 4; ++channel) {
                             const auto geometry = geometry_index(medium, channel, point);
                             const complex128 coefficient = channel_coefficient[geometry];

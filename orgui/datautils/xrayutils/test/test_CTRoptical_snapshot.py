@@ -16,6 +16,67 @@ from .test_CTRdissolution import _crystal, _flat
 from .test_CTRwet_orientation_dwba import _wet_flat
 
 
+@pytest.mark.parametrize("kind", ["poisson", "skellam"])
+def test_direct_dry_terraces_match_individual_crystals(kind, monkeypatch):
+    """Keep ordered planes and signed film inventories across structural edits."""
+    from .. import ctr_fitting
+    from .._CTRfit_cache import _dwba_work
+    from .._CTRoptical_snapshot import _TerraceCache
+    from .._CTRsurface_states import _SurfaceStatePlan
+    from ._finite_optical_models import _domain_stack
+    from .test_CTRsubstrate_preservation import _source
+
+    if kind == "poisson":
+        crystal = _domain_stack(.04)
+    else:
+        crystal = _source()
+        crystal["surface"].basis[:] = [1., .015, .03, -.25]
+        crystal.set_component_inc_domains(
+            ["interface", "film", "surface"],
+            [np.eye(3, 4), np.column_stack((np.eye(3), [0., 0., .02]))],
+            [.7, .3], names=["a", "b"],
+        )
+
+    def _no_crystal(*args, **kwargs):
+        pytest.fail("A flat terrace constructed a scattering crystal")
+
+    previous = _TerraceCache()
+    with ctr_fitting(2):
+        for edit in ("initial", "substrate", "support", "energy"):
+            if edit == "substrate":
+                crystal.uc_bulk.basis[0, 6] *= .8
+            elif edit == "support":
+                crystal["surface"].basis[0 if kind == "poisson" else 2] += .5
+            elif edit == "energy":
+                crystal.setEnergy(11000.)
+            current = _TerraceCache()
+            work = _dwba_work.get()
+            hits = work.hits
+            with monkeypatch.context() as patch:
+                patch.setattr(_SurfaceStatePlan, "state", _no_crystal)
+                actual = freeze_model(crystal, terraces=(current, previous))
+            if edit == "substrate":
+                assert work.hits > hits
+                assert not current.flats.keys() & previous.flats.keys()
+            if edit == "support":
+                assert current.flats.keys() & previous.flats.keys()
+                assert current.flats.keys() - previous.flats.keys()
+            previous = current
+            expected = freeze_model(crystal)
+            assert actual.source_fingerprint == expected.source_fingerprint
+            for a, b in zip(actual.groups, expected.groups, strict=True):
+                np.testing.assert_array_equal(a.common.values, b.common.values)
+                for s, t in zip(a.states, b.states, strict=True):
+                    np.testing.assert_array_equal(s.profile.values, t.profile.values)
+                    np.testing.assert_array_equal(
+                        s.profile.boundaries, t.profile.boundaries
+                    )
+                    for name, film in s.films.items():
+                        other = t.films[name]
+                        np.testing.assert_array_equal(film.rho, other.rho)
+                        np.testing.assert_array_equal(film.delta_beta, other.delta_beta)
+
+
 def test_freeze_bulk_and_asymmetric_film_on_physical_boundaries():
     for width in (0, 3):
         crystal = _flat(width)

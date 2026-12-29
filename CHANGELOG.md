@@ -20,6 +20,14 @@ Other user-visible changes:
   A separate `dwba_work_bytes` budget (64 MiB by default) enables fit-local
   reuse of domain material, water placements and height intensities.
   Changing only the incoherent fraction can reuse both intensity endpoints.
+  DWBA fits now reuse Vlieg conversions and matching finite-film domain
+  intensities. For dry finite films with common domain placements, the
+  fit builds optical profiles directly from the selected material and
+  reuses unchanged component planes. Native workers share wave and form-factor
+  calculations across optical media.
+  For dry films without incoherent domains, XRR and DWBA reuse the optical
+  snapshot checked during a fit update. Kinematic fits can validate a single
+  Maxwell cap directly from the proposed film density.
   Check `ctr_fitting_info()["dwba_work"]` for cache activity.
 
 - XRR and DWBA now average complete terrace profiles for shared fields

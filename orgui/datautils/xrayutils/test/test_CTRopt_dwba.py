@@ -389,6 +389,62 @@ def test_terrace_fit_shares_captures_packings_and_fields():
     assert not state.profile._terraces.packings
 
 
+@pytest.mark.parametrize("dz", [0., .01])
+def test_terrace_fit_rotated_inventory(dz):
+    """Only equal normal projections can share flat optical inventories."""
+    from .. import _CTRoptical_snapshot as snapshot, ctr_fitting
+
+    def _rotated():
+        opt = _terrace_fit()
+        opt.xtal.set_component_inc_domains(
+            ["film", "surface"],
+            [np.eye(3, 4), np.array([[0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 1, dz]])],
+            [.65, .35], names=["a", "b"],
+        )
+        return opt
+
+    opt = _rotated()
+    with ctr_fitting(2), mock.patch.object(
+        snapshot, "_capture", wraps=snapshot._capture
+    ) as capture:
+        opt.prepareFit()
+        first, second = opt.xtal.dwba.profile._cached.snapshot.groups
+        assert capture.call_count == 2 + len(first.states) * (1 if dz == 0 else 2)
+        assert (first.states[0] is second.states[0]) == (dz == 0)
+        actual = opt.weighted_residues(opt.get_parameters())
+    with mock.patch.object(snapshot, "_dry_projection", return_value=None):
+        separate = _rotated()
+        separate.prepareFit()
+        expected = separate.weighted_residues(separate.get_parameters())
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_terrace_fit_reuses_geometry_across_optical_updates():
+    """New optics require fresh waves but preserve the measured HKL conversion."""
+    from .. import ctr_fitting
+
+    opt = _terrace_fit()
+    state = opt.xtal.dwba
+    with ctr_fitting(2), mock.patch.object(
+        state, "_geometry_from_vlieg", wraps=state._geometry_from_vlieg
+    ) as convert:
+        opt.prepareFit()
+        assert convert.call_count == 2
+        p = opt.get_parameters()
+        opt.weighted_residues(p + [0., -.1, 0., 0.])
+        opt.weighted_residues(p + [0., -.1, 0., .2])
+        assert convert.call_count == 2
+        rod = opt.CTRs[0]
+        angles = opt._dwba_central_angles(rod)
+        angles["gamma"][0] += .001
+        with pytest.raises(ValueError, match="central angle records"):
+            opt._validate_dwba_central_coordinates(rod, angles)
+        assert convert.call_count == 3
+        opt.xtal.setEnergy(opt.xtal.uc_bulk._E + 10.)
+        opt._validate_dwba_central_coordinates(rod, opt._dwba_central_angles(rod))
+        assert convert.call_count == 4
+
+
 def test_terrace_rate_reuses_unchanged_material(monkeypatch):
     """Rebuild the two averages and only newly populated flat heights."""
     from .. import CTRdwba

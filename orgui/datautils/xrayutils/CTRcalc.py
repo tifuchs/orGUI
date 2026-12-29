@@ -1901,6 +1901,10 @@ class SXRDCrystal(_IncCrystal):
     """
 
     def setParameters(self, x):
+        """Validate and apply a joint structural and optical parameter vector."""
+        self._set_fit_parameters(x)
+
+    def _set_fit_parameters(self, x, *, kinematic=False):
         if self.fit_metadata_cache is None:
             self.getStartParamAndLimits()  # will generate metadata, if not yet done so.
         x = np.asarray(x)
@@ -1908,7 +1912,9 @@ class SXRDCrystal(_IncCrystal):
         if getattr(self, "_optical_modifiers", None):
             optical = self._live_optical_profile()
             end = self.fit_metadata_cache["structural_count"]
-            blocks = optical._validated_crystal_blocks(x[:end], x[end:])
+            blocks = optical._validated_crystal_blocks(
+                x[:end], x[end:], kinematic=kinematic
+            )
             x = x[:end]
         self._set_structural_parameters(x)
         if optical is not None:

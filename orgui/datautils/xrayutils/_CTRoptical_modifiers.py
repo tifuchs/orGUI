@@ -208,7 +208,8 @@ class OpticalModifierParameters:
             for m in self.modifiers.values()
         )
 
-    def _validated_parameter_blocks(self, values, *, structure_changed=False):
+    def _validated_parameter_blocks(self, values, *, structure_changed=False,
+                                    layer_validator=None):
         blocks = self._split_modifiers(values)
         proposed = {}
         for mod, x in zip(self.modifiers.values(), blocks):
@@ -229,7 +230,9 @@ class OpticalModifierParameters:
                 proposed[mod.name] = basis
         # A child can move or become infeasible when *only* its parent changes.
         if (len(values) or structure_changed) and self._has_coupled_layers():
-            self._validate_layers(self.modifiers, proposed)
+            if layer_validator is None:
+                layer_validator = self._validate_layers
+            layer_validator(self.modifiers, proposed)
         return blocks
 
     def _apply_parameter_blocks(self, blocks):

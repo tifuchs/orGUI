@@ -6,6 +6,7 @@ import copy
 import hashlib
 import pickle
 from dataclasses import dataclass, replace
+from functools import partial
 
 import numpy as np
 
@@ -14,7 +15,9 @@ from ._CTRfit_cache import _dwba_crystal_key, _dwba_work
 from ._CTRoptical_contacts import _analytical_profile, _contacts
 from ._CTRoptical_liquid import LiquidDisplacement, attached_water_growth
 from ._CTRoptical_modifiers import FilmGain, Layer, OpticalModifierParameters
-from ._CTRoptical_snapshot import _TerraceCache, _terrace_token, freeze_model
+from ._CTRoptical_snapshot import (
+    _TerraceCache, _film_material, _material_sources, _terrace_token, freeze_model,
+)
 from ._CTRoptical_stack import _stack_groups
 from ._CTRslabs import _slab_rtol, _width, get_default_slab_size, slab_skipping
 
@@ -1054,19 +1057,34 @@ class CrystalOpticalProfile(OpticalModifierParameters):
             self._cached = self._source_key = None
             self._terraces = _TerraceCache()
 
-    def _dry_domains(self):
-        """Only native finite domains use the dry averaged atomic reference."""
+    def _native_dry_stack(self):
+        """Check that the stack contains only supported native solid components."""
         from .CTRcalc import SXRDCrystal
         from .CTRfilm import EpitaxyInterface, Film, PoissonSurface, SkellamSurface
         from .CTRuc import UnitCell
 
         crystal = self._crystal
         return (self._source is crystal and type(crystal) is SXRDCrystal
-                and crystal._has_height_boundary() and crystal._has_inc_domains()
-                and not crystal._has_terrace_water()
+                and "_surface_state_plan" not in vars(crystal)
+                and not self._water_attachment
+                and not any(getattr(c, "water", None) is not None
+                            for c in crystal.uc_surface_list)
                 and crystal._domain_plan().owner_types.issubset({
                     UnitCell, Film, EpitaxyInterface, PoissonSurface, SkellamSurface,
                 }))
+
+    def _single_dry_fit(self):
+        """Exclude detached domain children, which receive their parent's optics."""
+        crystal = self._crystal
+        return (_dwba_work.get() is not None and not crystal._inc_selection
+                and not crystal._has_inc_domains() and self._native_dry_stack())
+
+    def _dry_domains(self):
+        crystal = self._crystal
+        return (crystal._has_height_boundary()
+                and (crystal._has_inc_domains()
+                     or (_dwba_work.get() is not None and not crystal._inc_selection))
+                and self._native_dry_stack())
 
     def _input_key(self):
         # Existing public crystal and component APIs allow in-place edits to
@@ -1088,8 +1106,9 @@ class CrystalOpticalProfile(OpticalModifierParameters):
                 if k not in ("_coherent_model", "_dwba_ensemble")
             }
         try:
-            if self._dry_domains():
+            if self._dry_domains() or self._single_dry_fit():
                 structural.pop("_weights_parvalues", None)
+                structural.pop("fit_metadata_cache", None)
                 token = _terrace_token(structural)
             else:
                 token = hashlib.blake2b(pickle.dumps(structural, protocol=5),
@@ -1136,9 +1155,13 @@ class CrystalOpticalProfile(OpticalModifierParameters):
             key = _dwba_crystal_key(self._crystal)
         else:
             key = self._input_key()
-        if self._cached is None or key is None or self._source_key != key:
+        # A profile frozen before entering the fit can lack the averaged
+        # atomic records required by a single-domain DWBA batch.
+        dry = self._dry_domains() and key is not None
+        if (self._cached is None or key is None or self._source_key != key
+                or (dry and not self._terraces.averages)):
             current = _TerraceCache()
-            if self._dry_domains() and key is not None:
+            if dry:
                 self._cached = self._freeze(
                     self._source, None, None, (current, self._terraces)
                 )
@@ -1199,21 +1222,67 @@ class CrystalOpticalProfile(OpticalModifierParameters):
     def _validate_layers(self, modifiers, proposed=None):
         self._evaluator()._validate_layers(modifiers, proposed)
 
-    def _validated_crystal_blocks(self, structure, values):
+    def _validate_local_cap(self, modifiers, proposed, *, detached):
+        """Check a dry Maxwell proposal using the same local density as rendering."""
+        from ._CTRoptical_layer_shapes import _resolve_layer
+
+        layer, = modifiers.values()
+        work = _dwba_work.get()
+        token = self._input_key()
+        key = ("maxwell_density", token, layer.anchor[0])
+        density = work.get(key) if token is not None else None
+        if density is None:
+            # Stacking must not mutate the live model on an invalid proposal.
+            parent = self._crystal if detached else copy.deepcopy(self._crystal)
+            if parent._has_height_boundary():
+                plan = parent._surface_state_plan()
+                if plan._overlayers or not plan._accepts_placement(parent):
+                    return self._validate_layers(modifiers, proposed)
+                # Reject unsupported populations before applying either block.
+                plan._snapshot()
+            films, _ = _material_sources(parent)
+            film, weight = films[layer.anchor[0]]
+            _, density, _, _, _ = _film_material(parent, film, weight)
+            if token is not None:
+                work.put(key, density, 8)
+        # A local Maxwell solution is independent of the anchor height. In
+        # particular, dose bounds still depend on the proposed cell volume.
+        _resolve_layer(film_density=density, **layer._fields(proposed[layer.name]))
+
+    def _validated_crystal_blocks(self, structure, values, *, kinematic=False):
         # A lattice or occupancy trial can change the minimum Maxwell
         # inventory. Test that joint proposal against the proposed film
         # before committing either block to the live crystal.
-        if len(structure) and self._has_coupled_layers():
+        local = False
+        if kinematic and len(self.modifiers) == 1 and self._single_dry_fit():
+            layer, = self.modifiers.values()
+            # More complex stacks can have additional material constraints.
+            expected = 2 if self._crystal._has_height_boundary() else 1
+            local = (type(layer) is Layer and layer.interface == "maxwell"
+                     and not layer.attached
+                     and len(self._crystal.uc_surface_list) == expected)
+        if (len(structure) or local) and self._has_coupled_layers():
             current = self._crystal.getInitialParameters()[:len(structure)]
-            if not np.array_equal(structure, current):
+            changed = not np.array_equal(structure, current)
+            if changed:
                 trial = copy.deepcopy(self._crystal)
                 trial._set_structural_parameters(structure)
                 proposed = trial._live_optical_profile()
+            else:
+                proposed = self
+            if local:
+                return proposed._validated_parameter_blocks(
+                    values, structure_changed=changed,
+                    layer_validator=partial(proposed._validate_local_cap,
+                                            detached=changed),
+                )
+            if changed:
                 proposed._terraces = self._terraces
                 blocks = proposed._validated_parameter_blocks(
                     values, structure_changed=True
                 )
-                if proposed._terraces.averages and proposed._source_key is not None:
+                reusable = proposed._terraces.averages or proposed._single_dry_fit()
+                if proposed._source_key is not None and reusable:
                     # The next live evaluation checks the actual post-setter
                     # structural contents before accepting this detached trial.
                     self._cached = proposed._cached

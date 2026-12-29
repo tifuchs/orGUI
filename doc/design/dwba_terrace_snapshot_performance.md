@@ -1,6 +1,51 @@
-# DWBA fit evaluation with many terrace states: Python snapshot rebuilding dominates (≈ 110 s per trial)
+# DWBA fit performance with many terrace states
 
-Status: snapshot reuse implemented and benchmarked 2026-12-29. The full-size timing target remains open.
+The original experiment spent about 110 s per trial rebuilding snapshots. At 5ef161a a
+full-size trial took 11.5 s. The latest synthetic check below still exceeds the one-second
+target when the structure changes. The original experimental data are unavailable here.
+
+## Verification after direct assembly (2026-12-30)
+
+The ten-rod LaNiO3 benchmark used the local XPR, 5,363 synthetic observations, 12 CTR
+threads and one BLAS thread. All five residual vectors matched the saved 5ef161a arrays
+exactly. These are single instrumented calls in execution order. The component columns
+measure selected parts of each call and exclude other work such as packing and reduction.
+
+| Trial | Total (s) | Freeze (s) | Validate (s) | Fields (s) | Native kernel (s) |
+|---|---:|---:|---:|---:|---:|
+| Prepare | 4.3385 | 0.6799 | 0.0000 | 0.7600 | 2.2480 |
+| Identical | 0.0149 | 0 | 0.0012 | 0 | 0 |
+| Film occupancy −0.03 | 4.2246 | 0.6230 | 0.0011 | 0.7021 | 2.1851 |
+| Also change `k_down` by +0.05 | 4.0973 | 0.3952 | 0.0011 | 0.7150 | 2.2451 |
+| Also change cap thickness by +0.1 Å | 3.3966 | 0 | 0.0012 | 0.7151 | 2.2210 |
+| Repeat | 0.0158 | 0 | 0.0016 | 0 | 0 |
+
+Run `python -m benchmarks.ctr.dwba_trials doc/design/xrr_maxwell_spike_model.xpr --compare-snapshots --sweep --save trial.npz`.
+The isolated setter check compared direct assembly with individual crystals in three
+paired runs. The occupancy median fell from 0.9803 to 0.6125 s and the rate median from
+0.6965 to 0.4024 s. All checked snapshot arrays and source fingerprints matched. Vlieg
+conversion took 0.0025 s at preparation and did not run again.
+
+The isolated specular kernel replay took 7.020 and 7.100 s at one thread, 2.181 and
+2.246 s at four, and 1.288 and 1.268 s at twelve. The ratio of mean times was 5.5×
+from one to twelve threads. CPU time divided by wall time gave 8.68 and 8.76 cores
+at twelve threads. All complex outputs matched across thread counts.
+
+The self-contained `python -m benchmarks.ctr.dwba 12` run used 94 Poisson heights,
+two poses and 800 points. Preparation took 1.607 s. The identical trial took 0.009 s
+with no snapshot, packing or field builds. Changing cap thickness took 0.515 s.
+Growth, film lattice and occupancy trials took 1.271, 1.780 and 1.531 s respectively,
+each with two snapshot builds and two packing builds.
+
+The four-thread `python -m benchmarks.ctr.no_domains` run reproduced all 84 saved
+residual vectors exactly. The 12-thread `python -m benchmarks.ctr.dwba_roughness`
+matrix completed its 20 supported cases. Four combinations of shared fields with water
+require state-specific fields and were skipped. With cap-attached water and state-specific
+fields, a fraction-only change took 0.009 s for both Poisson and Skellam, with no snapshot
+builds, packing builds or field misses. Growth changes took 1.489 and 2.028 s respectively.
+
+## Original measurement context
+
 Measured with orGUI `1.5.1.dev506+gd59d4047a` (HEAD d59d404, "perf(phys): unify CTR fitting caches and reuse DWBA
 and XRR calculations"). Use case: LaNiO3/SrTiO3(001) air, stage-3 DWBA fit of all rods, intended as the final
 refinement after kinematic and XRR stages.
@@ -34,8 +79,8 @@ reference in this example. The old 4,812 hits and 1,604 misses below are cumulat
 The new fit retained 501 distinct fields. Keeping obsolete cap grids led to unnecessary memory growth, so
 new domain scans retire old preparations and retain fields only for matching optical references.
 
-Run `python -m benchmarks.ctr.dwba 12` for the self-contained Poisson benchmark (94 populated heights,
-two poses, three rods, Maxwell cap). It distinguishes calls from actual builds. A growth step rebuilt four
+The earlier self-contained Poisson benchmark used 94 populated heights,
+two poses, three rods and a Maxwell cap. It distinguished calls from actual builds. A growth step rebuilt four
 snapshots, while lattice and substrate occupancy steps each rebuilt 192. In a separate thread sweep on the XPR
 with BLAS limited to one thread, median identical-trial times over three calls were 5.13, 2.73 and 2.12 s
 at 1, 4 and 12 CTR threads. The C++ point loop already uses the configured workers.
@@ -45,6 +90,257 @@ and two specular F/R rods of 537 and 538 points. At 12 threads, preparation took
 cap change 14.10 s and rate change 17.19 s. The largest sampled process RSS was 1.67 GiB. This check used
 synthetic coordinates and two fit parameters. It cannot establish the speedup for the original 37-parameter
 experiment. Raw scattering took 11.67 s of the identical trial, making it the next profiling target.
+
+## Full-size measurement at 5ef161a (2026-12-29)
+
+Measured with orGUI `1.5.1.dev508+g5ef161af9` on the original experiment: LaNiO3 air, 10 rods, N = 5363,
+37 free parameters, bare `SXRDCrystal` (SkellamSurface on `FiniteFilmBoundary`, four incoherent tilt domains,
+Maxwell cap as fitted optical layer; no `SurfaceHeightDomains` wrapper), one Gaussian resolution law with
+`calculation="convolve"` on the measured points, s→s, per-rod z-mode scan rules (incidence 0.34–0.54°).
+All calls ran inside one `ctr_fitting(threads=12, max_cache_bytes=None, dwba_cache_bytes=4 GiB,
+dwba_field_cache_capacity=1e7, dwba_work_bytes=4 GiB)`. χ² = 55823.6, identical to d59d404.
+
+| Call | d59d404 (s) | 5ef161a (s) | Cores | RSS |
+|---|---:|---:|---:|---|
+| `prepareFit` (cold) | 210 | 11.6 | 1.9 | — |
+| Identical parameters | 205 | 6.2 | 2.5 | ≈ 1.7 GB |
+| Structure step (`film_2c`) | 189 | 11.5 | 2.0 | 1.75 GB |
+| Height-distribution step (`k_down`) | — | 11.6 | 2.0 | 1.95 GB |
+| Cap thickness step | 164 | 11.4 | 2.0 | 2.03 GB |
+
+Cache use per call (no evictions): `dwba` form factors +10 entries ≈ 86 MB per new trial (346 MB after four
+trials with unlimited budget); `dwba_fields` 5,371 retained entries, 5,371 new solves per changed trial;
+`dwba_work` 8 → 36 entries, 31.5 MB, only 8–16 hits in total. Suggested fit limits: `dwba_cache_bytes`
+≈ 256 MiB (last ~3 trials), `dwba_work_bytes` 64–128 MiB, field capacity 16k–32k.
+
+Speedup 10–17×; the target (a few s, ideally < 1 s per trial) is still missed by ≈ 10×. A least-squares fit with
+a finite-difference Jacobian (38 trials per iteration) costs ≈ 7.5 min per iteration.
+
+### Remaining slow points
+
+cProfile of one changed-parameter trial (`film_2c`, 13.6 s under the profiler):
+
+1. **Optical cap freeze on every parameter update (5.1 s, ≈ 38 %).** `set_parameters` → `_validate_layers` →
+   `_freeze` → `_CTRoptical_snapshot.freeze_model` runs for every step, including purely structural ones.
+   Inside: `_capture` / `_flat` / `_fit_atomic_snapshot` (292 calls, 4.2 s) and pickling in `_terrace_token`
+   (583 calls, 1.2 s). Expected: validate the cap only when cap or boundary inputs change, and share one freeze
+   per trial with the DWBA evaluation; replace pickled tokens by cheap structural hashes.
+2. **Native DWBA kernel (6.1 s, ≈ 45 %; 40 calls of `unitcell_F_DWBA_records`).** It runs on ≈ 2 of 12
+   requested threads, and an identical trial (6.2 s) is almost entirely this kernel, so its results are not
+   reused. Expected: parallelize across terrace states, domains and rods (not only the point loop, which is short
+   per call here), and return stored amplitudes when the trial inputs match.
+3. **Geometry re-preparation (1.5 s).** `prepare_from_vlieg` / `_prepare_geometry` still runs although angles and
+   scan rules are unchanged. Expected: reuse the prepared geometry keyed on the angle records and scan rule.
+
+Fixing 1 and 3 should bring a step to ≈ 6 s; item 2 then limits. The layered field solve is 0.19 s and hashing,
+`isclose`, `unique` and `deepcopy` together < 1 s. Logs and profiles (project scratch, not in this repo):
+`scratch/LaNiO3/dwba_0112/diag/bench_5ef.log`, `profile_dwba_conv_film_2c_{cum,tot}.txt`.
+
+### Follow-up on the three slow points
+
+The measured split below uses the LaNiO3 XPR with synthetic observations. The original 37-parameter
+experiment and its profile logs are outside this repository. These are single instrumented runs on
+the same computer, using the cache limits above, 12 CTR threads and one BLAS thread. Timings vary with
+system load. Compare columns within this table, independently of the experimental timings above.
+
+| Trial in execution order | 5ef161a (s) | Updated (s) |
+|---|---:|---:|
+| Cold preparation | 12.876 | 6.948 |
+| Identical parameters | 10.269 | 0.021 |
+| Film site 0 occupancy −0.03 | 20.783 | 6.772 |
+| Also change `k_down` by +0.05 | 15.158 | 7.236 |
+| Also change cap thickness by +0.1 Å | 13.657 | 5.809 |
+| Repeat last trial | 10.529 | 0.023 |
+
+All five residual vectors matched 5ef161a exactly at all 5,363 points. The structural trial here
+changes occupancy, whereas the experimental trial changed `film_2c`. Changed trials still exceed
+the one-second target.
+
+* **Freezing dominates.** On the occupancy trial, 6.397 s went into one `freeze_model` call and
+  0.0032 s into checking the layers. A structural change can alter the available film inventory
+  at a Maxwell contact, so the feasibility check remains. The four in-plane poses now share 71
+  flat inventories when their normal stretches and shifts agree exactly. Their average records
+  and scattering phases stay separate. Captures fell from 288 to 75 and freezing took 1.545 s.
+  The flat material key is computed once per lookup. The cap-only trial required no freeze.
+* **Native scattering.** The point loop already had workers. Complex wave channel setup and
+  form-factor preparation were serial across media. Both now distribute work over media. Large
+  stacks omit unused propagation-only channels and the planar integral visits nonzero shares in
+  their original order. On the occupancy trial the 40 raw evaluations fell from 11.211 to
+  3.269 s. Repeated trials reuse domain intensities in `ctr_fitting` before applying resolution
+  and measurement reduction.
+* **Geometry and fields.** The Vlieg conversion took 0.012 s of 2.180 s in preparation on the
+  baseline occupancy trial. Field work took 1.798 s, including 0.231 s solving, 0.807 s slicing
+  and 0.675 s reassembling columns. The fit now reuses the conversion for matching angle records,
+  orientation, bulk reciprocal basis, reference transform, energy and ambient convention. The
+  measured HKL check still runs. A cold solve returns the ordered field block directly and keeps
+  independent columns for partial cache hits. Preparation took 1.220 s with no Vlieg reconversion.
+
+Run `python -m benchmarks.ctr.dwba_trials doc/design/xrr_maxwell_spike_model.xpr --sweep --save trial.npz`
+with the local XPR and a rebuilt native extension. Set `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` and
+`OMP_NUM_THREADS` to 1 before starting Python. The script constructs eight 536-point off-specular
+F rods and specular F/R rods of 537 and 538 points, with the same incidence range as above and
+Gaussian convolution on the measured grid. The optional sweep replays both specular rods across
+four poses, checking the atomic and reference arrays against a single-thread calculation.
+
+The sweep took 7.203 and 7.176 s on one thread, 2.384 and 2.422 s on four, and
+1.298 and 1.299 s on twelve (5.5× speedup). Process CPU time divided by wall time gave
+8.80 and 8.58 cores at twelve threads. All complex outputs matched exactly. These are isolated
+specular kernel calls with warm factor caches. The whole occupancy trial averaged 4.58 cores,
+including optical snapshot construction, field handling and packing.
+
+### Direct assembly of dry terrace profiles
+
+The preceding timings include construction of a separate crystal for every populated height
+in every domain. In a dry finite film with native placement-only domains, the fit now selects
+the retained, added and signed replacement records directly. It shares a height plan and keeps
+one average scattering crystal per pose. For the 71-height occupancy trial this eliminated
+284 individual terrace crystals and retained four averages. Matching normal projections still
+share one set of flat profiles. Other models retain the materialized path.
+
+The fit caches component planes and signed optical shares with local layer indices, then maps
+those indices into the current terrace before merging planes. The key covers the actual motif,
+the ordered placements and weights, the bulk reciprocal frame and the external pose. A new
+substrate composition invalidates the combined stack while leaving matching film planes usable.
+Changed support can add or remove a component without shifting another component's cached shares
+into the wrong slots. The cache uses the existing bounded `dwba_work_bytes` budget.
+
+Use `--compare-snapshots` with the command above to run three paired parameter-setter trials
+in the same process, alternating the previous construction path and direct assembly. The table
+gives medians in seconds for the setter alone. Both paths had the same 64 MiB fit work budget.
+The benchmark checks the source fingerprints, profile values, boundaries, film densities,
+optical contributions, growth heights and weights for exact equality.
+
+| Parameter update | Individual crystals (s) | Direct (s) |
+|---|---:|---:|
+| Initial | 2.072 | 1.311 |
+| Film occupancy | 1.992 | 1.088 |
+| Skellam rate | 1.339 | 0.761 |
+| Cap thickness | 0.011 | 0.009 |
+
+These are separate runs from the end-to-end trials above. Neither the electric-field solve nor
+the native scattering kernel runs in the setter. Profiling the occupancy edit showed a reduction
+from 147 to 80 calls to `_tagged_component_profile`.
+
+### No-domain regression check before single-domain reuse
+
+I compared the working tree with 5ef161a in separate Python processes, alternating which
+process ran first on each round. The existing `benchmarks.ctr` cases had two warm-up rounds
+and ten measured rounds. All 2,916 outputs per version (including warm-up) matched byte for
+byte. For each case, I took the median of the ten paired current/baseline time ratios.
+
+| Path | Cases | Median ratio across cases | Largest ratio |
+|---|---:|---:|---:|
+| Kinematic evaluation | 20 | 0.990 | 1.021 |
+| Kinematic fitting | 13 | 0.999 | 1.040 |
+| DWBA evaluation | 18 | 0.982 | 1.038 |
+| DWBA fitting | 13 | 0.877 | 0.970 |
+| XRR evaluation | 9 | 1.000 | 1.028 |
+| XRR fitting | 6 | 1.010 | 1.035 |
+
+Use the **same native toolchain** for both sides. The previous installed extension was built
+with MSVC 14.52. Rebuilding with 14.43 initially made the one-thread 512-angle reflection
+benchmark about one third slower. Building 5ef161a itself with 14.43 reproduced the slowdown.
+The 14.52 rebuild of 5ef161a matched the original executable code section exactly. Both builds
+in the table used 14.52 and /O2.
+
+Run `python -m benchmarks.ctr.no_domains --save baseline.npz` on the reference checkout and
+`python -m benchmarks.ctr.no_domains --reference baseline.npz` on the candidate, using the
+same benchmark file. The 21 cases have no incoherent domain placements or height wrappers.
+They cover bare bulk, a flat 18-layer film and finite Poisson and Skellam surfaces, with and
+without a fitted Maxwell cap on each film. The four-thread fit uses three 128-point F rods
+for DWBA and kinematic scattering, or one 256-point specular R rod for XRR. Trials change
+occupancy, then roughness rate and cap thickness where applicable. All 84 residual vectors
+matched exactly. The counts below are individual terrace crystals on one occupancy update.
+They were the same on both builds.
+
+| Path | Poisson (34 heights) | Skellam (41 heights) | Skellam wall time (ms) |
+|---|---:|---:|---:|
+| DWBA | 34 | 41 | 178 |
+| DWBA with cap | 102 | 123 | 581 |
+| XRR | 34 | 41 | 189 |
+| XRR with cap | 68 | 82 | 289 |
+| Kinematic | 0 | 0 | 14 |
+| Kinematic with cap | 34 | 41 | 218 |
+
+The counts identify three existing gaps. Wall times are single instrumented calls on this
+machine and serve only to show scale.
+
+1. A finite boundary still has populated heights even with one orientation. The no-domain
+   DWBA path calls `_SurfaceStatePlan._optical_snapshot` to build a fresh union grid, including
+   on identical trials. With a coupled cap, changing structure also freezes the proposal
+   for validation and the live structure for rendering. The dry domain optimization currently
+   requires incoherent placements. The plain flat film also freezes twice with a cap, but
+   the occupancy update took only 35 ms because it has no terrace loop.
+2. Live XRR calls `_refresh_crystal_optics` after the proposal check, freezing the stack
+   again. Repeated and cap-only XRR trials already reuse the structure. The capped Skellam
+   repeat took 0.37 ms and the cap edit took 19 ms.
+3. Kinematic scattering shares one average across the three rods. A coupled cap invokes
+   the full optical validation path in `SXRDCrystal.setParameters` before scattering.
+   The setter took 208 of 218 ms on the capped Skellam occupancy update. Changing only
+   cap thickness produced exactly zero residual change in all three kinematic film cases.
+   Keep cap-only parameters fixed or absent in a kinematic refinement. For the dry Maxwell
+   thickness case, investigate validating the local material density directly while preserving
+   rejection of invalid joint proposals.
+
+A temporary experiment on these dry fixtures allowed direct assembly for one pose and
+shared the validated average with DWBA and the evaluator with XRR. It built zero individual
+terrace crystals, reproduced all 84 residual vectors and reduced the capped Skellam occupancy
+trial to 302 ms for DWBA and 179 ms for XRR. Kinematic fitting still took 169 ms. The
+experiment used fixture-specific assumptions. The implementation below adds eligibility
+checks and handles the uncapped and kinematic paths separately.
+
+### Single-domain reuse inside `ctr_fitting`
+
+For dry native finite boundaries, DWBA and XRR can now assemble the optical planes directly
+from the selected material. With a fitted cap, a successful joint proposal supplies the
+optical evaluator and averaged atomic reference. The live crystal must match its structural
+key before reuse. Uncapped DWBA forms just the union grid and signed atomic shares, so it
+does not need per-film compositions. An identical finite-film DWBA scan can reuse intensity
+and prefactor before resolution and reduction. A flat film still uses its live atomic records.
+The DWBA batch binds the validated evaluator before stacking updates the derived layer cells.
+
+For a single native dry film with an optional finite boundary and one Maxwell cap, the
+kinematic optimizer checks the proposed density in e/Å³ and solves the local layer constraints
+once. Neither depends on terrace height. The proposal still checks the height population and
+rejects an infeasible dose before changing the lattice or the cap. Public crystal setters,
+linked layers, water and more complex stacks retain full optical validation. Setting
+`dwba_work_bytes=0` disables the new single-domain shortcuts.
+
+The table gives median milliseconds from three paired runs of the 21 cases above,
+alternating the first process each round. Each process used four native threads and
+the same call counters. Each round matched all 84 residual vectors byte for byte
+against 5ef161a. Exact timings depend on CPU load. The structural trial changes
+film occupancy, then the rate trial changes `W` or `k_down`, with the cap unchanged.
+
+| Model with Maxwell cap | Occupancy before | After | Rate before | After | Repeat before | After |
+|---|---:|---:|---:|---:|---:|---:|
+| Flat DWBA | 70.96 | 40.11 | n/a | n/a | 34.79 | 15.56 |
+| Flat XRR | 14.73 | 6.68 | n/a | n/a | 0.13 | 0.19 |
+| Flat kinematic | 10.78 | 3.79 | n/a | n/a | 2.16 | 1.91 |
+| Poisson DWBA | 793.26 | 362.56 | 608.01 | 229.69 | 311.74 | 7.44 |
+| Poisson XRR | 296.20 | 186.07 | 169.65 | 79.84 | 0.48 | 0.29 |
+| Poisson kinematic | 201.45 | 22.03 | 101.73 | 19.40 | 11.12 | 22.19 |
+| Skellam DWBA | 775.41 | 366.97 | 808.59 | 328.27 | 422.63 | 8.33 |
+| Skellam XRR | 365.16 | 242.50 | 262.54 | 159.52 | 0.38 | 0.55 |
+| Skellam kinematic | 204.19 | 24.00 | 117.71 | 24.29 | 12.96 | 13.33 |
+
+The Poisson and Skellam cases constructed zero individual terrace crystals in
+all three modes, both with and without the cap. A capped occupancy update now
+freezes once for DWBA or XRR and zero times for kinematic scattering. An identical
+finite-film DWBA scan made no native scattering calls. Changes in cap thickness
+still require new optical fields for DWBA and a new optical rendering for XRR.
+The fit caches local film density for kinematic cap-only trials and checks the
+proposed dose every time.
+
+Short calls varied appreciably between rounds. For example, in the three runs above
+the Poisson kinematic repeat appeared slower. To check this, I prepared each capped
+film once after changing occupancy and rate, then alternated 20 measured pairs
+after two warm-ups. Each pair ran two calls per version. The median candidate/baseline
+ratio for Poisson kinematic repeats was 0.95 and for Skellam it was 0.94.
+For cap-only XRR updates the ratios were 1.01 and 0.98, respectively. On uncapped
+bulk and flat films, the same check with eight calls per version gave ratios from
+0.97 to 1.05 for kinematic and XRR occupancy edits and repeats. Treat the speedups
+as specific to the work that each update can reuse.
 
 ## Incoherent height domains and water
 

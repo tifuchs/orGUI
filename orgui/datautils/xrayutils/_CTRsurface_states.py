@@ -112,13 +112,13 @@ class _MaterialRecord:
 
 @dataclass(frozen=True)
 class _SurfaceHeightState:
-    """Complete native state and species inventories per reference area."""
+    """Selected material front, optionally bound to a scattering crystal."""
 
     index: int
     front_height_A: float
     exposed_owners: tuple
     inventory: dict
-    crystal: SXRDCrystal
+    crystal: SXRDCrystal | None
 
 
 def _geometry_key(record):
@@ -599,8 +599,8 @@ class _SurfaceStatePlan:
         water._placements = placements
         return water
 
-    def _crystal(self, records, *, water=None, combine_placements=False,
-                 state_index=None):
+    def _material_components(self, records, *, combine_placements=False, origins=None):
+        """Group selected motif placements without constructing a crystal."""
         components = {}
         # Keep domains grouped to avoid one expensive optical component per
         # atomic plane. The native UnitCell still owns all scattering math.
@@ -623,6 +623,8 @@ class _SurfaceStatePlan:
                 if getattr(record.cell, "_optical_anchor_shift", None) is not None:
                     cell._optical_anchor_shift = []
                 groups[key] = cell
+                if origins is not None:
+                    origins[id(cell)] = record.cell
                 components.setdefault(group, []).append(cell)
             cell = groups[key]
             if combine_placements:
@@ -645,6 +647,14 @@ class _SurfaceStatePlan:
             reuse = combine_placements and _native_linear_cells(parts)
             material = _KinematicMaterial if reuse else _FrozenMaterial
             cells.append(material(parts, name, source.reference_area))
+        return cells
+
+    def _crystal(self, records, *, water=None, combine_placements=False,
+                 state_index=None):
+        source = self.source
+        cells = self._material_components(
+            records, combine_placements=combine_placements
+        )
         if water is not None:
             cells.append(water)
         count = len(cells)
@@ -872,8 +882,8 @@ class _SurfaceStatePlan:
                    + self.surface.layerpos[index % len(self.surface.layer_order)]
                    - self.surface.layerpos[0])*self.top_film.unitcell.a[2])
 
-    def state(self, index):
-        """Build one complete state; index zero is the nominal Film boundary."""
+    def _front(self, index):
+        """Select the native records and exposed material at a height in layers."""
         keep, retained, extra, inventory = self._selected_material(index)
         index = int(index)
         records = [*self._protected, *retained, *extra]
@@ -891,10 +901,17 @@ class _SurfaceStatePlan:
             protected = {r.owner or "__bulk__" for r in self._protected
                          if r.interval in intervals and r.weight > 0}
             exposed = tuple(sorted(set(exposed) | protected))
+        front = _SurfaceHeightState(index, float(height), exposed, inventory, None)
+        return front, records
+
+    def state(self, index):
+        """Build one complete state; index zero is the nominal Film boundary."""
+        front, records = self._front(index)
         crystal = self._crystal(
-            records, water=self._placed_water(height), state_index=index
+            records, water=self._placed_water(front.front_height_A),
+            state_index=front.index,
         )
-        return _SurfaceHeightState(index, float(height), exposed, inventory, crystal)
+        return replace(front, crystal=crystal)
 
     def _weighted_kinematic_records(self, indices, probabilities):
         """Weight each nested layer by the probability that it survives."""
@@ -1030,7 +1047,7 @@ class _SurfaceStatePlan:
                       for i, c in enumerate(self.source.uc_surface_list))
         return KinematicAmplitudeResult(result.bulk, parts, result.total)
 
-    def _optical_snapshot(self):
+    def _optical_snapshot(self, *, direct=False):
         """Retain analytic references; otherwise use the all-state union grid."""
         from ._CTRincoherent_dwba import _regrid_model
         from .CTRopticalfit import _average_terraces
@@ -1046,10 +1063,20 @@ class _SurfaceStatePlan:
         # A termination's slab edges can move when atoms are averaged first.
         # Use the same dry propagation medium as the zero-strength fit.
         profiles = []
-        for index, probability in zip(indices, probabilities):
-            if probability:
-                state = self.state(int(index)).crystal.dwba
-                profiles.append((probability, state._atomic_model_snapshot()[2]))
+        if direct and not self._overlayers and self._accepts_placement(self.source):
+            # Bare DWBA needs no per-film inventory or Maxwell material density.
+            from ._CTRoptical_snapshot import _DryMaterial
+            assembly = _DryMaterial(self, average)
+            with average.dwba.batch():
+                for index, probability in zip(indices, probabilities):
+                    if probability:
+                        _, selected = self._front(int(index))
+                        profiles.append((probability, assembly._snapshot(selected)[2]))
+        else:
+            for index, probability in zip(indices, probabilities):
+                if probability:
+                    state = self.state(int(index)).crystal.dwba
+                    profiles.append((probability, state._atomic_model_snapshot()[2]))
         grid = _average_terraces(profile, profiles)
         return records, _regrid_model(model, profile, grid.values[:, 0]), grid
     def statistics(self):

@@ -934,6 +934,7 @@ class DWBAState:
         self._batch_domains = {}
         self._batch_domain_key = None
         self._batch_optics = None
+        self._batch_evaluator = None
         self._batch_stack = None
         self._batch_snapshot = None
         self._batch_packings = {}
@@ -977,7 +978,7 @@ class DWBAState:
         # recursively copy its siblings, their exit callbacks or scan tables.
         state.update(_batch_depth=0, _batch_domains={}, _batch_stack=None,
                      _batch_domain_key=None,
-                     _batch_optics=None,
+                     _batch_optics=None, _batch_evaluator=None,
                      _batch_snapshot=None, _batch_packings={}, _batch_profiles={},
                      _batch_field_blocks=OrderedDict())
         if self._batch_depth or self._crystal._has_inc_domains():
@@ -1167,6 +1168,7 @@ class DWBAState:
                 self._batch_domains.clear()
                 key, self._batch_domain_key = self._batch_domain_key, None
                 self._batch_optics = None
+                self._batch_evaluator = None
                 stack, self._batch_stack = self._batch_stack, None
                 stack.close()
                 self._batch_snapshot = None
@@ -1409,6 +1411,13 @@ class DWBAState:
         if not already_stacked and (self._crystal.enable_uc_stacking
                 or self._crystal._stack_policy is not None):
             self._crystal.apply_stacking()
+        records = self._solid_records(
+            self._crystal.uc_surface_list, self._crystal.weights, self._crystal.domains
+        )
+        return self._with_water_records(records)
+
+    def _solid_records(self, components, weights, domains):
+        """Bind material records to the current reciprocal frame and shifts in Å."""
         bulk = self._crystal.uc_bulk
         records = [
             _LiveAtomicRecord(
@@ -1426,11 +1435,7 @@ class DWBAState:
             )
         ]
         for component_index, (component, component_weight, outer_domains) in enumerate(
-            zip(
-                self._crystal.uc_surface_list,
-                self._crystal.weights,
-                self._crystal.domains,
-            )
+            zip(components, weights, domains)
         ):
             if not np.isfinite(component_weight):
                 raise ValueError("DWBA component weights must be finite.")
@@ -1467,6 +1472,9 @@ class DWBAState:
                         ),
                     )
                 )
+        return records
+
+    def _with_water_records(self, records):
         for component_index, water in self._water_components():
             weight = float(self._crystal.weights[component_index]) * getattr(
                 water, "_dwba_domain_scale", 1.0
@@ -1620,6 +1628,37 @@ class DWBAState:
             values, shares = _combine_tagged(values, shares)
         return values, shares
 
+    def _cached_component_profile(self, key, component, selected, layout,
+                                  assembly_count, plane_intervals):
+        """Reuse one dry component's planes in Å and signed optical shares.
+
+        A terrace can gain or lose neighbouring records. Only cache local
+        slots, then map them into this terrace's exact layer ordering.
+        """
+        work = _dwba_work.get()
+        owners = {index for index, _ in selected}
+        slots = [i for i, (owner, _) in enumerate(layout) if owner in owners]
+        cached = work.get(key)
+        if cached is None:
+            local = [layout[i] for i in slots]
+            intervals = []
+            values, shares = self._tagged_component_profile(
+                component, selected, local, len(local), intervals
+            )
+            size = values.nbytes + shares.nbytes + sum(
+                z.nbytes + widths.nbytes + weights.nbytes
+                for _, z, widths, weights in intervals
+            )
+            work.put(key, (values, shares, intervals), size)
+        else:
+            values, shares, intervals = cached
+        tagged = np.zeros((assembly_count, len(values), 2), dtype=np.float64)
+        tagged[slots] = shares
+        plane_intervals.extend(
+            (slots[slot], z, widths, weights) for slot, z, widths, weights in intervals
+        )
+        return values, tagged
+
     def _surface_records(self, records):
         """Preserve native component provenance and stable preparation identity."""
         crystal = self._crystal
@@ -1685,10 +1724,21 @@ class DWBAState:
 
         self._cache_counters["snapshot_builds"] += 1
         if self._crystal._has_height_boundary():
+            direct = cacheable and self.profile._single_dry_fit()
+            if direct and self._crystal._uses_fitted_optical_stack():
+                # The dry freeze has already formed the probability-weighted
+                # union grid. Bind its detached records to this batch's owners.
+                self._fit_evaluator()
+                average = self.profile._terraces.averages.get(())
+                if average is not None:
+                    self._batch_snapshot = self._bind_surface_snapshot(*average)
+                    return self._batch_snapshot
             plan = self._crystal._surface_state_plan()
             if getattr(plan, '_parallel_material', False):
                 records, model, profile = plan._optical_snapshot(
                     getattr(self, '_sublattice_profiles', {}))
+            elif direct:
+                records, model, profile = plan._optical_snapshot(direct=True)
             else:
                 records, model, profile = plan._optical_snapshot()
             if raw_structure:
@@ -1700,6 +1750,21 @@ class DWBAState:
         # A sampled solid profile can be assembled with Python optics alone.
         records = self._live_records(already_stacked=already_stacked,
                                      require_native=not raw_structure)
+        if cacheable and self._batch_evaluator is not None:
+            # The live inputs matched the detached trial on entry. Stacking a
+            # flat film now populates the same derived layer cells as the trial.
+            # Track their contents so the next cap edit can reuse this freeze.
+            self.profile._source_key = self.profile._input_key()
+        snapshot = self._assemble_atomic_snapshot(
+            records, self._crystal.uc_surface_list, raw_structure, tolerances
+        )
+        if cacheable:
+            self._batch_snapshot = snapshot
+        return snapshot
+
+    def _assemble_atomic_snapshot(self, records, components, raw_structure=False,
+                                  tolerances=None, *, component_keys=None):
+        """Assemble the supplied native planes and signed layer inventories."""
         record_count = len(records)
         layout = _layer_reference_layout(records)
         slot_count = len(layout)
@@ -1711,7 +1776,7 @@ class DWBAState:
         assembly_count = slot_count + len(bulk_slots)
         period = 0.
         water = next((r.cell for r in records if r.role == "water"), None)
-        bare = not self._crystal.uc_surface_list
+        bare = not components
         uniform_bulk = len(bulk_slots) == 1
         if (bare or water is not None) and not uniform_bulk:
             one = records[0].cell.optical_profile_asbulk(noUC=1)
@@ -1761,17 +1826,19 @@ class DWBAState:
             bulk_profile = _plane_rows(anchors, bulk_profile, bulk_widths)
             component_values = [bulk_profile]
             component_shares = [bulk_shares]
-            for component_index, component in enumerate(
-                self._crystal.uc_surface_list
-            ):
+            for component_index, component in enumerate(components):
                 selected = [
                     (global_index, record)
                     for global_index, record in enumerate(records)
                     if record.component_index == component_index
                 ]
-                values, tagged = self._tagged_component_profile(
-                    component, selected, layout, assembly_count, plane_intervals
-                )
+                args = component, selected, layout, assembly_count, plane_intervals
+                if component_keys is None:
+                    values, tagged = self._tagged_component_profile(*args)
+                else:
+                    values, tagged = self._cached_component_profile(
+                        component_keys[component_index], *args
+                    )
                 if len(values):
                     component_values.append(values)
                     component_shares.append(tagged)
@@ -1898,10 +1965,7 @@ class DWBAState:
             layer_reference_shares=_readonly_array(layer_shares[:, ::-1], np.float64),
             layer_reference_layout=layout,
         )
-        snapshot = records, model, stratified
-        if cacheable:
-            self._batch_snapshot = snapshot
-        return snapshot
+        return records, model, stratified
 
     def _vlieg_angles(self):
         energy_eV = float(self._crystal.uc_bulk._E)
@@ -2088,10 +2152,13 @@ class DWBAState:
                 self._field_cache[key] = field
                 fields[missing_indices[index]] = field
             self._apply_field_limit()
-        result = (
-            self._assemble_fields(fields, (len(fields),)),
-            _readonly_array(point_index, np.int64),
+        # A cold solve already has every column in first-occurrence order.
+        # Keep the independent LRU slices for overlapping angle grids, but
+        # avoid stacking them back into a second copy of this dense block.
+        block = solved if misses == len(fields) and misses else (
+            self._assemble_fields(fields, (len(fields),))
         )
+        result = (block, _readonly_array(point_index, np.int64))
         if self._batch_depth and self._batch_reuse:
             self._batch_field_blocks[block_key] = result
             while len(self._batch_field_blocks) > 4:
@@ -2362,6 +2429,12 @@ class DWBAState:
             self._geometry_revision,
         )
 
+    def _fit_evaluator(self):
+        """Bind validated optics before native stacking updates derived arrays."""
+        if self._batch_evaluator is None:
+            self._batch_evaluator = self.profile._evaluator()
+        return self._batch_evaluator
+
     def _prepare_geometry(
         self,
         geometry,
@@ -2425,9 +2498,13 @@ class DWBAState:
                 domain_id,
                 tuple(states),
             )
-        records, atomic_model, profile = self._atomic_model_snapshot()
-        optical = None
         selection = getattr(self, "_profile_selection", None)
+        optical = None
+        if (selection is None and self._batch_depth
+                and self._crystal._uses_fitted_optical_stack()
+                and self.profile._single_dry_fit()):
+            optical = self._fit_evaluator()
+        records, atomic_model, profile = self._atomic_model_snapshot()
         if (selection is not None or self._crystal._uses_optical_profile()
                 or self._crystal._has_terrace_water()):
             from ._CTRoptical_dwba import _owned_profile_reference
@@ -2435,7 +2512,8 @@ class DWBAState:
             if selection is not None:
                 optical, group, grid, states = selection
             elif self._crystal._uses_fitted_optical_stack():
-                optical = self.profile._evaluator()
+                if optical is None:
+                    optical = self.profile._evaluator()
                 ((group, grid, states),) = optical._rendered_groups()
             else:
                 grid = self.profile._native_reference((records, atomic_model, profile))
@@ -2675,8 +2753,9 @@ class DWBAState:
         :returns: Immutable measured-geometry preparation.
         :rtype: PreparedCTR
         """
-        geometry = self._geometry_from_vlieg(
-            alpha, delta, gamma, omega, chi, phi, angles_in_ambient=angles_in_ambient
+        geometry = self._fit_vlieg_geometry(
+            alpha, delta, gamma, omega, chi, phi,
+            angles_in_ambient=angles_in_ambient, cache=cache and cache_domains,
         )
         return self._prepare_geometry(
             geometry,
@@ -2689,6 +2768,32 @@ class DWBAState:
             cache_domains=cache_domains,
             trace=trace,
         )
+
+    def _fit_vlieg_geometry(self, *angles, angles_in_ambient, cache=True):
+        """Share immutable conversions between HKL validation and preparation."""
+        work = _dwba_work.get()
+        key = None
+        if (work is not None and cache
+                and isinstance(angles_in_ambient, (bool, np.bool_))
+                and not self._water_components(place=False)):
+            # Vlieg circles are radians. The UB conversion uses the bulk
+            # reciprocal lattice, reference transform and ambient wavelength.
+            bulk = self._crystal.uc_bulk
+            angles = tuple(np.asarray(a, dtype=np.float64) for a in angles)
+            key = ("vlieg_geometry", _fingerprint(*angles),
+                   _fingerprint(self._orientation, bulk.B_mat, bulk.refHKLTransform),
+                   float(bulk._E), self._ambient_index(), angles_in_ambient)
+        geometry = work.get(key) if key is not None else None
+        if geometry is None:
+            geometry = self._geometry_from_vlieg(
+                *angles, angles_in_ambient=angles_in_ambient
+            )
+            if key is not None:
+                work.put(key, geometry, sum(
+                    a.nbytes for a in (geometry.hkl_reference, geometry.alpha_i,
+                                       geometry.alpha_f, geometry.vlieg_angles)
+                ))
+        return geometry
 
     def _geometry_from_vlieg(
         self, alpha, delta, gamma, omega, chi, phi, *, angles_in_ambient=False
