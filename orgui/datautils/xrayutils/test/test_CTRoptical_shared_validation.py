@@ -4,13 +4,61 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from ..CTRdistributions import RecenteredSkellamProfile
+from ..CTRdistributions import PoissonProfile, RecenteredSkellamProfile
 from ..CTRopticalfit import OpticalProfileModel
 from ..CTRoptics import solve_electric_field
 from ..CTRplotutil import CTRCollection
+from ._finite_optical_models import _stack
 from ._surface_boundary_helpers import _bounded_model
 from .test_CTRdissolution import _crystal, _flat
 from .test_CTRopt_dwba import _ctr
+
+
+def test_shared_maxwell_cap_uses_complete_terrace_profiles():
+    """A displaced termination must not add Maxwell fill on top of parent film."""
+    crystal = _stack(PoissonProfile(0, offset=0.25), 16, "four-plane")
+    # Moving the outer atom of one termination separates the parent's
+    # film edge from the lower terrace edge by 0.03 Å.
+    cell = crystal["surface"].termination_cells[0.0]
+    cell.basis[np.argmax(cell.basis[:, 3]), 3] += 0.005
+    cell.basis_0[:] = cell.basis
+    crystal.apply_stacking()
+    profile = crystal.dwba.profile
+    cap = profile.add_layer(
+        "cap", anchor=("film", "top"), material="film", interface="maxwell",
+        interface_width=1.1, offset=2.0, roughness=0.5, thickness=10.0,
+        electron_density=0.1,
+    )
+    frozen = profile.freeze()
+    group, common, states = frozen._rendered_groups()[0]
+    assert group.optical_reference == "shared"
+    assert_allclose([s.probability for s in states], [0.75, 0.25])
+    assert np.all(common.boundaries[:-1] < common.z[1:-1])
+    assert np.all(common.z[1:-1] < common.boundaries[1:])
+
+    # Sample each interval of the union independently, including any
+    # interface the common stack might have omitted.
+    edges = np.unique(np.concatenate(
+        [common.boundaries, *(s.total.boundaries for s in states)]
+    ))
+    z = edges[:-1] + np.diff(edges) / 2
+    totals = np.array([s.total.values[s.total._rows_at(z), 1:] for s in states])
+    actual = common.values[common._rows_at(z), 1:]
+    assert_allclose(actual, 0.75 * totals[0] + 0.25 * totals[1], rtol=1e-13)
+    assert np.all(actual[:, 0] <= totals[:, :, 0].max(axis=0) + 1e-20)
+
+    # At low L the optical term agrees exactly. Full DWBA also includes
+    # the small crystalline correction.
+    alpha = np.array([0.0004, 0.0008, 0.0012, 0.0016])  # radians
+    xrr = crystal.specular_reflectivity(alpha, polarization="s")
+    dwba = crystal.dwba.evaluate_from_glancing(
+        0, 0, alpha, alpha, polarization_i="s", polarization_f="s"
+    )
+    assert_allclose(abs(dwba.unperturbed_amplitude) ** 2, xrr, rtol=1e-11)
+    assert_allclose(dwba.reflectivity, xrr, rtol=1e-6)
+
+    cap.basis[cap.parameterLookup["electron_density"]] = 0.0
+    assert frozen.stratified_optical_profile() is group.common
 
 
 @pytest.mark.parametrize("pol", ["s", "p"])

@@ -7,6 +7,11 @@ This is the changelog for the software orGUI, written by Timo Fuchs
 
 Other user-visible changes:
 
+- XRR and DWBA now average complete terrace profiles when optical edits
+  use a shared field. This removes a density spike that could occur where
+  a Maxwell cap meets a reconstructed film. Recheck fits that used shared
+  fields with optical edits. Unedited profiles are unchanged.
+
 - Optical layers and water can follow a cap's outer edge on each terrace
   in XRR and DWBA. Attached layers share a tanh transition by default.
   Choose `interface="erf"` for a Gaussian contact or `share_interface=False`

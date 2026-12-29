@@ -280,6 +280,31 @@ def test_outer_domains_sum_intensities_and_share_identical_solver_calls(monkeypa
         model.stratified_optical_profile()
 
 
+def test_shared_grid_merges_roundoff_splits_and_retains_unedited_terraces():
+    """A parent-only split one float wide cannot have an interior center."""
+    snapshot = _snapshot()
+    group = snapshot.groups[0]
+    parent = group.common
+    split = np.nextafter(parent.boundaries[-1], np.inf)
+    values = np.insert(parent.values, 2, parent.values[1], axis=0)
+    values[2, 0] = split
+    parent = replace(parent, boundaries=np.r_[parent.boundaries, split], values=values)
+    lower = replace(group.states[0], probability=0.25)
+    upper = replace(_snapshot(coverage=0.0, shift=2.0).groups[0].states[0],
+                    probability=0.75)
+    group = replace(group, common=parent, optical_reference="shared",
+                    states=(lower, upper))
+    model = OpticalProfileModel(replace(snapshot, groups=(group,)))
+    assert model.stratified_optical_profile() is parent
+    model.augment_film("film", density_gain=0.2)
+    _, common, (edited, unchanged) = model._rendered_groups()[0]
+    assert unchanged.total is unchanged.baseline
+    assert_array_equal(common.boundaries, [0.0, 7.0, 9.0])
+    assert_allclose(common.values[1, 1:], 0.25 * edited.total.values[1, 1:]
+                    + 0.75 * unchanged.total.values[1, 1:])
+    assert_allclose(common.values[2, 1:], 0.75 * unchanged.total.values[1, 1:])
+
+
 @pytest.mark.parametrize("mode", ["shared", "state_specific"])
 @pytest.mark.parametrize("kappa", [0.0, 0.37, 1.0])
 def test_terrace_reduction_and_phase_origin(mode, kappa):

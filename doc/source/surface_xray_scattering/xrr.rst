@@ -482,9 +482,17 @@ one creates excess relative to zero offset. At zero inner width,
 
 The added component uses the cap's optical factors throughout. Matching
 electron densities need not match both optical constants. A real terminal
-slab can also differ from bulk, or a shared optical grid can put the film
-step at a slightly different height. Inspect the actual propagation
-profile before interpreting a fitted width.
+slab can also differ from bulk. Inspect the actual propagation profile
+before interpreting a fitted width.
+
+With shared fields, an active optical edit makes XRR and DWBA average
+the complete terrace profiles. At each height they weight both
+:math:`\delta` and :math:`\beta` by the terrace probabilities within
+each domain, including terraces that receive no added material. This
+keeps the Maxwell fill aligned with each local film edge. With no
+optical change, the original parent profile is used. Its slab edges can
+differ from those of the terrace average, so switching off the last
+edit can also change the reference near a reconstructed termination.
 
 The outer envelope is one below the film top. Above it,
 

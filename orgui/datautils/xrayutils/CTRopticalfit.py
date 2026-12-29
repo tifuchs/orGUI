@@ -295,6 +295,29 @@ def _native_with_edits(native, baseline, total):
     return replace(grid, continuous=replace(spec, values=grid.values, **changes))
 
 
+def _shared_profile(group, states):
+    """Average edited delta and beta at common physical heights in Å."""
+    # The parent can place a termination at a different height from its
+    # terraces. Retain its interfaces for DWBA's atomic reference shares,
+    # but merge roundoff duplicates outside the repeating bulk cell.
+    parent = group.common
+    layers = parent.periodic_layers
+    cell = parent.boundaries[:layers + 1] if layers else ()
+    edges, z = _grid([parent.boundaries, *(s.total.boundaries for s in states)], cell)
+    if layers:
+        edges, layers = parent._extend_bulk_grid(edges)
+        edges, z = _grid([edges], edges[:layers + 1])
+
+    # Include terraces without a local edit. The outer domain probability
+    # is applied separately to intensities.
+    optical = np.zeros((len(z), 2))
+    mass = sum(s.probability for s in group.states)
+    for state, physical in zip(states, group.states, strict=True):
+        total = state.total
+        optical += (physical.probability / mass) * total.values[total._rows_at(z), 1:]
+    return _propagation_profile(_profile(z, optical, edges, layers), parent)
+
+
 def _common_profile(group, states):
     if group.optical_reference == "single":
         return states[0].propagation
@@ -305,6 +328,9 @@ def _common_profile(group, states):
     ]
     if not edited:
         return group.common
+    if group.optical_reference == "shared":
+        return _shared_profile(group, states)
+
     edges, z = _grid([s.total.boundaries for s, _ in edited], group.common.boundaries)
     if group.common.periodic_layers:
         edges, _ = group.common._extend_bulk_grid(edges)
