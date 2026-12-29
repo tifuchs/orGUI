@@ -208,6 +208,32 @@ def test_measured_convolution_reuses_weights_and_allows_full_gaussian_tails():
     )
 
 
+@pytest.mark.parametrize("model", [CTRresolution.GaussianResolution,
+                                   CTRresolution.BoxResolution])
+def test_measured_convolution_shares_only_matching_grids(model):
+    """Share equal built-in widths across rods and preserve live input checks."""
+    rods = CTRplotutil.CTRCollection([
+        CTRplotutil.CTR((h, 0), [.3, .2, .4], [1.] * 3, [.1] * 3)
+        for h in (1, 2)
+    ])
+    opt = CTRopt.CTROptimizer(FitCrystal(), rods)
+    opt.set_resolution(model(.25, .1), "convolve")
+    for rod in opt.CTRs:
+        rod.angles = _angles([0., .1, .2])
+    opt.prepareFit()
+    assert opt.cache_info()["resolution_matrices"] == 1
+    before = opt.flat_prediction()
+    opt.CTRs[1].angles["gamma"][1] += .11
+    opt.flat_prediction()
+    assert opt.cache_info()["resolution_matrices"] == 2
+    opt.CTRs[1].angles = opt.CTRs[0].angles.copy()
+    np.testing.assert_array_equal(opt.flat_prediction(), before)
+    assert opt.cache_info()["resolution_matrices"] == 1
+    opt.set_resolution(model(.25), "convolve", cache_entries=0)
+    opt.prepareFit()
+    assert opt.cache_info()["resolution_matrices"] == 0
+
+
 def test_fitted_width_changes_invalidate_measured_kernel():
     """Repeated widths reuse the plan and a new width changes the convolution."""
     rod = _rod()

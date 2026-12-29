@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -494,6 +495,7 @@ struct KinematicFactors {
     std::array<std::vector<double>, 3> hkl;
     std::array<double, 9> transform, reciprocal_basis;
     std::vector<double> grid;
+    Hash128 grid_hash;
     std::vector<FactorRow> rows;
     std::vector<std::vector<double>> values;
 
@@ -533,6 +535,7 @@ std::shared_ptr<KinematicFactors> prepare_kinematic_factors(const Array1D &h, co
     table->grid =
         squared_grid(h.size(), table->hkl[0].data(), table->hkl[1].data(), table->hkl[2].data(),
                      table->transform.data(), table->reciprocal_basis.data());
+    table->grid_hash = hash_values(table->grid.data(), table->grid.size());
     for (py::ssize_t i = 0; i < coeff.shape(0); ++i) {
         register_species(table->rows, coeff.data() + i * coeff.shape(1));
     }
@@ -771,13 +774,20 @@ void KinematicGrid::prepare(py::ssize_t points, const double *hh, const double *
             grid = squared_grid(points, hh, kk, ll, ref, b);
         }
     };
+    std::optional<Hash128> grid_hash;
+    std::size_t missing_rows = rows.size();
     for (const auto &table : tables) {
+        if (!missing_rows) break;
         if (table->grid.size() != static_cast<std::size_t>(points)) {
             continue;
         }
-        if (!table->same_coordinates(points, hh, kk, ll, ref, b)) {
+        // After the first coordinate miss, compare one computed Q² signature
+        // against the rest of the tables. Always verify the actual bytes.
+        if (grid_hash || !table->same_coordinates(points, hh, kk, ll, ref, b)) {
             ensure_grid();
-            if (std::memcmp(grid.data(), table->grid.data(), grid.size() * sizeof(double))) {
+            if (!grid_hash) grid_hash = hash_values(grid.data(), grid.size());
+            if (!same_hash(*grid_hash, table->grid_hash) ||
+                std::memcmp(grid.data(), table->grid.data(), grid.size() * sizeof(double))) {
                 continue;
             }
         }
@@ -785,12 +795,12 @@ void KinematicGrid::prepare(py::ssize_t points, const double *hh, const double *
             for (std::size_t j = 0; !factors[s].read && j < table->rows.size(); ++j) {
                 if (std::memcmp(rows[s].data(), table->rows[j].data(), sizeof(FactorRow)) == 0) {
                     factors[s].read = table->values[j].data();
+                    --missing_rows;
                 }
             }
         }
     }
-    const bool missing = std::any_of(factors.begin(), factors.end(),
-                                     [](const FactorBuffer &f) { return f.read == nullptr; });
+    const bool missing = missing_rows != 0;
     retain = missing && form_factor_cache().enabled();
     for (std::size_t s = 0; s < rows.size(); ++s) {
         auto &f = factors[s];
@@ -2169,6 +2179,9 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
     );
     module.def("unitcell_F_DWBA_bulk", &unitcell_F_DWBA_bulk);
     py::class_<DWBAFiniteCache>(module, "_DWBAFiniteCache").def(py::init<>());
+    py::class_<DWBAFactorCache>(module, "_DWBAFactorCache")
+        .def(py::init<std::size_t>())
+        .def("statistics", &DWBAFactorCache::statistics);
     module.def("unitcell_F_DWBA_records", &unitcell_F_DWBA_records,
         py::arg("Q_parallel"),
         py::arg("is_specular"),
@@ -2211,7 +2224,8 @@ PYBIND11_MODULE(_CTRcalc_cpp, module) {
         py::arg("bulk_repeat_coordinate"),
         py::arg("bulk_repeat"),
         py::arg("finite_cache") = nullptr, py::arg("periodic_layers") = 0,
-        py::arg("bloch_i") = ComplexArray1D(0), py::arg("bloch_f") = ComplexArray1D(0));
+        py::arg("bloch_i") = ComplexArray1D(0), py::arg("bloch_f") = ComplexArray1D(0),
+        py::arg("factor_cache") = nullptr);
     module.def("_dwba_motif_work", []() {
         py::dict result;
         result["finite_cache_hits"] = dwba_motif_work.finite_cache_hits;

@@ -1,0 +1,4555 @@
+{
+  "orgui": "1.5.1.dev505+gad4ce539a.d20261229",
+  "python": "3.14.10",
+  "numpy": "2.5.5",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "logical_cpus": 24,
+  "pages": {
+    "kinematic_evaluation": [
+      {
+        "title": "Pt bulk unit cell, 2,000 points",
+        "calls": 8,
+        "rows": [
+          {
+            "label": "NumPy",
+            "ms": [
+              0.2326,
+              0.2270875,
+              0.22535,
+              0.227125,
+              0.2278375,
+              0.2217375,
+              0.2216125,
+              0.2292625,
+              0.2292625,
+              0.2431875,
+              0.2271125,
+              0.2412375,
+              0.241575,
+              0.2347625,
+              0.233425
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Numba",
+            "ms": [
+              0.162475,
+              0.16645,
+              0.1657875,
+              0.16365,
+              0.1646625,
+              0.1920625,
+              0.16585,
+              0.1632625,
+              0.1723375,
+              0.1913625,
+              0.1667,
+              0.1681,
+              0.17025,
+              0.1668,
+              0.1703375
+            ],
+            "max_error": 5.684341886080802e-14,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "C++ serial",
+            "ms": [
+              0.1106375,
+              0.1044875,
+              0.1059625,
+              0.103525,
+              0.1044875,
+              0.104425,
+              0.1030875,
+              0.106025,
+              0.10465,
+              0.1052875,
+              0.1054125,
+              0.10725,
+              0.106775,
+              0.1047375,
+              0.10505
+            ],
+            "max_error": 5.684341886080802e-14,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Pt full crystal, 200 points",
+        "calls": 8,
+        "rows": [
+          {
+            "label": "NumPy",
+            "ms": [
+              0.2406625,
+              0.2419875,
+              0.308375,
+              0.4238625,
+              0.39465,
+              0.24845,
+              0.2421375,
+              0.245125,
+              0.24855,
+              0.2721375,
+              0.2504875,
+              0.248275,
+              0.248225,
+              0.257125,
+              0.2487125
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Numba",
+            "ms": [
+              0.083925,
+              0.0813,
+              0.0822875,
+              0.078625,
+              0.0823,
+              0.0821875,
+              0.0873875,
+              0.083575,
+              0.08185,
+              0.0864,
+              0.0808875,
+              0.082175,
+              0.08235,
+              0.084875,
+              0.083175
+            ],
+            "max_error": 6.387997530496907e-13,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "C++ serial",
+            "ms": [
+              0.089025,
+              0.0850375,
+              0.0866375,
+              0.0834875,
+              0.092875,
+              0.0863,
+              0.0841875,
+              0.08765,
+              0.0852375,
+              0.0850125,
+              0.087425,
+              0.08385,
+              0.0844125,
+              0.0827,
+              0.0853125
+            ],
+            "max_error": 1.8189894035458565e-12,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "C++ limit 4",
+            "ms": [
+              0.08845,
+              0.0863,
+              0.084125,
+              0.0829125,
+              0.0851625,
+              0.0813875,
+              0.0816625,
+              0.0832375,
+              0.079925,
+              0.081925,
+              0.082,
+              0.079875,
+              0.0854375,
+              0.082625,
+              0.08
+            ],
+            "max_error": 1.8189894035458565e-12,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "C++ forced 4",
+            "ms": [
+              0.1053,
+              0.096475,
+              0.0889125,
+              0.089725,
+              0.088025,
+              0.0886,
+              0.0895875,
+              0.0898375,
+              0.0969375,
+              0.0866,
+              0.0861,
+              0.1952,
+              0.22745,
+              0.32445,
+              0.161825
+            ],
+            "max_error": 1.8189894035458565e-12,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Pt full crystal, 4,000 points",
+        "calls": 8,
+        "rows": [
+          {
+            "label": "NumPy",
+            "ms": [
+              1.209325,
+              1.0988875,
+              1.1165875,
+              1.159275,
+              1.1431625,
+              1.2774125,
+              1.068025,
+              1.1170375,
+              1.0967625,
+              1.20885,
+              1.148125,
+              1.1891125,
+              1.2727375,
+              1.156,
+              1.188125
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Numba",
+            "ms": [
+              0.9815625,
+              0.9806,
+              0.98505,
+              0.9914125,
+              0.976475,
+              1.0117125,
+              1.119775,
+              1.0193375,
+              0.9411375,
+              0.9800375,
+              0.954275,
+              1.011475,
+              0.9659625,
+              1.1030125,
+              0.97465
+            ],
+            "max_error": 2.6396070906373933e-12,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "C++ serial",
+            "ms": [
+              0.6137,
+              0.6125875,
+              0.6087125,
+              0.611625,
+              0.6045375,
+              0.6056875,
+              0.622375,
+              0.6157,
+              0.6195625,
+              0.618825,
+              0.614875,
+              0.616,
+              0.6137,
+              0.621575,
+              0.613475
+            ],
+            "max_error": 4.067383956680332e-12,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "C++ limit 4",
+            "ms": [
+              0.280375,
+              0.2764125,
+              0.54045,
+              0.288225,
+              0.2711375,
+              0.3109,
+              0.2805125,
+              0.2842,
+              0.5691375,
+              0.2871125,
+              0.2798375,
+              0.281825,
+              0.277275,
+              0.2819,
+              0.30705
+            ],
+            "max_error": 4.067383956680332e-12,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "C++ forced 4",
+            "ms": [
+              0.410475,
+              0.2525875,
+              0.238325,
+              0.237025,
+              0.2373625,
+              0.2380125,
+              0.4270625,
+              0.3635,
+              0.467125,
+              0.3654375,
+              0.26155,
+              0.5069375,
+              0.29525,
+              0.242175,
+              0.2587875
+            ],
+            "max_error": 4.067383956680332e-12,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Pt form factors, 4,000 points",
+        "calls": 8,
+        "rows": [
+          {
+            "label": "Recompute",
+            "ms": [
+              0.7435375,
+              0.60475,
+              0.6008625,
+              0.62835,
+              0.6097,
+              0.6087,
+              0.641675,
+              0.6354875,
+              0.61905,
+              0.610225,
+              0.6420375,
+              0.63035,
+              0.6264125,
+              0.7599875,
+              0.7758875
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Process cache",
+            "ms": [
+              0.4673125,
+              0.4595,
+              0.4664125,
+              0.5357,
+              0.511575,
+              0.4588625,
+              0.4537625,
+              0.4754,
+              0.491025,
+              0.4618875,
+              0.45205,
+              0.4533,
+              0.4774125,
+              0.4508125,
+              0.4523125
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 360,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 96000,
+              "budget_bytes": 268435456,
+              "q_grids": 1,
+              "species_entries": 2
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Prepared tables",
+            "ms": [
+              0.55115,
+              0.4741,
+              0.4367875,
+              0.4354125,
+              0.4426875,
+              0.4810625,
+              0.4417125,
+              0.434775,
+              0.4384875,
+              0.6259625,
+              0.435275,
+              0.4283375,
+              0.43495,
+              0.451675,
+              0.46745
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Finite stack, 1,025 points",
+        "calls": 2,
+        "rows": [
+          {
+            "label": "Expanded positions",
+            "ms": [
+              5.6184,
+              5.3163,
+              5.30025,
+              5.40175,
+              5.33385,
+              5.32445,
+              5.37615,
+              5.35145,
+              5.37215,
+              5.428,
+              5.32525,
+              5.35745,
+              5.4142,
+              5.3541,
+              5.38535
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 30,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 16400,
+              "budget_bytes": 268435456,
+              "q_grids": 1,
+              "species_entries": 1
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Translated motif",
+            "ms": [
+              0.51125,
+              0.51575,
+              0.59295,
+              0.52235,
+              0.51485,
+              0.5101,
+              0.51175,
+              0.5134,
+              0.50965,
+              0.5068,
+              0.5047,
+              0.5112,
+              0.50775,
+              0.50835,
+              0.5094
+            ],
+            "max_error": 1.6263576653396438e-11,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 30,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 16400,
+              "budget_bytes": 268435456,
+              "q_grids": 1,
+              "species_entries": 1
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Periodic motif",
+            "ms": [
+              0.2048,
+              0.2088,
+              0.21005,
+              0.2045,
+              0.2022,
+              0.2081,
+              0.21325,
+              0.2063,
+              0.2059,
+              0.2061,
+              0.20285,
+              0.20585,
+              0.206,
+              0.2041,
+              0.20565
+            ],
+            "max_error": 2.1678443445131387e-11,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 30,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 16400,
+              "budget_bytes": 268435456,
+              "q_grids": 1,
+              "species_entries": 1
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Periodic motif, limit 4",
+            "ms": [
+              0.0812,
+              0.0789,
+              0.0836,
+              0.0792,
+              0.0752,
+              0.07665,
+              0.0766,
+              0.07575,
+              0.07515,
+              0.07345,
+              0.0775,
+              0.07635,
+              0.0732,
+              0.08125,
+              0.0776
+            ],
+            "max_error": 2.1678443445131387e-11,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 30,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 16400,
+              "budget_bytes": 268435456,
+              "q_grids": 1,
+              "species_entries": 1
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      }
+    ],
+    "kinematic_fitting": [
+      {
+        "title": "Surface growth only",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Serial",
+            "ms": [
+              18.8947,
+              18.8305,
+              19.8709,
+              18.7132,
+              20.0861,
+              19.3205,
+              18.5776,
+              18.6174,
+              18.5165,
+              18.5513,
+              19.292,
+              18.8455,
+              18.6322,
+              19.1858,
+              18.6764
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 900,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 86400,
+              "budget_bytes": 268435456,
+              "q_grids": 3,
+              "species_entries": 6
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Limit 4",
+            "ms": [
+              17.8479,
+              18.3794,
+              17.5172,
+              17.558,
+              19.9916,
+              18.5336,
+              17.2397,
+              16.9672,
+              16.7332,
+              16.9102,
+              17.1045,
+              17.2295,
+              19.0083,
+              17.7629,
+              17.6263
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 900,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 86400,
+              "budget_bytes": 268435456,
+              "q_grids": 3,
+              "species_entries": 6
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Fit cache, serial",
+            "ms": [
+              12.4711,
+              12.553,
+              13.3862,
+              13.896,
+              12.7676,
+              12.4324,
+              12.6057,
+              12.5913,
+              13.2351,
+              12.7454,
+              12.8858,
+              13.1577,
+              12.894,
+              12.5963,
+              13.2093
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 90,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 86400,
+              "budget_bytes": 268435456,
+              "q_grids": 3,
+              "species_entries": 6
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": {
+                "hits": 153,
+                "misses": 63,
+                "evictions": 0,
+                "oversized": 0,
+                "entries": 63,
+                "resident_bytes": 1209600,
+                "budget_bytes": 268435456,
+                "cache_miss": true,
+                "capacity_limited": false
+              },
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Fit cache and tables",
+            "ms": [
+              11.9855,
+              12.5905,
+              13.1611,
+              12.4497,
+              12.2767,
+              12.4063,
+              12.7052,
+              12.2757,
+              12.5719,
+              14.592,
+              12.8962,
+              12.244,
+              12.6143,
+              12.263,
+              12.8021
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": {
+                "hits": 153,
+                "misses": 63,
+                "evictions": 0,
+                "oversized": 0,
+                "entries": 63,
+                "resident_bytes": 1209600,
+                "budget_bytes": 268435456,
+                "cache_miss": true,
+                "capacity_limited": false
+              },
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Fit cache, limit 4",
+            "ms": [
+              10.7295,
+              10.3466,
+              11.2381,
+              11.467,
+              11.4151,
+              10.284,
+              11.0989,
+              10.4429,
+              10.724,
+              12.0548,
+              10.6037,
+              11.4748,
+              11.0426,
+              11.6542,
+              10.8359
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 90,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 86400,
+              "budget_bytes": 268435456,
+              "q_grids": 3,
+              "species_entries": 6
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": {
+                "hits": 153,
+                "misses": 63,
+                "evictions": 0,
+                "oversized": 0,
+                "entries": 63,
+                "resident_bytes": 1209600,
+                "budget_bytes": 268435456,
+                "cache_miss": true,
+                "capacity_limited": false
+              },
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "All components",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Serial",
+            "ms": [
+              22.3214,
+              23.1768,
+              22.5923,
+              22.0616,
+              23.4743,
+              22.7028,
+              21.9366,
+              22.0962,
+              22.9665,
+              22.2998,
+              22.3559,
+              23.209,
+              22.4801,
+              22.3655,
+              22.5598
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 810,
+              "misses": 90,
+              "evictions": 0,
+              "resident_bytes": 1555200,
+              "budget_bytes": 268435456,
+              "q_grids": 54,
+              "species_entries": 108
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Limit 4",
+            "ms": [
+              21.1811,
+              20.6912,
+              20.3404,
+              20.8507,
+              22.238,
+              20.9702,
+              21.3918,
+              23.0951,
+              20.1364,
+              21.1724,
+              20.9586,
+              22.2668,
+              20.9901,
+              20.9143,
+              21.1677
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 810,
+              "misses": 90,
+              "evictions": 0,
+              "resident_bytes": 1555200,
+              "budget_bytes": 268435456,
+              "q_grids": 54,
+              "species_entries": 108
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Fit cache, serial",
+            "ms": [
+              17.7391,
+              17.4561,
+              17.5187,
+              18.4527,
+              17.9056,
+              18.1993,
+              17.4508,
+              18.3894,
+              18.1438,
+              18.4237,
+              19.22,
+              18.4136,
+              18.1803,
+              17.9545,
+              17.7881
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 360,
+              "misses": 90,
+              "evictions": 0,
+              "resident_bytes": 1555200,
+              "budget_bytes": 268435456,
+              "q_grids": 54,
+              "species_entries": 108
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": {
+                "hits": 0,
+                "misses": 216,
+                "evictions": 0,
+                "oversized": 0,
+                "entries": 216,
+                "resident_bytes": 4147200,
+                "budget_bytes": 268435456,
+                "cache_miss": true,
+                "capacity_limited": false
+              },
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Fit cache and tables",
+            "ms": [
+              17.3656,
+              17.0698,
+              18.3519,
+              17.3688,
+              17.767,
+              17.4817,
+              17.7744,
+              19.627,
+              17.5031,
+              17.724,
+              18.5309,
+              19.6427,
+              18.4615,
+              18.1858,
+              17.6078
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 180,
+              "misses": 90,
+              "evictions": 0,
+              "resident_bytes": 1468800,
+              "budget_bytes": 268435456,
+              "q_grids": 51,
+              "species_entries": 102
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": {
+                "hits": 0,
+                "misses": 216,
+                "evictions": 0,
+                "oversized": 0,
+                "entries": 216,
+                "resident_bytes": 4147200,
+                "budget_bytes": 268435456,
+                "cache_miss": true,
+                "capacity_limited": false
+              },
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Fit cache, limit 4",
+            "ms": [
+              13.7788,
+              15.0992,
+              15.4653,
+              15.8149,
+              14.4671,
+              15.0684,
+              14.5995,
+              14.8752,
+              14.4846,
+              15.4619,
+              15.9489,
+              14.8078,
+              14.8953,
+              14.8376,
+              14.2951
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 360,
+              "misses": 90,
+              "evictions": 0,
+              "resident_bytes": 1555200,
+              "budget_bytes": 268435456,
+              "q_grids": 54,
+              "species_entries": 108
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": {
+                "hits": 0,
+                "misses": 216,
+                "evictions": 0,
+                "oversized": 0,
+                "entries": 216,
+                "resident_bytes": 4147200,
+                "budget_bytes": 268435456,
+                "cache_miss": true,
+                "capacity_limited": false
+              },
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Surface growth with Gaussian resolution",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Stream weights",
+            "ms": [
+              91.3647,
+              91.3329,
+              91.5225,
+              91.0085,
+              91.9678,
+              91.1959,
+              91.6571,
+              92.093,
+              92.9763,
+              91.9947,
+              92.4439,
+              93.7811,
+              93.4642,
+              94.033,
+              95.2331
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 900,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 364464,
+              "budget_bytes": 268435456,
+              "q_grids": 3,
+              "species_entries": 6
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Cache weights",
+            "ms": [
+              35.6808,
+              35.8011,
+              36.9755,
+              36.8846,
+              36.3136,
+              36.9655,
+              36.8549,
+              37.0653,
+              37.242,
+              36.4551,
+              37.333,
+              38.1788,
+              36.5799,
+              37.4497,
+              37.9687
+            ],
+            "max_error": 1.7053025658242404e-13,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 900,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 364464,
+              "budget_bytes": 268435456,
+              "q_grids": 3,
+              "species_entries": 6
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Cache weights and amplitudes",
+            "ms": [
+              26.1587,
+              25.4959,
+              25.27,
+              25.9976,
+              25.4604,
+              25.614,
+              26.0142,
+              25.3035,
+              26.2156,
+              26.096,
+              26.6527,
+              25.8901,
+              25.9148,
+              26.0322,
+              27.3874
+            ],
+            "max_error": 1.7053025658242404e-13,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 90,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 364464,
+              "budget_bytes": 268435456,
+              "q_grids": 3,
+              "species_entries": 6
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": {
+                "hits": 153,
+                "misses": 63,
+                "evictions": 0,
+                "oversized": 0,
+                "entries": 63,
+                "resident_bytes": 5102496,
+                "budget_bytes": 268435456,
+                "cache_miss": true,
+                "capacity_limited": false
+              },
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      }
+    ],
+    "dwba_evaluation": [
+      {
+        "title": "One 1,024-point rod, s to s",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Clear DWBA and form-factor caches",
+            "ms": [
+              28.6877,
+              28.6249,
+              28.9802,
+              29.1866,
+              29.9561,
+              29.682,
+              31.2149,
+              31.1331,
+              29.6734,
+              32.0361,
+              31.7442,
+              29.6137,
+              31.3118,
+              29.6358,
+              29.1607
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 390,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 17425,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 15375,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Warm evaluation, form-factor cache disabled",
+            "ms": [
+              19.6237,
+              18.5722,
+              17.9218,
+              18.0729,
+              18.2791,
+              17.2393,
+              19.2583,
+              18.3138,
+              19.2179,
+              19.2154,
+              18.6206,
+              18.8951,
+              18.0072,
+              18.8469,
+              18.5692
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 390,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 0,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Warm evaluation",
+            "ms": [
+              16.2545,
+              15.9663,
+              15.9811,
+              16.1211,
+              16.1251,
+              16.0724,
+              16.1464,
+              16.1949,
+              16.4955,
+              17.1159,
+              15.7749,
+              16.1039,
+              16.1454,
+              16.1352,
+              17.4239
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 390,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Warm evaluation, 4 threads",
+            "ms": [
+              7.2816,
+              6.8177,
+              9.5478,
+              8.7378,
+              8.492,
+              9.1977,
+              8.7905,
+              7.5086,
+              7.5078,
+              7.1853,
+              8.1198,
+              7.7959,
+              7.5847,
+              8.181,
+              8.6174
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 390,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Retained preparation",
+            "ms": [
+              16.006,
+              15.8133,
+              15.2095,
+              14.5626,
+              14.8019,
+              16.4592,
+              14.632,
+              14.8941,
+              15.043,
+              14.9564,
+              14.7195,
+              14.7386,
+              14.9495,
+              15.0269,
+              14.8631
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 390,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Retained preparation, 4 threads",
+            "ms": [
+              5.5534,
+              9.3359,
+              9.7464,
+              8.0602,
+              8.273,
+              10.3295,
+              10.8948,
+              11.0286,
+              9.4566,
+              11.3874,
+              12.8186,
+              7.7343,
+              8.8146,
+              9.4616,
+              13.0157
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 390,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Retained scan, default fit table",
+            "ms": [
+              15.2186,
+              15.2583,
+              15.1981,
+              14.4585,
+              14.4068,
+              14.1224,
+              14.1016,
+              14.0624,
+              14.5869,
+              14.3555,
+              14.498,
+              14.0285,
+              13.9389,
+              14.0987,
+              14.436
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": {
+                "hits": 16,
+                "misses": 1,
+                "oversized": 0,
+                "evictions": 0,
+                "entries": 1,
+                "resident_bytes": 613786,
+                "budget_bytes": 33554432,
+                "cache_miss": false,
+                "capacity_limited": false
+              },
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Electric fields on one rod, 1,024 points",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "256 entries",
+            "ms": [
+              24.4058,
+              23.636,
+              24.5845,
+              23.6334,
+              24.5483,
+              25.1525,
+              25.617,
+              25.7056,
+              25.1909,
+              23.796,
+              25.0671,
+              24.9429,
+              25.8184,
+              23.518,
+              24.8274
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 390,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 4080,
+                "misses": 13345,
+                "evictions": 13089,
+                "entries": 256,
+                "capacity": 256,
+                "cache_miss": true,
+                "capacity_limited": true
+              }
+            },
+            "field_cache": {
+              "hits": 3825,
+              "misses": 11550,
+              "evictions": 11550,
+              "entries": 256,
+              "capacity": 256,
+              "cache_miss": true,
+              "capacity_limited": true
+            }
+          },
+          {
+            "label": "1,025 entries",
+            "ms": [
+              19.2857,
+              19.4468,
+              20.387,
+              20.0542,
+              20.3105,
+              19.5764,
+              19.5528,
+              19.5332,
+              19.4804,
+              19.7191,
+              20.711,
+              19.0645,
+              19.1997,
+              21.8121,
+              21.9292
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 390,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 16400,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 1025,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 15375,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 1025,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Default (16,384)",
+            "ms": [
+              20.8167,
+              19.2109,
+              19.0931,
+              19.2396,
+              19.3377,
+              19.9875,
+              19.1652,
+              19.4292,
+              19.477,
+              19.3686,
+              19.9827,
+              19.4049,
+              20.5036,
+              20.241,
+              20.393
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 390,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 16400,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 15375,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "32,768 entries",
+            "ms": [
+              20.238,
+              19.9611,
+              19.3252,
+              19.1244,
+              19.2926,
+              20.5681,
+              20.4829,
+              20.4252,
+              19.6241,
+              19.4859,
+              19.8957,
+              19.4296,
+              19.7832,
+              19.9434,
+              19.8462
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 390,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 622688,
+              "budget_bytes": 268435456,
+              "q_grids": 12,
+              "species_entries": 26
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 16400,
+                "misses": 1025,
+                "evictions": 0,
+                "entries": 1025,
+                "capacity": 32768,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 15375,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 1025,
+              "capacity": 32768,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Two 96-point rods, two exit channels per rod",
+        "calls": 2,
+        "rows": [
+          {
+            "label": "Separate evaluations",
+            "ms": [
+              15.90635,
+              14.656,
+              14.69815,
+              14.79905,
+              14.5769,
+              14.65655,
+              14.81005,
+              14.64375,
+              14.4407,
+              14.79505,
+              14.8605,
+              14.68425,
+              14.71825,
+              14.75915,
+              14.74985
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 3120,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 195,
+                "misses": 193,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "One batch",
+            "ms": [
+              8.8628,
+              8.81355,
+              8.75425,
+              8.81465,
+              8.73665,
+              8.81575,
+              9.21335,
+              9.17735,
+              9.03445,
+              9.17575,
+              8.75035,
+              8.94655,
+              9.0625,
+              9.137,
+              8.8396
+            ],
+            "max_error": 8.987733679556355e-14,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 3120,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 193,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "One batch, 4 threads",
+            "ms": [
+              7.34015,
+              6.42375,
+              6.67385,
+              6.23585,
+              6.2489,
+              6.4017,
+              6.72025,
+              5.84125,
+              6.0422,
+              6.3553,
+              6.5064,
+              6.1752,
+              6.47525,
+              6.3019,
+              7.14375
+            ],
+            "max_error": 8.987733679556355e-14,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 3120,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 193,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Shared terrace fields, 96 points",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Rebuild each height",
+            "ms": [
+              161.9948,
+              155.5235,
+              157.8948,
+              168.1777,
+              168.0082,
+              158.2311,
+              164.583,
+              155.5423,
+              157.3639,
+              176.6201,
+              174.0639,
+              166.4878,
+              199.7307,
+              189.3044,
+              170.9395
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 16020,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 64672,
+              "budget_bytes": 268435456,
+              "q_grids": 20,
+              "species_entries": 22
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 3298,
+                "evictions": 0,
+                "entries": 1552,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 2910,
+              "evictions": 0,
+              "entries": 1552,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Shared correction basis",
+            "ms": [
+              21.2926,
+              20.92,
+              19.5517,
+              19.2496,
+              19.2488,
+              19.9953,
+              19.3162,
+              19.4178,
+              20.4778,
+              20.175,
+              20.9855,
+              20.6282,
+              19.9319,
+              19.6429,
+              19.5882
+            ],
+            "max_error": 3.3881317890172014e-21,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 1680,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 64672,
+              "budget_bytes": 268435456,
+              "q_grids": 20,
+              "species_entries": 22
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 97,
+                "evictions": 0,
+                "entries": 97,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 97,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 3e-10,
+        "atol": 2e-15
+      },
+      {
+        "title": "Specular DWBA on new angle grids, 128 points",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Identical slabs only",
+            "ms": [
+              16.5192,
+              15.9432,
+              15.9429,
+              16.4487,
+              16.3939,
+              16.7761,
+              16.2897,
+              16.7463,
+              17.6037,
+              17.5394,
+              17.9255,
+              17.4241,
+              17.2908,
+              17.7553,
+              19.6036
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 120,
+              "misses": 210,
+              "evictions": 0,
+              "resident_bytes": 732088,
+              "budget_bytes": 268435456,
+              "q_grids": 119,
+              "species_entries": 238
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 2176,
+                "misses": 2176,
+                "evictions": 0,
+                "entries": 2176,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 1920,
+              "misses": 1920,
+              "evictions": 0,
+              "entries": 2176,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Relative tolerance 0.001",
+            "ms": [
+              21.2468,
+              15.3743,
+              16.5466,
+              17.053,
+              16.5191,
+              16.6037,
+              16.5992,
+              17.7118,
+              18.0972,
+              18.8098,
+              35.9168,
+              16.6888,
+              15.1856,
+              16.1036,
+              15.9408
+            ],
+            "max_error": 5.24446493777031e-06,
+            "approximate": true,
+            "factor_cache": {
+              "hits": 120,
+              "misses": 210,
+              "evictions": 0,
+              "resident_bytes": 732088,
+              "budget_bytes": 268435456,
+              "q_grids": 119,
+              "species_entries": 238
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 2176,
+                "misses": 2176,
+                "evictions": 0,
+                "entries": 2176,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 1920,
+              "misses": 1920,
+              "evictions": 0,
+              "entries": 2176,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-13
+      }
+    ],
+    "dwba_fitting": [
+      {
+        "title": "Vary the substrate Ti fractional x coordinate",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Clear DWBA and form-factor caches",
+            "ms": [
+              14.8245,
+              14.3423,
+              14.4886,
+              14.2121,
+              14.6996,
+              14.6058,
+              14.6384,
+              13.852,
+              14.3934,
+              14.0797,
+              13.8795,
+              13.7258,
+              14.5414,
+              14.9264,
+              13.325
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 780,
+              "misses": 780,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 3474,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 2895,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Clear only DWBA caches",
+            "ms": [
+              13.0267,
+              13.0742,
+              13.1767,
+              14.0245,
+              13.6833,
+              13.6561,
+              14.1377,
+              13.4609,
+              13.048,
+              13.9912,
+              14.0832,
+              13.4277,
+              14.2272,
+              14.3196,
+              13.6142
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 1560,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 3474,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 2895,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Automatic reuse",
+            "ms": [
+              10.2862,
+              10.0,
+              10.0906,
+              9.9036,
+              10.0383,
+              10.2042,
+              10.2178,
+              10.3138,
+              10.1701,
+              11.9205,
+              9.9225,
+              11.3656,
+              9.9982,
+              9.7551,
+              9.9843
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 1560,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 193,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Automatic reuse, 4 threads",
+            "ms": [
+              7.1102,
+              8.54,
+              7.0252,
+              7.5363,
+              7.3127,
+              6.5983,
+              8.047,
+              7.1094,
+              7.7294,
+              7.8835,
+              8.5145,
+              8.5189,
+              9.8304,
+              7.3023,
+              8.354
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 1560,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 193,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Default fit factor table",
+            "ms": [
+              10.0902,
+              9.7062,
+              10.5852,
+              10.2252,
+              10.2708,
+              10.2299,
+              9.9599,
+              11.0496,
+              10.4229,
+              9.8791,
+              10.1253,
+              9.7318,
+              10.6072,
+              9.9843,
+              10.4521
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": {
+                "hits": 70,
+                "misses": 2,
+                "oversized": 0,
+                "evictions": 0,
+                "entries": 2,
+                "resident_bytes": 117220,
+                "budget_bytes": 33554432,
+                "cache_miss": false,
+                "capacity_limited": false
+              },
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 193,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Vary the substrate Ti occupancy",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Clear DWBA and form-factor caches",
+            "ms": [
+              15.4292,
+              14.9564,
+              16.3449,
+              15.1733,
+              14.5036,
+              14.3501,
+              14.2892,
+              14.0243,
+              14.3504,
+              15.6215,
+              14.9566,
+              15.0208,
+              13.4375,
+              14.0957,
+              15.1969
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 796,
+              "misses": 764,
+              "evictions": 0,
+              "resident_bytes": 116928,
+              "budget_bytes": 268435456,
+              "q_grids": 24,
+              "species_entries": 52
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 3474,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 2895,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Clear only DWBA caches",
+            "ms": [
+              13.8069,
+              13.445,
+              14.1508,
+              14.817,
+              14.2755,
+              13.6799,
+              13.6356,
+              14.171,
+              13.9482,
+              13.615,
+              14.7645,
+              14.5893,
+              12.8309,
+              14.0958,
+              14.5646
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 916,
+              "misses": 644,
+              "evictions": 0,
+              "resident_bytes": 1753888,
+              "budget_bytes": 268435456,
+              "q_grids": 356,
+              "species_entries": 784
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 3474,
+                "evictions": 0,
+                "entries": 193,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 2895,
+              "evictions": 0,
+              "entries": 193,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Automatic reuse",
+            "ms": [
+              14.1996,
+              14.1652,
+              14.4402,
+              13.0921,
+              13.5008,
+              14.0844,
+              14.1305,
+              13.8708,
+              13.6447,
+              12.8023,
+              13.9368,
+              14.4463,
+              12.8683,
+              13.1585,
+              13.1456
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 916,
+              "misses": 644,
+              "evictions": 0,
+              "resident_bytes": 1753888,
+              "budget_bytes": 268435456,
+              "q_grids": 356,
+              "species_entries": 784
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 3474,
+                "evictions": 0,
+                "entries": 3474,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 2895,
+              "evictions": 0,
+              "entries": 3474,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Automatic reuse, 4 threads",
+            "ms": [
+              11.208,
+              11.1664,
+              11.4564,
+              10.4976,
+              10.629,
+              11.6406,
+              10.1721,
+              11.5602,
+              11.8458,
+              10.6919,
+              10.9776,
+              12.8919,
+              10.7466,
+              10.6346,
+              11.8354
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 916,
+              "misses": 644,
+              "evictions": 0,
+              "resident_bytes": 1753888,
+              "budget_bytes": 268435456,
+              "q_grids": 356,
+              "species_entries": 784
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 3474,
+                "evictions": 0,
+                "entries": 3474,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 2895,
+              "evictions": 0,
+              "entries": 3474,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Default fit factor table",
+            "ms": [
+              13.4396,
+              15.2327,
+              22.7743,
+              14.8483,
+              14.1073,
+              15.3828,
+              14.5089,
+              14.361,
+              15.5338,
+              14.7531,
+              14.8295,
+              16.1967,
+              14.3184,
+              14.2004,
+              14.863
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 136,
+              "misses": 644,
+              "evictions": 0,
+              "resident_bytes": 1753888,
+              "budget_bytes": 268435456,
+              "q_grids": 356,
+              "species_entries": 784
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": {
+                "hits": 36,
+                "misses": 36,
+                "oversized": 0,
+                "evictions": 0,
+                "entries": 36,
+                "resident_bytes": 2085384,
+                "budget_bytes": 33554432,
+                "cache_miss": true,
+                "capacity_limited": false
+              },
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 3474,
+                "evictions": 0,
+                "entries": 3474,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 2895,
+              "evictions": 0,
+              "entries": 3474,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      },
+      {
+        "title": "Electric fields across nine occupancies, two 1,024-point rods",
+        "calls": 1,
+        "rows": [
+          {
+            "label": "Default (16,384)",
+            "ms": [
+              82.7307,
+              86.3157,
+              83.8678,
+              85.5608,
+              88.596,
+              88.7975,
+              87.4959,
+              87.3201,
+              88.0885,
+              92.751,
+              84.7229,
+              82.6581,
+              84.1849,
+              81.3926,
+              84.3904
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 1560,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 9635264,
+              "budget_bytes": 268435456,
+              "q_grids": 184,
+              "species_entries": 404
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 53274,
+                "evictions": 36890,
+                "entries": 16384,
+                "capacity": 16384,
+                "cache_miss": true,
+                "capacity_limited": true
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 30735,
+              "evictions": 30735,
+              "entries": 16384,
+              "capacity": 16384,
+              "cache_miss": true,
+              "capacity_limited": true
+            }
+          },
+          {
+            "label": "18,441 entries",
+            "ms": [
+              65.5179,
+              67.1992,
+              65.7795,
+              67.3445,
+              70.2893,
+              65.1933,
+              64.7968,
+              66.537,
+              66.4547,
+              65.2354,
+              65.8343,
+              66.3523,
+              67.0402,
+              66.7898,
+              64.6459
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 1560,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 9635264,
+              "budget_bytes": 268435456,
+              "q_grids": 184,
+              "species_entries": 404
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 34833,
+                "misses": 18441,
+                "evictions": 0,
+                "entries": 18441,
+                "capacity": 18441,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 30735,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 18441,
+              "capacity": 18441,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "32,768 entries",
+            "ms": [
+              65.4844,
+              65.654,
+              65.8558,
+              66.9033,
+              68.1816,
+              68.1765,
+              66.6151,
+              65.5853,
+              67.1078,
+              66.2726,
+              66.1743,
+              67.6679,
+              66.2929,
+              68.2278,
+              67.1867
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 1560,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 9635264,
+              "budget_bytes": 268435456,
+              "q_grids": 184,
+              "species_entries": 404
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 34833,
+                "misses": 18441,
+                "evictions": 0,
+                "entries": 18441,
+                "capacity": 32768,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 30735,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 18441,
+              "capacity": 32768,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-09
+      }
+    ],
+    "xrr_evaluation": [
+      {
+        "title": "New angle grid, 128 angles",
+        "calls": 8,
+        "rows": [
+          {
+            "label": "Live crystal",
+            "ms": [
+              0.6862625,
+              0.6505125,
+              0.689675,
+              0.6662375,
+              0.6393875,
+              0.6758125,
+              0.6635375,
+              0.6481625,
+              0.6945,
+              0.653975,
+              0.6498625,
+              0.67955,
+              0.644475,
+              0.639875,
+              0.70045
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Frozen profile",
+            "ms": [
+              0.544625,
+              0.523075,
+              0.5173375,
+              0.5387,
+              0.5406875,
+              0.520725,
+              0.5239875,
+              0.65145,
+              0.5211375,
+              0.5239875,
+              0.5276375,
+              0.543475,
+              0.5324125,
+              0.5397125,
+              0.54805
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-13
+      },
+      {
+        "title": "Repeated angle grid, 128 angles",
+        "calls": 8,
+        "rows": [
+          {
+            "label": "Live crystal",
+            "ms": [
+              0.12435,
+              0.1203375,
+              0.118575,
+              0.1203625,
+              0.1180875,
+              0.1186375,
+              0.1196875,
+              0.1196125,
+              0.117825,
+              0.1195875,
+              0.1222125,
+              0.1183625,
+              0.131325,
+              0.118675,
+              0.11735
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Frozen profile",
+            "ms": [
+              0.00465,
+              0.0062625,
+              0.0044125,
+              0.0046625,
+              0.0043875,
+              0.0045125,
+              0.004475,
+              0.0044125,
+              0.0044375,
+              0.00455,
+              0.004475,
+              0.0045375,
+              0.0060875,
+              0.0048,
+              0.00445
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-13
+      },
+      {
+        "title": "Propagation only, 512 angles",
+        "calls": 2,
+        "rows": [
+          {
+            "label": "All fields, 1 thread",
+            "ms": [
+              12.88825,
+              12.50705,
+              12.38505,
+              12.39165,
+              12.38885,
+              12.2749,
+              12.5672,
+              12.6122,
+              12.3524,
+              12.47055,
+              12.55425,
+              12.24155,
+              12.34555,
+              12.3177,
+              12.8548
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Reflection only, 1 thread",
+            "ms": [
+              2.0187,
+              2.022,
+              2.38005,
+              2.0554,
+              2.0363,
+              2.02095,
+              2.02535,
+              2.177,
+              2.043,
+              2.0334,
+              2.24075,
+              2.1103,
+              2.0255,
+              2.02625,
+              2.03625
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Reflection only, 2 threads",
+            "ms": [
+              1.06825,
+              1.1953,
+              1.06685,
+              1.0422,
+              1.0281,
+              1.04045,
+              1.03505,
+              1.0341,
+              1.4018,
+              1.1405,
+              1.0426,
+              1.04395,
+              1.0373,
+              1.0397,
+              1.05075
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 2,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Reflection only, 4 threads",
+            "ms": [
+              0.56355,
+              0.6007,
+              0.5435,
+              0.53755,
+              0.53615,
+              0.62015,
+              0.8454,
+              0.98715,
+              0.5715,
+              0.5429,
+              0.5623,
+              0.5469,
+              0.54175,
+              0.53955,
+              0.5408
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Reflection only, 1 thread, rtol 0.001",
+            "ms": [
+              1.59995,
+              1.59425,
+              1.6252,
+              1.62185,
+              1.596,
+              1.5985,
+              1.5928,
+              1.6303,
+              1.61885,
+              1.78675,
+              1.5958,
+              1.6076,
+              1.59265,
+              1.62825,
+              1.6328
+            ],
+            "max_error": 5.277517048707381e-06,
+            "approximate": true,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-13
+      }
+    ],
+    "xrr_fitting": [
+      {
+        "title": "Changing extension, 256 points",
+        "calls": 3,
+        "rows": [
+          {
+            "label": "Prepare every trial, 1 thread",
+            "ms": [
+              4.278433333333333,
+              3.9311666666666665,
+              3.8248333333333333,
+              3.8930666666666665,
+              4.043333333333333,
+              3.7752333333333334,
+              3.7894,
+              4.091,
+              3.6659333333333333,
+              4.0572,
+              3.8428666666666667,
+              3.8441666666666667,
+              3.9328,
+              3.9915333333333334,
+              4.1207
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Prepare once, 1 thread",
+            "ms": [
+              1.2614,
+              1.3838333333333332,
+              1.3285333333333333,
+              1.296,
+              1.2130333333333334,
+              1.2334333333333334,
+              1.4755,
+              1.2311333333333334,
+              1.2431,
+              1.2712333333333334,
+              1.299,
+              1.2506333333333333,
+              1.284,
+              1.2209,
+              1.5503
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Prepare once, 4 threads",
+            "ms": [
+              0.5577,
+              0.5294333333333333,
+              0.49853333333333333,
+              0.5086333333333334,
+              0.5128,
+              0.5110666666666667,
+              0.5083,
+              0.7675333333333333,
+              0.7441666666666666,
+              0.5366333333333333,
+              0.5103,
+              0.5728,
+              0.5474,
+              0.5031,
+              0.5167666666666667
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 4,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Prepare once, 1 thread, rtol 0.001",
+            "ms": [
+              1.0982666666666667,
+              1.0615333333333334,
+              1.0451666666666666,
+              1.0519333333333334,
+              1.3317666666666668,
+              1.0951333333333333,
+              1.3851333333333333,
+              1.0542333333333334,
+              1.0269333333333333,
+              1.1191333333333333,
+              1.0458333333333334,
+              1.0389333333333333,
+              1.0366666666666666,
+              1.0332333333333332,
+              1.4548
+            ],
+            "max_error": 5.298851397161908e-06,
+            "approximate": true,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-13
+      },
+      {
+        "title": "Three polarization scans, 128 points each",
+        "calls": 3,
+        "rows": [
+          {
+            "label": "Separate optimizers",
+            "ms": [
+              3.2419,
+              3.1159333333333334,
+              3.2775,
+              3.2600666666666664,
+              3.4481,
+              3.285833333333333,
+              3.4058333333333333,
+              3.2101,
+              3.3671333333333333,
+              3.4082666666666666,
+              3.2326333333333332,
+              3.410833333333333,
+              3.6205,
+              3.263,
+              3.3073333333333332
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          },
+          {
+            "label": "Joint optimizer",
+            "ms": [
+              1.6082,
+              1.6418,
+              1.5537,
+              1.5899,
+              1.5193333333333334,
+              1.5333666666666668,
+              1.5712666666666666,
+              1.5150333333333332,
+              1.5573666666666666,
+              1.5867,
+              1.5143333333333333,
+              1.6113333333333333,
+              1.5929333333333333,
+              1.5122,
+              1.5408666666666666
+            ],
+            "max_error": 0.0,
+            "approximate": false,
+            "factor_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "resident_bytes": 0,
+              "budget_bytes": 268435456,
+              "q_grids": 0,
+              "species_entries": 0
+            },
+            "fit_cache": {
+              "threads": 1,
+              "kinematic": null,
+              "dwba": null,
+              "dwba_fields": {
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "entries": 0,
+                "capacity": null,
+                "cache_miss": false,
+                "capacity_limited": false
+              }
+            },
+            "field_cache": {
+              "hits": 0,
+              "misses": 0,
+              "evictions": 0,
+              "entries": 0,
+              "capacity": null,
+              "cache_miss": false,
+              "capacity_limited": false
+            }
+          }
+        ],
+        "rtol": 2e-10,
+        "atol": 1e-11
+      }
+    ]
+  }
+}

@@ -27,7 +27,8 @@ Height domains
    :member-order: bysource
 
 .. autoclass:: orgui.datautils.xrayutils.CTRincoherent.SurfaceHeightDomains
-   :members: incoherent_fraction, target_surface, optical_reference, dwba
+   :members: incoherent_fraction, target_surface, optical_reference, dwba,
+             specular_reflectivity
 
 Model selection and construction
 --------------------------------

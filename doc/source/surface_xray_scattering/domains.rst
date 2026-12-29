@@ -141,14 +141,14 @@ parameter, after which it occupies the first entry of the model block::
         name="rough_surface incoherent_fraction",
     )
 
-    fit = CTROptimizer(domains, ctrs)
-    fit.prepareFit()
-    assert fit.xtal is fit.model.coherent_model
+    opt = CTROptimizer(domains, ctrs)
+    opt.prepareFit()
+    assert opt.xtal is opt.model.coherent_model
 
 The wrapper is passed through the optimizer's existing model argument.
-``optimizer.xtal`` remains the coherent crystal, so registered fit callbacks
+``opt.xtal`` remains the coherent crystal, so registered fit callbacks
 and displacement constraints keep receiving an ``SXRDCrystal``, while
-``optimizer.model`` is the fitted model.  Resolution is applied to
+``opt.model`` is the fitted model.  Resolution is applied to
 ``F2`` before the conversion back to a stored ``|F|``.
 
 ``SurfaceHeightDomains`` and its ``PoissonHeightDomains`` compatibility wrapper

@@ -3,10 +3,12 @@
 Fitting CTR measurements
 ========================
 
-``CTROptimizer`` connects a crystal model and a measured ``CTRCollection`` to
-prediction, residual, and statistics methods. It prepares the fit problem;
-a numerical solver such as SciPy's ``least_squares`` searches the selected
-structural parameters. The :doc:`/ctr_data_workflow` tutorial provides complete
+In these examples, ``opt`` is a
+:class:`~orgui.datautils.xrayutils.CTRopt.CTROptimizer`. It combines a
+crystal model and a measured ``CTRCollection`` to compute predictions,
+residuals and statistics. A numerical solver such as SciPy's
+``least_squares`` searches the selected structural parameters.
+The :doc:`/ctr_data_workflow` tutorial provides complete
 examples for structure-factor data and absolute reflectivity.
 
 Define the model and fitted parameters
@@ -54,8 +56,8 @@ The measurement reference retains its original lattice. Supply an initial
 length when the selected cells start at different values.
 
 The optimizer deep-copies both the model and measurements. Changes made later
-to the originals do not change the fit; use ``optimizer.model`` for the fitted
-model and ``optimizer.xtal`` for its coherent crystal. These are the
+to the originals do not change the fit; use ``opt.model`` for the fitted
+model and ``opt.xtal`` for its coherent crystal. These are the
 same object for an ordinary ``SXRDCrystal``; an incoherent model wrapper owns
 the coherent crystal separately.
 
@@ -64,7 +66,7 @@ Choose the scattering calculation and scale policy
 
 The default scattering calculation is kinematical and accepts F datasets only.
 For R data, mixed F/R collections, or distorted-wave calculations, enable
-``optimizer.set_dwba()`` before preparation and provide the measurement
+``opt.set_dwba()`` before preparation and provide the measurement
 geometry and polarization described in :ref:`dwba-fitting`.
 
 By default, every F rod has its own positive analytical scale
@@ -103,11 +105,11 @@ overrides, which take precedence over those defaults. For example:
 
 .. code-block:: python
 
-   optimizer.set_scale_policies({"F": "global"})
-   rod_id = optimizer.CTRs[0].ctr_id
-   optimizer.set_scale_policy(rod_id, "fixed")
-   policies = optimizer.get_scale_policy()  # complete configuration
-   selected_policy = optimizer.get_scale_policy(rod_id)
+   opt.set_scale_policies({"F": "global"})
+   rod_id = opt.CTRs[0].ctr_id
+   opt.set_scale_policy(rod_id, "fixed")
+   policies = opt.get_scale_policy()  # complete configuration
+   selected_policy = opt.get_scale_policy(rod_id)
 
 Use a rod's full ``ctr_id`` when multiple datasets have the same h and k.
 The shorthand ``(h, k)`` is accepted only when it identifies exactly one rod.
@@ -123,20 +125,25 @@ a basic kinematical F fit is:
 .. code-block:: python
 
    from scipy.optimize import least_squares
+   from orgui.datautils.xrayutils import ctr_fitting
    from orgui.datautils.xrayutils.CTRopt import CTROptimizer
    from orgui.datautils.xrayutils.CTRplotutil import CTRCollection
 
    measured_ctrs = CTRCollection.fromCTRFile("sample.ctr")
-   optimizer = CTROptimizer(model, measured_ctrs)
-   optimizer.prepareFit()
-   result = least_squares(
-       optimizer.weighted_residues,
-       optimizer.get_parameters().copy(),
-       bounds=optimizer.get_bounds(),
-   )
-   prediction = optimizer.flat_prediction(result.x)
-   diagnostics = optimizer.statistics(result.x)
-   fitted_model = optimizer.model
+   opt = CTROptimizer(model, measured_ctrs)
+   with ctr_fitting():
+       opt.prepareFit()
+       result = least_squares(
+           opt.weighted_residues,
+           opt.get_parameters().copy(),
+           bounds=opt.get_bounds(),
+       )
+       prediction = opt.flat_prediction(result.x)
+       diagnostics = opt.statistics(result.x)
+   fitted_model = opt.model
+
+The :ref:`fitting context <ctr-performance>` spans the full minimization.
+For DWBA, ``opt`` opens a separate batch for each evaluation automatically.
 
 Check the solver's ``result.success`` and ``result.message`` along with the
 predicted curves and residuals. ``weighted_residues`` returns
@@ -176,7 +183,7 @@ The built-in kinematical optimizer still accepts structure-factor data only.
 These quantity-aware outputs also define the common result contract used by
 models that can predict reflectivity.
 
-Call ``optimizer.set_dwba()`` to opt into live DWBA predictions. In that mode,
+Call ``opt.set_dwba()`` to opt into live DWBA predictions. In that mode,
 each rod's polarization reduction and measured six-circle records or z-mode
 scan rule determine the intensity calculation. Structure-factor rods
 receive an effective F prediction using their conventional pointwise P;
@@ -189,13 +196,13 @@ Analytical scale policies are configured explicitly:
 
 .. code-block:: python
 
-   optimizer.set_scale_policies({
+   opt.set_scale_policies({
        "F": "global",       # one scale shared by the default F group
        (0, 0): "fixed",      # use full ctr_id when hk is ambiguous
    })
-   optimizer.prepareFit()
-   prediction = optimizer.flat_prediction()
-   diagnostics = optimizer.statistics()
+   opt.prepareFit()
+   prediction = opt.flat_prediction()
+   diagnostics = opt.statistics()
 
 ``"fixed"`` uses a multiplier of one, ``"scaled"`` fits one analytical scale
 per selected rod, and ``"global"`` fits one scale for the nonempty global
@@ -253,7 +260,7 @@ named ``rods``, use
 
     from orgui.datautils.xrayutils.CTRopt import CTROptimizer
 
-    optimizer.toFile("fit.xpr")
+    opt.toFile("fit.xpr")
     restored = CTROptimizer.fromFile("fit", rods)
     chi2 = restored.weighted_residues2().sum()
 
@@ -274,12 +281,12 @@ The loader checks the supplied measurements before preparing the fit.
 digest at import. The companion stores that digest and the data path relative
 to the companion (absolute across Windows drives). For externally
 imported arrays, ``data_file=`` on
-``optimizer.toFile`` records a file reference at save time.
+``opt.toFile`` records a file reference at save time.
 
 ``SXRDCrystal.fromFile("fit")`` still loads the crystal and fit parameters
 alone. Its ``source`` records the absolute model path and hashes of the files
 read. A derived companion retains that input record. Saving only the model
 with ``fit_settings=True`` replaces any previous optimizer settings at that
-basename. Use ``optimizer.toFile`` to keep them.
+basename. Use ``opt.toFile`` to keep them.
 
 For repeated evaluations of the same rods, see :ref:`ctr-performance`.

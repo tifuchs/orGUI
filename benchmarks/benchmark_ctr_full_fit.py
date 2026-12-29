@@ -20,7 +20,8 @@ from orgui.datautils.xrayutils.CTRresolution import GaussianResolution
 from orgui.datautils.xrayutils.test._poisson_oracle import layered_cell
 
 
-def _optimizer(layers, lattice, rods):
+def _optimizer(layers, lattice, rods, *, source_points=50001, surface_time=0.,
+               prepare=True, **resolution_options):
     bulk = layered_cell(layers, "substrate")
     cell = layered_cell(layers, "material")
     if layers == 2:
@@ -31,8 +32,11 @@ def _optimizer(layers, lattice, rods):
     )
     interface.basis[:] = interface.basis_0[:] = [.1, 0., 1., .03]
     film = CTRfilm.Film(cell, width_layers=40, name="film")
+    # Keep t=0 for historical --reference files. A rate-only benchmark needs
+    # positive elapsed time or changing k_up leaves the entire profile flat.
     surface = CTRfilm.SkellamSurface(
-        copy.deepcopy(cell), boundary=CTRfilm.LegacySurfaceBoundary(), name="surface"
+        copy.deepcopy(cell), profile=CTRfilm.RecenteredSkellamProfile(t=surface_time),
+        boundary=CTRfilm.LegacySurfaceBoundary(), name="surface"
     )
     crystal = SXRDCrystal(bulk, interface, film, surface, stacking=np.arange(1, 4))
     crystal.setEnergy(10000)
@@ -55,9 +59,13 @@ def _optimizer(layers, lattice, rods):
         for h in range(1, rods + 1)
     ]
     opt = CTROptimizer(crystal, CTRCollection(measured), scale_policy={"F": "fixed"})
-    grid = {rod.ctr_id: np.linspace(.002, 4.002, 50001) for rod in measured}
-    opt.set_resolution(GaussianResolution(.018), "convolve", grid=grid)
-    opt.prepareFit()
+    if source_points is not None:
+        grid = {rod.ctr_id: np.linspace(.002, 4.002, source_points) for rod in measured}
+        opt.set_resolution(
+            GaussianResolution(.018), "convolve", grid=grid, **resolution_options
+        )
+    if prepare:
+        opt.prepareFit()
     return opt
 
 

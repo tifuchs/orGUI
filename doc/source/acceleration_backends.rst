@@ -118,7 +118,7 @@ Use the context manager to override either default for one calculation or fit:
 
    set_default_ctr_threads(2)
    with ctr_threads(8):
-       residuals = fit.weighted_residues(fit.get_parameters())
+       residuals = opt.weighted_residues(opt.get_parameters())
 
    # The limit is 2 again. Clear it to use the environment default.
    set_default_ctr_threads(None)
@@ -132,7 +132,8 @@ To distribute a scan over eight workers even for a small calculation:
    with ctr_threads(8, force=True):
        amplitude = crystal.F(h, k, l)
 
-For repeated evaluations, wrap the entire fit in one ``ctr_threads`` context.
+For repeated evaluations during fitting, use ``ctr_fitting(threads=8)``
+around the entire fit as shown in :ref:`ctr-performance`.
 Its first parallel kernel starts the helpers it needs. Later kinematic, DWBA,
 XRR and optical-profile kernels reuse them. Nested limits share the team on
 the same calling thread. Concurrent Python callers have independent teams.
@@ -146,4 +147,5 @@ contiguous range even for a short scan. Python model assembly and sequential
 slab recursion for an individual angle remain outside the parallel ranges.
 
 For fits that evaluate the same rods many times, see
-:ref:`ctr-performance` for amplitude caching and prepared form factors.
+:ref:`ctr-performance` for amplitude caching and prepared form factors
+and :doc:`benchmarks/ctr` for measured costs and numerical comparisons.

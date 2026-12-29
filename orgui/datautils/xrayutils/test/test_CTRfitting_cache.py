@@ -5,7 +5,14 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from .. import CTRfilm, ctr_fitting, ctr_threads, get_ctr_threads
+from .. import (
+    CTRfilm,
+    CTRuc,
+    ctr_fitting,
+    ctr_fitting_info,
+    ctr_threads,
+    get_ctr_threads,
+)
 from ..CTRdistributions import RecenteredSkellamProfile
 from ..CTRfilm import SkellamSurface
 from .._CTRnative import _CTRcalc_cpp
@@ -356,6 +363,23 @@ def test_instance_callback_in_a_film_stays_live(monkeypatch):
         second = film.F_uc(*_hkl())
     np.testing.assert_array_equal(second, film.F_uc(*_hkl()))
     assert not np.allclose(first, second)
+
+
+def test_combined_context_selects_matching_kinematic_grids(monkeypatch):
+    """Equal lengths still require exact grids, even after a mismatched table."""
+    monkeypatch.setattr(CTRuc, "CTR_ACCEL_BACKEND", "cpp")
+    cell = _crystal().uc_bulk
+    h, k, ell = _hkl()
+    expected = cell.F_uc(h, k, ell)
+    tables = [cell.prepare_form_factors(h, k, ell + offset) for offset in (.3, 0.)]
+    with ctr_fitting(1, form_factors=tables):
+        before = CTRuc.form_factor_cache_stats()
+        for _ in range(2):
+            np.testing.assert_array_equal(cell.F_uc(h, k, ell), expected)
+        assert CTRuc.form_factor_cache_stats() == before
+        stats = ctr_fitting_info()["kinematic"]
+        assert stats["hits"] == stats["misses"] == 1
+        assert stats["resident_bytes"] == expected.nbytes
 
 
 def test_nested_context_budget_and_exception_restore():

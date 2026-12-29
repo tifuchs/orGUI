@@ -50,7 +50,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
     const Array1D &bulk_repeat,
     const py::ssize_t periodic_layers,
     const ComplexArray1D &bloch_i, const ComplexArray1D &bloch_f,
-    const CTRThreadPolicy threads
+    const CTRThreadPolicy threads, DWBAFactorCache *factor_cache
 #if DWBA_REUSE_FINITE
     , DWBAFiniteCache *finite_cache
 #endif
@@ -417,7 +417,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
 #endif
     struct FormFactorGroup {
         std::array<double, 13> factor_row;
-        std::vector<std::shared_ptr<const std::vector<double>>> factors;
+        std::vector<FactorVector> factors;
     };
     // Displacement and occupancy values are part of the exact state key.  This
     // lets the complete atomic factor be reused without merging refinable atoms.
@@ -445,7 +445,7 @@ py::tuple unitcell_F_DWBA_records_uncached(
         if (form_factor_group == form_factor_groups.size()) {
             form_factor_groups.push_back(FormFactorGroup{
                 row,
-                std::vector<std::shared_ptr<const std::vector<double>>>(
+                std::vector<FactorVector>(
                     static_cast<std::size_t>(media * 4)
                 )
             });
@@ -595,51 +595,116 @@ py::tuple unitcell_F_DWBA_records_uncached(
         }
     }
 
-    // Planar subtraction uses all optically occupied slabs. Atomic form factors
-    // are needed only in media reached by an explicit atom or the terminal bulk.
-    // Multiple scattering states can have the same elemental form-factor row.
+    // Only atomic form factors depend on the occupied species/medium pairs.
+    // The planar reference and all four complex wave coefficients stay separate.
+    std::vector<std::vector<std::size_t>> occupied(media);
     for (const auto &pair : scattering_pairs) {
-        const auto medium = pair.medium;
-        auto &group = form_factor_groups[scattering_states[pair.state].form_factor_group];
-        if (group.factors[static_cast<std::size_t>(medium * 4)]) {
+        auto &rows = occupied[pair.medium];
+        const auto row = scattering_states[pair.state].form_factor_group;
+        if (std::find(rows.begin(), rows.end(), row) == rows.end()) rows.push_back(row);
+    }
+
+    // Snapshot the exact inputs to Q², including the mapping of repeated
+    // angles into the field tables. Live packing determines which rows are
+    // needed even for frozen optics. Ignore empty media and field amplitudes.
+    std::string factor_key;
+    std::shared_ptr<const DWBAFactors> saved;
+    if (factor_cache) {
+        const auto append = [&](const auto *data, std::size_t count) {
+            if (count) factor_key.append(reinterpret_cast<const char *>(data),
+                                         sizeof(*data) * count);
+        };
+        append(&points, 1);
+        append(&incident_fields, 1);
+        append(&exit_fields, 1);
+        append(Q_data, 2 * points);
+        append(field_i_index_data, points);
+        append(field_f_index_data, points);
+        for (py::ssize_t m = 0; m < media; ++m) {
+            const auto count = occupied[m].size();
+            if (!count) continue;
+            append(&m, 1);
+            append(&count, 1);
+            append(kzi_data + m * incident_fields, incident_fields);
+            append(kzf_data + m * exit_fields, exit_fields);
+            for (auto row : occupied[m]) append(form_factor_groups[row].factor_row.data(), 13);
+        }
+        saved = factor_cache->find(factor_key);
+    }
+    DWBAFactors to_store;
+    std::size_t next = 0;
+    for (py::ssize_t medium = 0; medium < media; ++medium) {
+        const auto &rows = occupied[medium];
+        if (rows.empty()) continue;
+        const auto offset = medium * 4;
+        if (saved) {
+            for (auto row : rows) {
+                const auto &vectors = (*saved)[next++];
+                std::copy(vectors.begin(), vectors.end(),
+                          form_factor_groups[row].factors.begin() + offset);
+            }
             continue;
         }
-        for (int channel = 0; channel < 4; ++channel) {
-            std::vector<double> complex_grid(1 + static_cast<std::size_t>(2 * points));
-            complex_grid[0] = std::numeric_limits<double>::quiet_NaN();
-            for (py::ssize_t point = 0; point < points; ++point) {
-                const double Qx = Q_data[point * 2];
-                const double Qy = Q_data[point * 2 + 1];
-                const complex128 Qz = channel_Qz[geometry_index(medium, channel, point)];
-                const complex128 value = Qx * Qx + Qy * Qy + Qz * Qz;
-                complex_grid[1 + 2 * point] = value.real();
-                complex_grid[2 + 2 * point] = value.imag();
-            }
-            auto factors = form_factor_cache().find(complex_grid, group.factor_row);
-            if (!factors) {
-                std::vector<double> calculated(static_cast<std::size_t>(2 * points));
+
+        // Reversing both wave signs normally yields the same complex Q².
+        // Compare actual grid bytes, including signed zeros, before reuse.
+        std::vector<double> first(1 + 2 * points), opposite(first.size());
+        for (int pair = 0; pair < 2; ++pair) {
+            for (int channel : {pair, 3 - pair}) {
+                auto &complex_grid = channel == pair ? first : opposite;
+                complex_grid[0] = std::numeric_limits<double>::quiet_NaN();
                 for (py::ssize_t point = 0; point < points; ++point) {
-                    const complex128 Q_squared(complex_grid[1 + 2 * point],
-                                               complex_grid[2 + 2 * point]);
-                    complex128 value(
-                        group.factor_row[10] + group.factor_row[11],
-                        group.factor_row[12]
-                    );
-                    for (int term = 0; term < 5; ++term) {
-                        value += group.factor_row[term] * std::exp(
-                            -group.factor_row[term + 5] * Q_squared
+                    const double Qx = Q_data[point * 2];
+                    const double Qy = Q_data[point * 2 + 1];
+                    const complex128 Qz = channel_Qz[geometry_index(medium, channel, point)];
+                    // Q in inverse angstroms. Never replace Qz² with |Qz|².
+                    const complex128 value = Qx * Qx + Qy * Qy + Qz * Qz;
+                    complex_grid[1 + 2 * point] = value.real();
+                    complex_grid[2 + 2 * point] = value.imag();
+                }
+                const bool match = channel != pair && std::memcmp(
+                    first.data(), opposite.data(), first.size() * sizeof(double)) == 0;
+                for (auto row : rows) {
+                    auto &group = form_factor_groups[row];
+                    if (match) {
+                        group.factors[offset + channel] = group.factors[offset + pair];
+                        continue;
+                    }
+                    auto factors = form_factor_cache().find(complex_grid, group.factor_row);
+                    if (!factors) {
+                        std::vector<double> calculated(static_cast<std::size_t>(2 * points));
+                        for (py::ssize_t point = 0; point < points; ++point) {
+                            const complex128 Q_squared(complex_grid[1 + 2 * point],
+                                                       complex_grid[2 + 2 * point]);
+                            complex128 value(
+                                group.factor_row[10] + group.factor_row[11],
+                                group.factor_row[12]
+                            );
+                            for (int term = 0; term < 5; ++term) {
+                                value += group.factor_row[term] * std::exp(
+                                    -group.factor_row[term + 5] * Q_squared
+                                );
+                            }
+                            calculated[2 * point] = value.real();
+                            calculated[2 * point + 1] = value.imag();
+                        }
+                        factors = form_factor_cache().insert_or_get(
+                            complex_grid, group.factor_row, std::move(calculated)
                         );
                     }
-                    calculated[2 * point] = value.real();
-                    calculated[2 * point + 1] = value.imag();
+                    group.factors[offset + channel] = std::move(factors);
                 }
-                factors = form_factor_cache().insert_or_get(
-                    complex_grid, group.factor_row, std::move(calculated)
-                );
             }
-            group.factors[static_cast<std::size_t>(medium * 4 + channel)] = factors;
+        }
+        if (factor_cache) {
+            for (auto row : rows) {
+                const auto start = form_factor_groups[row].factors.begin() + offset;
+                std::copy_n(start, 4, to_store.emplace_back().begin());
+            }
         }
     }
+    if (factor_cache && !saved && !to_store.empty())
+        factor_cache->store(std::move(factor_key), std::move(to_store));
 
     // Positions are in Angstrom and Q in inverse Angstrom. Separate the real
     // in-plane phase from the complex normal phase, reusing exact coordinate
@@ -1046,7 +1111,8 @@ py::tuple unitcell_F_DWBA_records_uncached(
             polarization_f, reference_delta_beta, reference_area, semi_infinite,
             attenuation, basis, f_factors, finite_positions,
             finite_atom_index, finite_record_index, finite_weight, bulk_positions,
-            bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat, periodic_layers, bloch_i, bloch_f, threads);
+            bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat,
+            periodic_layers, bloch_i, bloch_f, threads, factor_cache);
     }
     if (pending) finite_cache->data = std::move(pending);
 #endif

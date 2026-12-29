@@ -10,7 +10,9 @@ import numpy as np
 
 from ._CTRslabs import _slab_rtol, slab_skipping
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
-from ._CTRfit_cache import _array_key, _fingerprint
+from ._CTRfit_cache import (
+    _array_key, _dwba_factors, _dwba_fields, _fingerprint, _validate_field_capacity,
+)
 from .CTRfilm import (
     EpitaxyInterface, Film, RoughSurface, SublatticeFilm, _FrozenMaterial,
 )
@@ -1044,16 +1046,41 @@ class DWBAState:
         still evaluates in full; only its least-recent entries are evicted
         from the persistent cache. Existing prepared scans remain usable.
 
-        :param int capacity: Positive entry count; default is 16384.
+        A temporary ``ctr_fitting(dwba_field_cache_capacity=...)`` override
+        takes precedence over this persistent setting until the context exits.
+
+        :param int capacity: Positive entry count. The default is 16384.
         :raises ValueError: If ``capacity`` is not a positive integer.
         """
-        if (isinstance(capacity, (bool, np.bool_))
-                or not isinstance(capacity, (int, np.integer))
-                or capacity < 1):
-            raise ValueError("Field cache capacity must be a positive integer.")
-        self._field_cache_capacity = int(capacity)
-        while len(self._field_cache) > self._field_cache_capacity:
+        self._field_cache_capacity = _validate_field_capacity(capacity)
+        self._apply_field_limit()
+
+    def _effective_field_capacity(self):
+        scope = _dwba_fields.get()
+        if scope is not None and scope.capacity is not None:
+            return scope.capacity
+        return self._field_cache_capacity
+
+    def _trim_field_cache(self, capacity):
+        evictions = max(0, len(self._field_cache) - capacity)
+        for _ in range(evictions):
             self._field_cache.popitem(last=False)
+        return evictions
+
+    def _apply_field_limit(self):
+        scope = _dwba_fields.get()
+        evictions = self._trim_field_cache(self._effective_field_capacity())
+        if scope is not None:
+            scope.states.add(self)
+            scope.evictions += evictions
+
+    def _record_field_lookups(self, hits, misses):
+        self._cache_counters["field_hits"] += hits
+        self._cache_counters["field_misses"] += misses
+        scope = _dwba_fields.get()
+        if scope is not None:
+            scope.hits += hits
+            scope.misses += misses
 
     def clear_cache(self):
         """Clear all automatic DWBA geometry, reference, field, and scan caches."""
@@ -1081,7 +1108,7 @@ class DWBAState:
             "field_size": len(self._field_cache),
             "prepared_size": len(self._prepared_cache),
             "prepared_capacity": _PREPARATION_CACHE_SIZE,
-            "field_capacity": self._field_cache_capacity,
+            "field_capacity": self._effective_field_capacity(),
         }
 
     @contextmanager
@@ -1092,10 +1119,13 @@ class DWBAState:
         validated live records, compatible packed atom tables, cell profiles,
         assembled fields and bounded finite-scattering sums are retained only
         until the outermost scope exits, including after an exception.
-        Existing geometry, optical-reference, preparation, and field caches
-        remain the only persistent caches.
+        Geometry, optical-reference, preparation and field caches have
+        separate lifetimes.
 
-        The crystal must not be mutated while a batch is active.
+        Use this scope only for direct calls on a fixed crystal. Do not
+        change the crystal while the batch is active. The optimizer manages
+        a fresh batch for each DWBA evaluation. For a fit, use
+        ``ctr_fitting()`` around the minimizer.
         """
         if self._batch_depth == 0:
             self._batch_snapshot = None
@@ -1890,15 +1920,14 @@ class DWBAState:
             unique, inverse = np.unique(np.asarray(angles), return_inverse=True)
             key = (reference.fingerprint, polarization, _array_key(unique))
             if key not in self._field_cache:
-                self._cache_counters["field_misses"] += len(unique)
+                self._record_field_lookups(0, len(unique))
                 with slab_skipping(reference.slab_skip_rtol):
                     self._field_cache[key] = reference.continuous.solve(
                         unique, polarization
                     )
-                while len(self._field_cache) > self._field_cache_capacity:
-                    self._field_cache.popitem(last=False)
+                self._apply_field_limit()
             else:
-                self._cache_counters["field_hits"] += len(unique)
+                self._record_field_lookups(len(unique), 0)
                 self._field_cache.move_to_end(key)
             return self._field_cache[key], _readonly_array(inverse, np.int64)
         unique_values = flat[first_index[order]]
@@ -1914,15 +1943,15 @@ class DWBAState:
         for field_index, angle in enumerate(unique_values):
             key = self._field_cache_key(reference, polarization, angle)
             if key in self._field_cache:
-                self._cache_counters["field_hits"] += 1
                 self._field_cache.move_to_end(key)
                 fields[field_index] = self._field_cache[key]
             else:
                 missing_keys.append(key)
                 missing_values.append(float(angle))
                 missing_indices.append(field_index)
+        misses = len(missing_values)
+        self._record_field_lookups(len(fields) - misses, misses)
         if missing_values:
-            self._cache_counters["field_misses"] += len(missing_values)
             solved = solve_electric_field(
                 reference.profile.values,
                 reference.energy_eV,
@@ -1938,8 +1967,7 @@ class DWBAState:
                 field = self._slice_field(solved, index)
                 self._field_cache[key] = field
                 fields[missing_indices[index]] = field
-            while len(self._field_cache) > self._field_cache_capacity:
-                self._field_cache.popitem(last=False)
+            self._apply_field_limit()
         result = (
             self._assemble_fields(fields, (len(fields),)),
             _readonly_array(point_index, np.int64),
@@ -2123,6 +2151,8 @@ class DWBAState:
             raise ValueError("The normal-incidence in-plane geometry is invalid.")
         cos_azimuth = np.clip(cos_azimuth, -1.0, 1.0)
         sin_azimuth = np.sqrt(np.maximum(0.0, 1.0 - cos_azimuth**2))
+        if _dwba_fields.get() is not None:
+            self._apply_field_limit()
         field_i, field_i_index = self._fields(
             reference, alpha_i, polarization_i
         )
@@ -2313,6 +2343,8 @@ class DWBAState:
                 cached.crystal_identity == id(self._crystal)
                 and cached.bulk_identity == id(self._crystal.uc_bulk)
             ):
+                if _dwba_fields.get() is not None:
+                    self._apply_field_limit()
                 self._cache_counters["prepared_hits"] += 1
                 self._prepared_cache.move_to_end(key)
                 return cached
@@ -2846,6 +2878,15 @@ class DWBAState:
         else:
             if self._batch_depth and self._batch_reuse and self._batch_native is None:
                 self._batch_native = _CTRcalc_cpp._DWBAFiniteCache()
+            options = {}
+            if prepared.field_i.periodic_layers:
+                options.update(
+                    periodic_layers=prepared.field_i.periodic_layers,
+                    bloch_i=np.ravel(prepared.field_i.bloch_multiplier),
+                    bloch_f=np.ravel(prepared.field_f.bloch_multiplier),
+                )
+            if (factors := _dwba_factors.get()) is not None:
+                options["factor_cache"] = factors
             atomic, reference = _CTRcalc_cpp.unitcell_F_DWBA_records(
                 prepared.Q_parallel,
                 prepared.is_specular,
@@ -2888,10 +2929,7 @@ class DWBAState:
                 packed["bulk_repeat_coordinate"],
                 packed["bulk_repeat"],
                 self._batch_native if self._batch_depth and self._batch_reuse else None,
-                **(dict(periodic_layers=prepared.field_i.periodic_layers,
-                        bloch_i=np.ravel(prepared.field_i.bloch_multiplier),
-                        bloch_f=np.ravel(prepared.field_f.bloch_multiplier))
-                   if prepared.field_i.periodic_layers else {}),
+                **options,
             )
         return atomic, reference
 

@@ -35,6 +35,7 @@ with the full result within a chosen fraction of the measurement uncertainty.
 
    from copy import deepcopy
    from scipy.optimize import least_squares
+   from orgui.datautils.xrayutils import ctr_fitting
    from orgui.datautils.xrayutils.CTRopt import CTROptimizer
 
    crystal = deepcopy(ctr_fit.xtal)
@@ -52,12 +53,13 @@ with the full result within a chosen fraction of the measurement uncertainty.
                                extension_roughness=1.0)
    film.addFitParameter("density_gain", limits=(0, 0.30))
    film.addFitParameter("extension", limits=(0, 20))
-   fit = CTROptimizer(crystal, low_l, calculation="xrr", scale_policy=scale_policy)
-   fit.prepareFit()
-   result = least_squares(fit.weighted_residues, fit.get_parameters(),
-                          bounds=fit.get_bounds())
-   fit.set_parameters(result.x)
-   fitted = fit.model
+   opt = CTROptimizer(crystal, low_l, calculation="xrr", scale_policy=scale_policy)
+   with ctr_fitting():
+       opt.prepareFit()
+       result = least_squares(opt.weighted_residues, opt.get_parameters(),
+                              bounds=opt.get_bounds())
+   opt.set_parameters(result.x)
+   fitted = opt.model
    final_check = fitted.dwba.profile.validate_dwba(
        specular_measurements, sigma_limit=0.25, scale_policy=scale_policy)
    fitted.toFile("fitted.xtal", fit_settings=True)
@@ -73,7 +75,7 @@ with ``SXRDCrystal.fromFile("fitted.xtal", fit_settings=True)``.
 During optical-only trials the optimizer reuses the frozen crystalline
 contribution. A trial changing a structural fit parameter rebuilds that
 contribution. After manually editing structure, energy or fit definitions on
-``fit.model``, call ``fit.prepareFit()`` again before evaluating new trials.
+``opt.model``, call ``opt.prepareFit()`` again before evaluating new trials.
 For a ``SurfaceHeightDomains`` model, use ``ensemble.dwba.profile`` and
 ``ensemble.specular_reflectivity(alpha)``. These use the ensemble's terrace
 populations and field policy. The wrapped crystal owns the modifiers.
@@ -174,7 +176,7 @@ A shared liquid contact uses the :ref:`joint profile <xrr-stacked-interfaces>`.
 The legacy ``slice_width`` and ``water_slice_width`` properties override just
 the solid-edit or water width. Assigning ``slab_size`` clears both overrides.
 Assigning ``None`` restores the process default. Re-freeze a retained
-evaluator or call ``fit.prepareFit()`` after changing solver or resolution.
+evaluator or call ``opt.prepareFit()`` after changing solver or resolution.
 
 A standalone profile can use the same slab size for any depth-dependent
 optical constants. Supply the substrate and ambient as semi-infinite media,
@@ -657,12 +659,12 @@ the same setting. Continuous-reference water uses a separate evaluator.
 
 .. code-block:: python
 
-   from orgui.datautils.xrayutils import ctr_threads, set_default_ctr_threads
+   from orgui.datautils.xrayutils import ctr_fitting, set_default_ctr_threads
 
    set_default_ctr_threads(8)
-   with ctr_threads(1):
-       result = least_squares(fit.weighted_residues, fit.get_parameters(),
-                              bounds=fit.get_bounds())
+   with ctr_fitting(threads=1):
+       result = least_squares(opt.weighted_residues, opt.get_parameters(),
+                              bounds=opt.get_bounds())
 
 ``get_ctr_threads()`` in the same package returns the effective limit.
 The innermost context takes priority over the process default, which takes

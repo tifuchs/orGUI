@@ -348,18 +348,22 @@ kinematical structure factor. The switch is explicit and runtime-only:
 
 .. code-block:: python
 
-   from orgui.datautils.xrayutils import CTRopt
+   from orgui.datautils.xrayutils import CTRopt, ctr_fitting
 
-   fit = CTRopt.CTROptimizer(
+   opt = CTRopt.CTROptimizer(
        crystal,
        measured_ctrs,
        scale_policy={"F": "scaled", "R": "fixed"},
    )
-   fit.set_dwba()
-   fit.prepareFit()
+   opt.set_dwba()
+   with ctr_fitting():
+       opt.prepareFit()
+       prediction = opt.flat_prediction()
+       normalized_residual = opt.weighted_residues()
 
-   prediction = fit.flat_prediction()
-   normalized_residual = fit.weighted_residues()
+Each call above computes its own prediction. The optimizer automatically
+groups the rods and channels into a fresh batch for that call. Keep the
+:ref:`fitting context <ctr-performance>` open around the minimizer.
 
 Configure the crystal's energy, lattice, reference transform, and DWBA
 orientation before constructing the optimizer: the optimizer owns deep copies
@@ -425,12 +429,10 @@ are in :doc:`ctr_resolution`.
 
 Fitting uses physical ``bulk_mode="semi_infinite"``. A fixed nonnegative
 empirical exponent can be supplied with
-``fit.set_dwba(bulk_attenuation=value)`` for controlled kinematical
-comparisons. ``get_dwba()`` returns both current settings. One outer
-``DWBAState.batch()`` is used for every objective evaluation, sharing the live
-atomic snapshot and atom packing across rods and requested polarization
-channels. Persistent preparation and field reuse remains owned by
-``DWBAState``.
+``opt.set_dwba(bulk_attenuation=value)`` for controlled kinematical
+comparisons. ``get_dwba()`` returns both current settings. The optimizer
+releases the atomic snapshot and atom packing at the end of each evaluation.
+Its DWBA state retains compatible preparations and fields across trials.
 
 ``CTROptAngleCorrection`` deliberately rejects ``set_dwba`` because the
 meaning of its empirical angle correction for mixed F/R DWBA predictions is
@@ -457,8 +459,8 @@ switching to DWBA::
     intensity = model.dwba.polarization_reflectivity(
         h, k, l, s_fraction=0.6, outgoing="unanalysed",
     )
-    fit = CTROptimizer(model, ctrs)
-    fit.set_dwba()
+    opt = CTROptimizer(model, ctrs)
+    opt.set_dwba()
 
 Every terrace state includes the semi-infinite substrate, all films, the
 surface termination and signed film replacement. Their amplitudes interfere
@@ -569,7 +571,8 @@ atomic support. Explicit batches also retain up to four assembled field
 requests per state. Standalone ``evaluate`` calls avoid these extra retained
 tables, while still sharing profile construction across terraces. All this
 additional storage is released at the outermost batch exit, including after
-exceptions. No new fit-parameter cache survives into the next batch.
+exceptions. Optional fit-local form-factor tables have a separate lifetime
+and check the live wavevectors and occupied species before reuse.
 The shared-field correction basis keeps its existing complete-amplitude reuse
 without these extra native or assembled-field caches.
 

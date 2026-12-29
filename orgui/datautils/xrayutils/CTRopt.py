@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import warnings
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -45,7 +46,7 @@ from .. import util
 
 from .CTRcalc import SXRDCrystal
 from .CTRincoherent import IncoherentModel
-from .CTRopticalfit import OpticalProfileModel
+from .CTRopticalfit import OpticalProfileModel, _angle_key
 from .CTRutil import _file_sha256, _portable_path
 from ._CTRdomains import _json_default
 from ._CTRfit_cache import _kinematic_rod_batch
@@ -91,6 +92,9 @@ _SCALE_QUANTITIES = {
 }
 _SCALE_QUANTITY_KEYS = {value: key for key, value in _SCALE_QUANTITIES.items()}
 _DWBA_ANGLE_NAMES = ("alpha", "delta", "gamma", "omega", "chi", "phi")
+# Bound both tiny scan keys and large displaced grids (six angles per point).
+_DWBA_ANGLE_CACHE_ENTRIES = 64
+_DWBA_ANGLE_CACHE_BYTES = 16 * 1024**2
 # Eight million cached CSR entries occupy about 96 MB across all rods.
 _RESOLUTION_CACHE_ENTRIES = 8_000_000
 
@@ -224,6 +228,7 @@ class CTROptimizer:
         self._optical_fit = frozen_input or calculation == "xrr"
         self._optical_model = self.model if frozen_input else None
         self._optical_angles = ()
+        self._optical_grids = ()
         self._optical_structure = None
         if frozen_input:
             self.xtal = None  # The fitted snapshot has no mutable source crystal.
@@ -255,6 +260,7 @@ class CTROptimizer:
         self._resolution_calculated_ctrs = None
         self._dwba_enabled = False
         self._dwba_bulk_attenuation = 0.0
+        self._dwba_angle_cache = OrderedDict()
         self._prepared = False
         self._dw_zconstraints = False
         self._named_constraints = {}
@@ -564,6 +570,10 @@ class CTROptimizer:
         The optimizer uses the copied crystal's existing DWBA orientation,
         energy, lattice, and reference transform. Experimental observations
         and uncertainties remain in each CTR's stored representation.
+        Each prediction or residual evaluation automatically batches all
+        rods and requested polarization channels after parameter updates.
+        Use ``ctr_fitting()`` around the minimizer. An explicit DWBA batch
+        would keep the atomic snapshot alive across parameter changes.
 
         :param bool enabled: Enable or disable DWBA prediction.
         :param float bulk_attenuation:
@@ -988,19 +998,62 @@ class CTROptimizer:
             widths = CTRresolution._validate_widths(
                 self.resolution.width(h, k, ell, angles), ell.shape
             )
+            # Built-in measured convolution depends only on the ordered
+            # L centers (r.l.u.), widths and kernel family. Different H,K
+            # or polarization records may still give exactly the same map.
+            share = type(self.resolution) in (
+                CTRresolution.GaussianResolution, CTRresolution.BoxResolution
+            )
+            signature = None
+            if share and self._resolution_cache_entries:
+                signature = (
+                    type(self.resolution), ell.tobytes(), widths.tobytes(),
+                    self._gaussian_cutoff,
+                    self._resolution_cache_entries // len(self.CTRs),
+                )
+                other = next((entry for entry in self._measured_kernels.values()
+                              if entry[3] == signature), None)
+                if other is not None:
+                    self._measured_kernels[ctr.ctr_id] = (key, *other[1:])
+                    return other[2] @ intensity[other[1]]
             order = np.argsort(ell)
             _, kernel = CTRresolution._convolution_plan(
                 ctr, ell[order], [(np.arange(ell.size), self.resolution, widths)],
                 self._resolution_cache_entries // len(self.CTRs),
                 self._gaussian_cutoff,
             )
-            if type(self.resolution) in (
-                CTRresolution.GaussianResolution, CTRresolution.BoxResolution
-            ):
-                self._measured_kernels[ctr.ctr_id] = key, order, kernel
+            if share:
+                # Streaming rows hold the originating rod's live centers.
+                shared = signature if hasattr(kernel, "nnz") else None
+                self._measured_kernels[ctr.ctr_id] = key, order, kernel, shared
         else:
-            _, order, kernel = cached
+            _, order, kernel, _ = cached
         return kernel @ intensity[order]
+
+    def cache_info(self):
+        """Report optimizer-owned reuse separately from fit-context caches.
+
+        Counts generated Vlieg angle records by grid and array bytes,
+        distinct measured-grid sparse convolution matrices and their
+        nonzero weights, and XRR angle grids and cached reflection arrays.
+        Streaming rows and explicit source-grid plans are excluded.
+        See also ``ctr_fitting_info()`` and ``opt.xtal.dwba.cache_info()``.
+        """
+        matrices = {id(plan): plan.nnz for _, _, plan, _ in
+                    self._measured_kernels.values() if hasattr(plan, "nnz")}
+        amplitudes = (self._optical_model._amplitudes
+                      if self._optical_model is not None else {})
+        return {
+            "dwba_angle_grids": len(self._dwba_angle_cache),
+            "dwba_angle_bytes": sum(a.nbytes for a in self._dwba_angle_cache.values()),
+            "resolution_matrices": len(matrices),
+            "resolution_weights": sum(matrices.values()),
+            "xrr_angle_grids": len({id(grid) for grid in self._optical_grids}),
+            "xrr_amplitudes": len(amplitudes),
+            "xrr_amplitude_bytes": sum(
+                np.asarray(a).nbytes for a in amplitudes.values()
+            ),
+        }
 
     def _uses_pointwise_resolution(self):
         return self._resolution_grid is not None or isinstance(self.resolution, Mapping)
@@ -1131,17 +1184,30 @@ class CTROptimizer:
         return angles
 
     def _dwba_generated_angles(self, ctr, h, k, l):  # noqa: E741
-        """Generate point-aligned Vlieg records from one CTR scan rule."""
+        """Return generated Vlieg records in rad for a reference grid in r.l.u."""
         geometry = ctr.scan_geometry
         if geometry is None:
             raise ValueError(f"{ctr!r}: CTRScanGeometry is required")
         fixed_angle = 0.0 if geometry.fixed == "eq" else geometry.angle
+        state = self.xtal.dwba
+        cache = self._dwba_angle_cache
         try:
-            return CTRplotutil._calculate_angles_zmode(
+            # Use the actual central or displaced grid. Resolution functions
+            # still run on every trial, even when their sample nodes repeat.
+            # The DWBA geometry key includes U, B, the reference transform,
+            # energy and ambient index. The rod owns its rule and branch.
+            key = (
+                geometry.fixed, fixed_angle, geometry.mirrorx,
+                state._geometry_key(h, k, l, 1e-7, 1e-8),
+            )
+            if key in cache:
+                cache.move_to_end(key)
+                return cache[key].copy()
+            angles = CTRplotutil._calculate_angles_zmode(
                 h,
                 k,
                 l,
-                self.xtal.dwba._vlieg_angles(),
+                state._vlieg_angles(),
                 fixed_angle,
                 fixed=geometry.fixed,
                 chi=0.0,
@@ -1151,6 +1217,16 @@ class CTROptimizer:
             )
         except (TypeError, ValueError) as error:
             raise type(error)(f"{ctr!r}: {error}") from error
+        if _DWBA_ANGLE_CACHE_ENTRIES and angles.nbytes <= _DWBA_ANGLE_CACHE_BYTES:
+            size = sum(record.nbytes for record in cache.values())
+            while (
+                len(cache) >= _DWBA_ANGLE_CACHE_ENTRIES
+                or size + angles.nbytes > _DWBA_ANGLE_CACHE_BYTES
+            ):
+                size -= cache.popitem(last=False)[1].nbytes
+            # Custom resolution models may retain or edit the supplied records.
+            cache[key] = angles.copy()
+        return angles
 
     def _dwba_central_angles(self, ctr):
         """Return authoritative measured or generated central angle records."""
@@ -1211,11 +1287,11 @@ class CTROptimizer:
 
     def _validate_dwba_sampling_geometry(self, ctr, central_angles):
         """Require a scan rule reproducing the central measured geometry."""
+        if getattr(ctr, "angles", None) is None:
+            return
         generated = self._dwba_generated_angles(
             ctr, ctr.harr, ctr.karr, ctr.l
         )
-        if getattr(ctr, "angles", None) is None:
-            return
         central_directions = self._dwba_beam_directions(central_angles)
         generated_directions = self._dwba_beam_directions(generated)
         equivalent = all(
@@ -1377,6 +1453,21 @@ class CTROptimizer:
             raise ValueError("Specular sampling requires an equal-angle scan rule")
         return angles.copy()
 
+    def _prepare_optical_grids(self):
+        """Share exact, immutable central glancing-angle grids in radians."""
+        angles = tuple(self._prepare_optical_angles(ctr) for ctr in self.CTRs)
+        grids = {}
+        prepared = []
+        for records in angles:
+            # The structured records are strided. Use one compact float64
+            # buffer per distinct scan as both solver input and exact key.
+            data = np.asarray(records["alpha"], dtype=float).tobytes()
+            if data not in grids:
+                grids[data] = np.frombuffer(data, dtype=float)
+            prepared.append(grids[data])
+        self._optical_angles = angles
+        self._optical_grids = tuple(prepared)
+
     def _optical_predictions(self, channel_predictor=None):
         """Return reduced specular R, sharing equal grids across measurements."""
         if channel_predictor is None:
@@ -1386,7 +1477,7 @@ class CTROptimizer:
 
         def intensity(alpha, reduction):
             values = np.zeros(alpha.shape, dtype=float)
-            grid_key = alpha.tobytes()
+            grid_key = _angle_key(alpha)
             channels = (("s", reduction.s_fraction), ("p", 1.0 - reduction.s_fraction))
             for pol, weight in channels:
                 if not weight or reduction.outgoing not in (pol, "unanalysed"):
@@ -1397,7 +1488,9 @@ class CTROptimizer:
                 values += weight * cache[key]
             return values
 
-        for ctr, angles in zip(self.CTRs, self._optical_angles, strict=True):
+        for ctr, angles, alpha in zip(
+            self.CTRs, self._optical_angles, self._optical_grids, strict=True
+        ):
             reduction = ctr.reduction.polarization
             coords = (ctr.harr, ctr.karr, ctr.l)
             if self.resolution is not None and self.resolution_calculation == "sample":
@@ -1408,7 +1501,7 @@ class CTROptimizer:
                     *coords, sampled, self.resolution, angles, self._quadrature_order
                 )
             else:
-                values = intensity(angles["alpha"], reduction)
+                values = intensity(alpha, reduction)
                 if self.resolution is not None:
                     values = self._convolve_measured(ctr, values, angles)
             predictions.append(values)
@@ -1624,9 +1717,7 @@ class CTROptimizer:
         self._optical_model = optical
         current = self.model.getInitialParameters()
         n_structural = len(current) - len(optical.parameter_list())
-        self._optical_angles = tuple(
-            self._prepare_optical_angles(ctr) for ctr in self.CTRs
-        )
+        self._prepare_optical_grids()
         self._optical_structure = current[:n_structural].copy()
 
     def _prepend_model_bounds(self, bounds):
@@ -1672,6 +1763,7 @@ class CTROptimizer:
         final prediction in :attr:`calculated_CTRs`.
         """
         self._prepared = False
+        self._dwba_angle_cache.clear()
         self._invalidate_resolution_cache()
         if not self.CTRs:
             raise ValueError("Cannot prepare a fit without CTR data")
@@ -1686,9 +1778,7 @@ class CTROptimizer:
                 if self.xtal is not None:
                     self._refresh_crystal_optics()
                 else:
-                    self._optical_angles = tuple(
-                        self._prepare_optical_angles(ctr) for ctr in self.CTRs
-                    )
+                    self._prepare_optical_grids()
             elif self._dwba_enabled:
                 self._validate_dwba_input()
             else:
@@ -1801,6 +1891,9 @@ class CTROptimizer:
             callback_size = sum(cb.n_pars for cb in self.callbacks)
             self._set_crystal_optical_parameters(x[callback_size:])
         counter = 0
+        if self.callbacks and self._dwba_enabled:
+            # A callback may replace geometry dependencies even on a retry.
+            self._dwba_angle_cache.clear()
         for callback in self.callbacks:
             callback.set_parameters(
                 self.xtal, x[counter : counter + callback.n_pars]

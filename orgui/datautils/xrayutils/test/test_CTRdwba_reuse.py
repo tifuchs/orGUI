@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from .. import CTRuc, ctr_threads
+from .. import CTRuc, ctr_fitting, ctr_fitting_info, ctr_threads
 from .test_CTRdwba import _synthetic_record_call
 from .test_CTRincoherent_dwba import _hkl, _model
 
@@ -37,6 +37,77 @@ def native_arguments(monkeypatch):
 def _repeat_points(args, count):
     for index in (0, 1, 3, 4, 18, 19, 20, 21):
         args[index] = np.repeat(args[index], count, axis=0)
+
+
+@pytest.mark.parametrize("index", [0, 5, 10, 30, 31])
+def test_factor_tables_follow_wavevectors_chemistry_and_media(native_arguments, index):
+    """Revalidate occupied pairs and complex Q² with the process cache disabled."""
+    native, args = native_arguments
+    table = CTRuc._CTRcalc_cpp._DWBAFactorCache(100000)
+    args[30][0, 5] = .05
+    budget = CTRuc.form_factor_cache_stats()["budget_bytes"]
+    try:
+        CTRuc.set_form_factor_cache_budget(0)
+        expected = native(*args)
+        assert_array_equal(native(*args, factor_cache=table), expected)
+        before = CTRuc.form_factor_cache_stats()
+        assert_array_equal(native(*args, factor_cache=table), expected)
+        assert CTRuc.form_factor_cache_stats() == before
+        assert table.statistics()["hits"] == 1
+        original = args[index]
+        args[index] = original.copy()
+        if index == 31:
+            args[index][0, 2] = .3  # move one finite atom across z = 0 Å
+        elif index in (5, 10):
+            args[index][-1, 0] += .02j  # substrate, the only occupied medium
+        else:
+            args[index].flat[0] += .01
+        assert_array_equal(native(*args, factor_cache=table), native(*args))
+        assert table.statistics()["misses"] == 2
+        args[index] = original
+        assert_array_equal(native(*args, factor_cache=table), expected)
+        assert table.statistics()["hits"] == 2
+    finally:
+        CTRuc.set_form_factor_cache_budget(budget)
+
+
+def test_fitting_context_owns_tables_only_until_exit():
+    """Fits can pin complex factors independently of process and field caches."""
+    from .test_CTRopt_dwba import _crystal
+    from .._CTRslabs import _slab_rtol
+
+    state = _crystal().dwba
+    a = state.prepare(0, 0, np.linspace(.11, .33, 141))
+    b = state.prepare(0, 0, np.linspace(.12, .34, 141))
+    before = ctr_fitting_info()
+    with ctr_fitting(2, dwba_cache_bytes=1024**2) as context:
+        assert context is None
+        expected = state.evaluate_prepared(a).F_h
+        CTRuc.clear_form_factor_cache()
+        assert_array_equal(state.evaluate_prepared(a).F_h, expected)
+        outer = ctr_fitting_info()
+        assert outer["dwba"]["hits"] == outer["dwba"]["misses"] == 1
+        assert CTRuc.form_factor_cache_stats()["species_entries"] == 0
+        size = outer["dwba"]["resident_bytes"]
+        with pytest.raises(RuntimeError, match="abort"):
+            with ctr_fitting(1, dwba_cache_bytes=1, slab_skip_rtol=.001):
+                assert _slab_rtol() == .001
+                assert_array_equal(state.evaluate_prepared(a).F_h, expected)
+                assert ctr_fitting_info()["dwba"]["oversized"] == 1
+                raise RuntimeError("abort")
+        assert _slab_rtol() == 0
+        assert ctr_fitting_info() == outer
+        with ctr_fitting(dwba_cache_bytes=size):
+            for scan in (a, b, a):
+                state.evaluate_prepared(scan)
+            stats = ctr_fitting_info()["dwba"]
+            assert stats["evictions"] == 2
+            assert stats["resident_bytes"] <= size
+    assert ctr_fitting_info() == before
+    with pytest.raises(ValueError, match="dwba_cache_bytes"), ctr_fitting(
+        dwba_cache_bytes=-1
+    ):
+        pytest.fail("accepted negative budget")
 
 
 @pytest.mark.parametrize("threads", [0, 3])

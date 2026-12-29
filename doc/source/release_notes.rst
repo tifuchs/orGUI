@@ -9,6 +9,8 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
+- ``ctr_fitting`` accepts prepared kinematic form factors, a separate ``dwba_cache_bytes`` budget for complex form factors, a temporary ``dwba_field_cache_capacity`` in entries and an optional ``slab_skip_rtol`` for DWBA and XRR. Native DWBA tables grow on demand up to 32 MiB per fit. Use ``estimate_ctr_cache_bytes()`` to size the two byte budgets and ``ctr_fitting_info(since=...)`` to check misses and capacity limits. Fits also reuse compatible DWBA angle grids, XRR stacks and measured resolution weights across matching scans.
+
 - XRR and DWBA now average complete terrace profiles for shared fields even without added material. This removes a density spike at Maxwell contacts and a jump in reflectivity at zero edit strength. Attached water retains its contact at zero erf cap density, and the native solver accounts for each terrace's water only once. Recheck shared-field fits near reconstructed film edges, including fits without a cap.
 
 - Optical layers and water can follow a cap's outer edge on each terrace in XRR and DWBA. Attached layers share a tanh transition by default. Choose ``interface="erf"`` for a Gaussian contact or ``share_interface=False`` to fit separate transitions.

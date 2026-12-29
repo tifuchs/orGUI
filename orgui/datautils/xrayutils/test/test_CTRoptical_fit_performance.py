@@ -79,6 +79,57 @@ def _observe_work(monkeypatch):
     return work
 
 
+def test_fixed_grids_use_one_immutable_buffer_and_skip_single_stack_keys(monkeypatch):
+    """Optical-only proposals reuse grid bytes but still render changed material."""
+    crystal = _orientation_domains(1)
+    gain = crystal.dwba.profile.augment_film("film", density_gain=0.05)
+    gain.addFitParameter("density_gain", limits=(0.0, 0.3))
+    rods = CTRplotutil.CTRCollection([
+        _ctr(crystal, records=False, outgoing="s"),
+        _ctr(crystal, records=False, outgoing="p", s_fraction=0.0),
+    ])
+    fit = CTRopt.CTROptimizer(crystal, rods, calculation="xrr")
+    fit.prepareFit()
+    alpha, other = fit._optical_grids
+    assert alpha is other
+    assert not alpha.flags.writeable
+    assert CTRopticalfit._angle_key(alpha)[1] is alpha.base
+
+    def _reject_identity(profile):
+        pytest.fail("Single-stack proposals should not serialize the profile")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(CTRopticalfit, "_identity", _reject_identity)
+        first = fit.flat_prediction([0.1])
+        second = fit.flat_prediction([0.2])
+        assert np.any(first != second)
+        np.testing.assert_array_equal(fit.flat_prediction([0.1]), first)
+        assert fit._optical_grids[0] is alpha
+    # Re-preparing after a measured-grid edit replaces only the changed values.
+    fit.CTRs[1].l[0] *= 0.9
+    fit.prepareFit()
+    updated = fit.flat_prediction([0.1])
+    np.testing.assert_array_equal(updated[:3], first[:3])
+    assert updated[3] != first[3]
+    np.testing.assert_array_equal(updated[4:], first[4:])
+
+
+def test_angle_cache_respects_mutable_owners_and_sliced_immutable_buffers():
+    """Read-only views may still change through their owner."""
+    model = _orientation_domains(1).dwba.profile.freeze()
+    source = np.linspace(0.002, 0.04, 12)
+    view = source.view()
+    view.flags.writeable = False
+    original = model.reflectivity(view)
+    source[0] += 0.0002
+    revised = model.reflectivity(view)
+    assert revised[0] != original[0]
+    frozen = np.frombuffer(source.tobytes(), dtype=float)
+    for subgrid in (frozen[::-1], frozen[::2], frozen[3:]):
+        assert CTRopticalfit._angle_key(subgrid) == (subgrid.shape, subgrid.tobytes())
+    np.testing.assert_array_equal(model.reflectivity(frozen[::-1]), revised[::-1])
+
+
 @pytest.mark.parametrize("reference", ["layered", "tanh", "erf"])
 def test_attached_water_trials_reuse_frozen_optics(reference, monkeypatch):
     """Changing wet-film extension uses one batched slab solve per s-polarized rod."""

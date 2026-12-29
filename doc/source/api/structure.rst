@@ -7,7 +7,8 @@ Unit cells and crystals
 -----------------------
 
 .. autoclass:: orgui.datautils.xrayutils.CTRuc.UnitCell
-   :members: F_uc, F_bulk, crystallinity, crystallinity_layers, layer_crystallinity,
+   :members: F_uc, F_bulk, prepare_form_factors, crystallinity, crystallinity_layers,
+             layer_crystallinity,
              getLayerCrystallinity, setLayerCrystallinity, addCrystallinityParameter,
              setReferenceUnitCell, supercell, affine_layer_transform,
              as_surface_termination, wyckoff_sites, wyckoff, set_wyckoff_atom_parameter,
@@ -18,7 +19,7 @@ Unit cells and crystals
 
 .. autoclass:: orgui.datautils.xrayutils.CTRcalc.SXRDCrystal
    :members: from_stack, F, F2, F_surf, evaluate_kinematic, setGlobalReferenceUnitCell,
-             addWyckoffParameter, addWyckoffShift
+             addWyckoffParameter, addWyckoffShift, dwba, specular_reflectivity
    :member-order: bysource
 
 Films and epitaxial interfaces

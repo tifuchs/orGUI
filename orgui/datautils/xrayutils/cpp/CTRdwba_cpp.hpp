@@ -20,6 +20,86 @@ struct DWBAFiniteCache {
 };
 constexpr std::size_t dwba_finite_cache_limit = 1024 * 1024;
 
+using FactorVector = std::shared_ptr<const std::vector<double>>;
+using DWBAFactors = std::vector<std::array<FactorVector, 4>>;
+
+// Each fit owns an independent LRU. Match the complete binary key even on
+// hash collisions. A copied Python context can use this table concurrently.
+class DWBAFactorCache {
+    struct KeyHash {
+        std::size_t operator()(const std::string &key) const {
+            return XXH3_64bits(key.data(), key.size());
+        }
+    };
+    struct Entry {
+        std::shared_ptr<const DWBAFactors> factors;
+        std::size_t bytes;
+        std::list<const std::string *>::iterator position;
+    };
+    std::unordered_map<std::string, Entry, KeyHash> tables;
+    std::list<const std::string *> order;
+    std::mutex mutex;
+    const std::size_t budget;
+    std::size_t bytes = 0, hits = 0, misses = 0, evictions = 0, oversized = 0;
+
+public:
+    explicit DWBAFactorCache(std::size_t capacity) : budget(capacity) {}
+
+    std::shared_ptr<const DWBAFactors> find(const std::string &key) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = tables.find(key);
+        if (it == tables.end()) {
+            ++misses;
+            return nullptr;
+        }
+        ++hits;
+        order.splice(order.end(), order, it->second.position);
+        return it->second.factors;
+    }
+
+    void store(std::string key, DWBAFactors values) {
+        // Charge vectors once per table even when opposite channels alias.
+        // Different tables can independently pin the same process-cache data.
+        std::size_t cost = key.capacity() + values.capacity() * sizeof(values[0]);
+        std::unordered_set<const std::vector<double> *> seen;
+        for (const auto &row : values)
+            for (const auto &v : row)
+                if (seen.insert(v.get()).second) cost += v->capacity() * sizeof(double);
+        std::lock_guard<std::mutex> lock(mutex);
+        if (cost > budget) {
+            ++oversized;
+            return;
+        }
+        if (tables.count(key)) return;
+        while (bytes > budget - cost) {
+            auto victim = tables.find(*order.front());
+            bytes -= victim->second.bytes;
+            order.pop_front();
+            tables.erase(victim);
+            ++evictions;
+        }
+        auto it = tables.emplace(std::move(key), Entry{
+            std::make_shared<const DWBAFactors>(std::move(values)), cost, {}
+        }).first;
+        // Pointers to unordered_map elements survive rehashing.
+        it->second.position = order.insert(order.end(), &it->first);
+        bytes += cost;
+    }
+
+    py::dict statistics() {
+        std::lock_guard<std::mutex> lock(mutex);
+        py::dict info;
+        info["hits"] = hits;
+        info["misses"] = misses;
+        info["oversized"] = oversized;
+        info["evictions"] = evictions;
+        info["entries"] = tables.size();
+        info["resident_bytes"] = bytes;
+        info["budget_bytes"] = budget;
+        return info;
+    }
+};
+
 py::array_t<complex128> unitcell_F_DWBA_bulk(
     const Array2D &Q_parallel,
     const IntArray1D &is_specular,
@@ -715,7 +795,8 @@ py::tuple unitcell_F_DWBA_records(
     const Array1D &bulk_repeat,
     DWBAFiniteCache *finite_cache = nullptr, py::ssize_t periodic_layers = 0,
     const ComplexArray1D &bloch_i = ComplexArray1D(0),
-    const ComplexArray1D &bloch_f = ComplexArray1D(0)
+    const ComplexArray1D &bloch_f = ComplexArray1D(0),
+    DWBAFactorCache *factor_cache = nullptr
 ) {
     const auto threads = resolve_ctr_threads();
     // Keep dense single-channel scans on the branch-free instantiation. The
@@ -732,7 +813,7 @@ py::tuple unitcell_F_DWBA_records(
         attenuation, basis, f_factors, finite_positions,
         finite_atom_index, finite_record_index, finite_weight, bulk_positions,
         bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat,
-        periodic_layers, bloch_i, bloch_f, threads, finite_cache);
+        periodic_layers, bloch_i, bloch_f, threads, factor_cache, finite_cache);
     }
     return unitcell_F_DWBA_records_uncached(
         Q_parallel, is_specular, reference_refractive_indices, field_i_index,
@@ -744,5 +825,6 @@ py::tuple unitcell_F_DWBA_records(
         polarization_f, reference_delta_beta, reference_area, semi_infinite,
         attenuation, basis, f_factors, finite_positions,
         finite_atom_index, finite_record_index, finite_weight, bulk_positions,
-        bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat, periodic_layers, bloch_i, bloch_f, threads);
+        bulk_atom_index, bulk_weight, bulk_repeat_coordinate, bulk_repeat,
+        periodic_layers, bloch_i, bloch_f, threads, factor_cache);
 }

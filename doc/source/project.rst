@@ -20,5 +20,5 @@ This documentation covers orGUI |release|.
 
    acceleration_backends
    ROI integration <benchmarks/roi_sum_accel>
-   CTR structure factors and DWBA <benchmarks/ctr_accel_backends>
+   Kinematic, DWBA and XRR <benchmarks/ctr>
    Electron density <benchmarks/ctr_zdensity_accel>

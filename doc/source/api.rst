@@ -21,6 +21,7 @@ Surface X-ray scattering API
    api/surfaces
    api/domains
    api/measurements
+   api/fitting
    api/resolution
    api/dwba
    api/xrr

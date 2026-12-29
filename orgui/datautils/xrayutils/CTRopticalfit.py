@@ -165,6 +165,16 @@ def _identity(profile):
     )
 
 
+def _angle_key(angles):
+    """Key float64 angles in radians, reusing a complete immutable buffer."""
+    data = angles.base
+    # A read-only view alone is insufficient: its owner may still be writable.
+    # Slices and reversed grids must also keep their own order and extent.
+    if type(data) is bytes and angles.flags.c_contiguous and len(data) == angles.nbytes:
+        return angles.shape, data
+    return angles.shape, angles.tobytes()
+
+
 def _state_key(state):
     films = tuple(
         (
@@ -396,12 +406,22 @@ class OpticalProfileModel(OpticalModifierParameters):
         # Numeric fingerprints are computed once. Keep only compact IDs when
         # distinct domain labels share the same profile and material state.
         keys = {}
+        averages = {}
         state_ids = []
         for group in snapshot.groups:
             ids = []
             for state in group.states:
                 ids.append(keys.setdefault(_state_key(state), len(keys)))
-            state_ids.append(ids)
+            # Only conditional populations enter a shared average. The frozen
+            # group grid and populations stay fixed through optical proposals.
+            signature = None
+            if group.optical_reference == "shared":
+                key = (
+                    tuple(ids), tuple(s.probability for s in group.states),
+                    group.common.periodic_layers, group.common.boundaries.tobytes(),
+                )
+                signature = averages.setdefault(key, len(averages))
+            state_ids.append((ids, signature))
         return state_ids
 
     @classmethod
@@ -750,7 +770,7 @@ class OpticalProfileModel(OpticalModifierParameters):
         shared_water = (
             self._water_attachment and self._water_attachment["share_interface"]
         )
-        for group, ids in zip(self.snapshot.groups, self._state_ids):
+        for group, (ids, signature) in zip(self.snapshot.groups, self._state_ids):
             states = []
             for state, idx in zip(group.states, ids):
                 if idx not in rendered:
@@ -788,13 +808,7 @@ class OpticalProfileModel(OpticalModifierParameters):
                     )
                 )
             states = tuple(states)
-            if group.optical_reference == "shared":
-                # Identically oriented normal profiles can occur in several
-                # outer domains. Only the conditional populations enter here.
-                signature = (
-                    tuple(ids), tuple(s.probability for s in group.states),
-                    group.common.periodic_layers, group.common.boundaries.tobytes(),
-                )
+            if signature is not None:
                 if signature not in averages:
                     # A zero-strength proposal often revisits the frozen
                     # grid. A wet contact can still change it at zero density.
@@ -819,6 +833,10 @@ class OpticalProfileModel(OpticalModifierParameters):
         self._groups = tuple(groups)
         self._amplitudes = {}
         self._stack_keys = {}
+        if len(groups) == 1 and groups[0][0].optical_reference != "state_specific":
+            # There is only one possible solver stack until the next render
+            # clears the amplitudes. No cross-stack content comparison is needed.
+            self._stack_keys[id(groups[0][1])] = 0
         self._render_key = key
         return self._groups
 
@@ -886,7 +904,7 @@ class OpticalProfileModel(OpticalModifierParameters):
         if polarization not in ("s", "p"):
             raise ValueError("polarization must be s, p or unpolarized")
         angles = np.asarray(alpha, dtype=float)
-        angle_key = angles.shape, angles.tobytes()
+        angle_key = _angle_key(angles)
         intensity = np.zeros_like(angles)
         for group, common, states in self._rendered_groups():
             if group.optical_reference != "state_specific":
@@ -897,12 +915,13 @@ class OpticalProfileModel(OpticalModifierParameters):
                 mean, square = 0j, 0.0
                 n = 1.0 - common.delta[-1] - 1j * common.beta[-1]
                 k0 = 2.0 * np.pi * self.energy_eV / (1000.0 * CTRoptics.HC_KEV_ANGSTROM)
+                phase_factor = 2j * k0 * n * np.sin(angles)
                 for state, physical in zip(states, group.states):
                     r = self._amplitude(
                         state.propagation, angles, angle_key, polarization
                     )
                     dz = state.phase_origin - common.boundaries[-1]
-                    aligned = r * np.exp(2j * k0 * n * np.sin(angles) * dz)
+                    aligned = r * np.exp(phase_factor * dz)
                     mean += physical.probability * aligned
                     square += physical.probability * abs(aligned) ** 2
                 kappa = group.incoherent_fraction

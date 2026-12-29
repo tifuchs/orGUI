@@ -1,15 +1,19 @@
 CTR resolution modeling
 =======================
 
-``CTRresolution`` supplies optional instrumental-resolution broadening for
-calculated crystal truncation rods. It does not change ``SXRDCrystal.F``.
-``CTRopt`` can opt into the same sampled broadening for calculated fit
-amplitudes.
+``CTRresolution`` models the range of L values contributing to each
+measurement at fixed H and K. The optimizer ``opt`` is a
+:class:`~orgui.datautils.xrayutils.CTRopt.CTROptimizer`. Use
+``opt.set_resolution()`` for a known instrument response or
+``opt.fit_resolution()`` to refine its widths. Both leave direct calls
+to ``SXRDCrystal.F`` unchanged. See :ref:`ctr-performance-resolution` for
+choosing a method and controlling the cost of repeated evaluations.
 
 Intensity and output convention
 -------------------------------
 
-Resolution acts on calculated intensity rather than on the complex amplitude:
+For a kinematic rod, the resolution function :math:`R_i` averages
+calculated intensity around each measured position :math:`L_i`.
 
 .. math::
 
@@ -17,15 +21,16 @@ Resolution acts on calculated intensity rather than on the complex amplitude:
    \frac{\int R_i(L-L_i)\lvert F(H_i,K_i,L)\rvert^2\,\mathrm{d}L}
         {\int R_i(L-L_i)\,\mathrm{d}L}.
 
-The returned ``CTRCollection`` follows the existing ``sfI`` convention and
-stores the effective amplitude
+The standalone amplitude helpers return a ``CTRCollection`` whose
+``sfI`` stores the effective amplitude
 
 .. math::
 
    F_{\mathrm{eff}}(L_i) = \sqrt{I_{\mathrm{res}}(L_i)}.
 
-Phase and experimental-error information cannot be retained by this operation
-and is therefore absent from the result. Input collections are never modified.
+These helpers omit phase and experimental errors from their output.
+The optimizer keeps the original measured values and uncertainties for
+the residual calculation.
 
 Resolution functions
 --------------------
@@ -117,7 +122,9 @@ and store up to two million weights, use
 
 .. code-block:: python
 
-   optimizer.set_resolution(
+   from orgui.datautils.xrayutils import CTRresolution
+
+   opt.set_resolution(
        CTRresolution.GaussianResolution(0.015),
        calculation="convolve",
        gaussian_cutoff=5.0,
@@ -174,11 +181,30 @@ scattering branch. Fixed widths are supported. Fitted widths would regenerate
 the quadrature grid on every iteration and are rejected; use
 ``fit_resolution(..., calculation="convolve")`` for fitted DWBA resolution.
 
+XRR resolution during fitting
+-----------------------------
+
+For ``CTROptimizer(..., calculation="xrr")``, both modes average specular
+reflectivity after combining the requested polarization channels.
+The ``calculation`` argument of ``opt.set_resolution()`` selects how to
+perform that average independently of the choice of XRR as the solver.
+
+Convolution uses the measured 00L grid. Sampling requires an equal-angle
+scan rule (``CTRScanGeometry("eq")``). The optimizer converts each displaced
+L value to a glancing angle in the incident medium. Near the low-L end of
+the scan, check that all quadrature nodes correspond to positive, physical
+angles. A broad Gaussian can otherwise extend past zero.
+
+When checking the :doc:`XRR approximation <surface_xray_scattering/xrr>`
+against DWBA, pass the same ``resolution`` and ``calculation`` settings to
+``profile.validate_dwba()`` and ``opt.set_resolution()``.
+
 Fitting resolution widths
 -------------------------
 
-Use :meth:`CTRopt.CTROptimizer.fit_resolution` to include the three resolution
-widths directly in an optimizer's parameter vector. They are always the first
+Use :meth:`~orgui.datautils.xrayutils.CTRopt.CTROptimizer.fit_resolution`
+to include the three resolution widths in the parameter vector.
+They are always the first
 three parameters, in ``delta_l_0``, ``delta_l_1``, ``delta_l_2`` order, and use
 r.l.u. bounds. Angle-dependent widths require cached Z-mode angle records;
 calculate them once because they depend on the fixed CTR geometry and
@@ -188,20 +214,20 @@ experimental setup, not on the fitted widths.
 
    from orgui.datautils.xrayutils import CTRopt, CTRresolution
 
-   optimizer = CTRopt.CTROptAngleCorrection(crystal, measured_ctrs)
-   optimizer.calc_resolution_angles_zmode(angle_calculator, fixedangle=0.1)
-   optimizer.fit_resolution(
+   opt = CTRopt.CTROptAngleCorrection(crystal, measured_ctrs)
+   opt.calc_resolution_angles_zmode(angle_calculator, fixedangle=0.1)  # rad
+   opt.fit_resolution(
        CTRresolution.GaussianResolution(0.015, 0.08, 0.02),
        lower_bounds=(0.0, 0.0, 0.0),
        higher_bounds=(0.1, 0.2, 0.1),
    )
-   optimizer.prepareFit()
-   parameters = optimizer.get_parameters()
+   opt.prepareFit()
+   parameters = opt.get_parameters()
 
 For ``CTROptAngleCorrection``, fit traces label these leading values as
 ``resolution_delta_l_0``, ``resolution_delta_l_1``, and
 ``resolution_delta_l_2``. Their estimated standard errors are stored in
-``optimizer.resolution_errors`` after statistics are evaluated. If the local
+``opt.resolution_errors`` after statistics are evaluated. If the local
 covariance cannot be estimated, this attribute and all other parameter-error
 attributes are cleared to ``None`` rather than retaining values from an older
 fit.
@@ -211,17 +237,16 @@ the crystal at quadrature points. Use ``calculation="convolve"`` to convolve
 calculated values on the existing L grid instead; this is typically faster for
 fits but inherits the sampling limitations of :func:`fast_convolve`. In both
 modes, resolution-broadened pre-scale arrays are private implementation state.
-The public ``optimizer.calculated_CTRs`` collection always contains the final
+The public ``opt.calculated_CTRs`` collection always contains the final
 analytically scaled predictions from the most recent successful evaluation,
 whether resolution is enabled or not. Its rods retain identifiers, coordinates,
 and measurement metadata, but do not copy experimental error bars. Inspect
-``optimizer.resolution`` to determine whether broadening is enabled.
+``opt.resolution`` to determine whether broadening is enabled.
 
-Changing a fixed resolution model or its calculation method invalidates the
-published result while keeping the prepared parameter layout. The next
-prediction or residual evaluation refreshes it automatically. Enabling fitted
-resolution widths changes the parameter layout and therefore requires another
-``prepareFit()`` call.
+Changing fixed resolution settings invalidates the published prediction.
+For XRR, call ``opt.prepareFit()`` again after changing the resolution.
+For any calculation, repeat preparation when enabling or disabling fitted
+widths because the parameter layout changes.
 
 A complete runnable comparison using the bundled CTR reference data is in
 ``examples/CTR/ctr_resolution_example.ipynb``.
