@@ -2,6 +2,8 @@
 
 import copy
 import hashlib
+import io
+import pickle
 import re
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -9,13 +11,18 @@ from functools import lru_cache
 import numpy as np
 
 from .CTRcalc import SXRDCrystal
-from .CTRdwba import _hash_record_geometry
-from .CTRfilm import Film, RoughSurface, SublatticeFilm
+from .CTRdwba import _hash_record_geometry, _record_descriptor
+from .CTRfilm import (
+    EpitaxyInterface, Film, PoissonSurface, RoughSurface, SkellamSurface,
+    SublatticeFilm,
+)
 from .CTRincoherent import SurfaceHeightDomains
 from .CTRoptics import HC_KEV_ANGSTROM, StratifiedProfile, _optical_profile
-from .CTRuc import WaterModel
-from .CTRutil import atomic_number, special_numbers
+from .CTRuc import UnitCell, WaterModel
+from .CTRutil import Parameter, atomic_number, special_numbers
+from ._CTRfit_cache import _dwba_crystal_key, _dwba_work
 from ._CTRincoherent_dwba import _flat_crystal
+from ._CTRoptical_modifiers import Layer
 from ._CTRoptical_water import FrozenWater, freeze_water
 from ._CTRwater_analytic import _AnalyticWaterReference
 
@@ -177,9 +184,114 @@ def _composition(cell, layer=None):
     return electrons, forward * scale
 
 
-def _capture(crystal, digest, water_slice_width):
+class _TerraceInputs(pickle.Pickler):
+    """Hash native material contents independently of fit setter bookkeeping."""
+
+    def reducer_override(self, obj):
+        """Ignore fit readbacks while retaining the actual basis and weights."""
+        kind = type(obj)
+        if kind is Parameter:
+            omit = "value"
+        elif kind in (UnitCell, EpitaxyInterface, Film, PoissonSurface, SkellamSurface,
+                      WaterModel, Layer):
+            omit = "_basis_parvalues"
+        else:
+            return NotImplemented
+        return kind, (), {k: v for k, v in vars(obj).items() if k != omit}
+
+
+def _terrace_token(structure):
+    # prepareFit reads the initial structure without applying a trial. The
+    # first setter fills fit readbacks even if the physical inputs match.
+    buffer = io.BytesIO()
+    _TerraceInputs(buffer, protocol=5).dump(structure)
+    return hashlib.blake2b(buffer.getbuffer(), digest_size=20).digest()
+
+
+class _TerraceCache:
+    """One dry structural generation, with bounded flat-state array storage."""
+
+    def __init__(self):
+        self.averages = {}
+        self.packings = {}
+        self.flats = {}
+        self.remaining = 32 * 1024**2
+
+    def _flat(self, crystal, previous):
+        # A rate change can add heights or change their probabilities without
+        # changing the material at a given height. Include the entire detached
+        # material, placement and orientation, never just the height index.
+        try:
+            key = (_terrace_token({k: v for k, v in vars(crystal).items()
+                                   if k != "_dwba_state"}),
+                   crystal.dwba.orientation.tobytes())
+        except (pickle.PicklingError, AttributeError, TypeError):
+            return crystal.dwba._atomic_model_snapshot()
+        if key in previous.flats:
+            model, profile = previous.flats[key]
+            records = crystal.dwba._live_records(require_native=False)
+        else:
+            # Validation can follow an ensemble evaluation in the same fit.
+            # Consume its material without duplicating this private flat cache.
+            records, model, profile = _fit_atomic_snapshot(crystal, publish=False)
+        # Only the planar arrays feed the per-film inventory. Reacquire live
+        # record ownership on every hit. No detached flat crystals survive.
+        size = (model.reference_shares.nbytes + model.layer_reference_shares.nbytes
+                + profile.values.nbytes + profile.boundaries.nbytes)
+        if size <= self.remaining:
+            self.flats[key] = model, profile
+            self.remaining -= size
+        return records, model, profile
+
+
+def _fit_atomic_snapshot(crystal, *, publish=True):
+    """Reuse detached terrace arrays and rebind records to this trial's cells."""
+    native = crystal.dwba
+    work = _dwba_work.get()
+    if (work is None or native._batch_snapshot is not None
+            or crystal._has_height_boundary()):
+        return native._atomic_model_snapshot()
+    token = _dwba_crystal_key(crystal)
+    if token is None:
+        return native._atomic_model_snapshot()
+    key = ("terrace_material", token)
+    cached = work.get(key)
+    if cached is not None:
+        model, profile = cached
+        records = native._live_records()
+        if model.descriptors == tuple(_record_descriptor(r) for r in records):
+            geometry = _hash_record_geometry(records)
+            model = replace(
+                model, geometry_fingerprint=geometry,
+                decomposition_fingerprint=model.decomposition_fingerprint + geometry,
+            )
+            result = records, model, profile
+            if native._batch_depth:
+                native._batch_snapshot = result
+            return result
+    records, model, profile = native._atomic_model_snapshot()
+    spec = profile.continuous
+    # Other continuous solvers hold a live water model and density closures.
+    # Never carry those objects or live atomic records between fit proposals.
+    if publish and (spec is None or isinstance(spec, _AnalyticWaterReference)):
+        size = (model.reference_shares.nbytes + model.layer_reference_shares.nbytes
+                + profile.values.nbytes + profile.boundaries.nbytes)
+        if spec is not None:
+            size += len(spec.fingerprint) + sum(
+                a.nbytes for a in vars(spec).values() if isinstance(a, np.ndarray)
+            )
+        work.put(key, (model, profile), size)
+    return records, model, profile
+
+
+def _capture(crystal, digest, water_slice_width, profiles, terraces=None):
     with crystal.dwba.batch():
-        records, model, profile = crystal.dwba._atomic_model_snapshot()
+        crystal.dwba._batch_profiles = profiles
+        if terraces is None:
+            records, model, profile = _fit_atomic_snapshot(crystal)
+        else:
+            current, previous = terraces
+            records, model, profile = current._flat(crystal, previous)
     analytic = profile.continuous
     digest.update(_hash_record_geometry(records, include_identity=False))
     digest.update(profile.values.tobytes())
@@ -453,7 +565,8 @@ def _surface_height(group, state, films, surfaces, captured):
     return float(profile.boundaries[occupied[-1]]) if len(occupied) else None
 
 
-def freeze_model(model, *, domain_id=None, water_slice_width=None):
+def freeze_model(model, *, domain_id=None, water_slice_width=None, terraces=None,
+                 dwba_source=None):
     """Capture immutable, substrate-to-ambient optical arrays at the source energy."""
     source = model.coherent_model if isinstance(model, SurfaceHeightDomains) else model
     if not isinstance(source, SXRDCrystal):
@@ -472,8 +585,12 @@ def freeze_model(model, *, domain_id=None, water_slice_width=None):
     digest.update(source.dwba.orientation.tobytes())
     digest.update(source.uc_bulk.refHKLTransform.tobytes())
     groups = []
+    profiles = ({} if dwba_source is None else
+                dwba_source.common_crystal.dwba._batch_profiles)
     has_water = False
-    for group in _source_groups(model, domain_id=domain_id):
+    sources_to_freeze = (_source_groups(model, domain_id=domain_id)
+                         if dwba_source is None else (dwba_source,))
+    for group in sources_to_freeze:
         digest.update(
             repr(
                 (
@@ -484,7 +601,7 @@ def freeze_model(model, *, domain_id=None, water_slice_width=None):
                 )
             ).encode()
         )
-        common = _capture(group.common_crystal, digest, water_slice_width)
+        common = _capture(group.common_crystal, digest, water_slice_width, profiles)
         if (
             group.optical_reference == "shared"
             and isinstance(model, SurfaceHeightDomains)
@@ -500,7 +617,8 @@ def freeze_model(model, *, domain_id=None, water_slice_width=None):
             data = (
                 common
                 if state.crystal is group.common_crystal
-                else _capture(state.crystal, digest, water_slice_width)
+                else _capture(state.crystal, digest, water_slice_width, profiles,
+                              terraces)
             )
             profile = data[2]
             has_water |= any(isinstance(r.cell, WaterModel) for r in data[0])
@@ -534,6 +652,19 @@ def freeze_model(model, *, domain_id=None, water_slice_width=None):
                     water,
                     data[4],
                 )
+            )
+        if terraces is not None and group.height_plan is not None and not has_water:
+            # The dry finite-boundary DWBA reference uses the same average
+            # and the same individual terraces. Keep only the average records
+            # and signed shares, never a crystal per terrace.
+            from ._CTRincoherent_dwba import _regrid_model
+            from .CTRopticalfit import _average_terraces
+
+            grid = _average_terraces(common[4], [
+                (s.probability, s.native_profile) for s in states
+            ])
+            terraces[0].averages[group.domain_id] = (
+                common[0], _regrid_model(common[1], common[4], grid.z), grid
             )
         groups.append(
             OpticalGroup(

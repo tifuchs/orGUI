@@ -2,7 +2,8 @@
 
 Lengths are Angstrom, angles radians, hkl reference-cell r.l.u. All mixing
 uses dimensionless reflection amplitudes in one ambient phase gauge. Terrace
-caches last only for one explicit batch or standalone request.
+crystals last only for one explicit batch or standalone request. A fitting
+scope can retain immutable material arrays across batches.
 """
 
 import copy
@@ -15,6 +16,7 @@ import numpy as np
 
 from .CTRdistributions import PoissonProfile
 from ._CTRdomains import DomainEvent
+from ._CTRfit_cache import _dwba_work
 from .CTRdwba import (
     _amplitude_prefactor, _flux_factor, DWBAState, _PreparedGeometry, _hash_arrays,
     _readonly_result,
@@ -286,8 +288,9 @@ class SurfaceHeightDWBA:
     """DWBA evaluation facade returned by SurfaceHeightDomains.dwba.
 
     Geometry, orientation, and field-cache controls belong to the wrapped
-    crystal's ``dwba`` state. Terrace snapshots live only inside ``batch``;
-    individual evaluations automatically open and close their own batch.
+    crystal's ``dwba`` state. Live terrace records belong to one ``batch``.
+    Individual evaluations automatically open and close their own batch.
+    A ``ctr_fitting`` scope may retain matching immutable material arrays.
     Each evaluation accepts ``domain_id`` to condition the crystal mixture and
     ``cache_domains=False`` to evaluate fully rebuilt orientation/height stacks.
     """
@@ -318,12 +321,19 @@ class SurfaceHeightDWBA:
             self._profile_view = CrystalOpticalProfile(crystal, source=self._model)
         return self._profile_view
 
+    def _pin_material(self, native):
+        """Bind cached optical arrays to private, batch-local atomic records."""
+        if not self._complete and _dwba_work.get() is not None:
+            from ._CTRoptical_snapshot import _fit_atomic_snapshot
+
+            _fit_atomic_snapshot(native._crystal)
+
     @contextmanager
     def batch(self):
         """Reuse terraces, packing and fields across channels and rods.
 
         The model must not be mutated inside this scope. Nested scopes share
-        the outer snapshot. All terrace data is released at exit, including
+        the outer snapshot. Private crystals are released at exit, including
         after exceptions; the next batch reads current fitted parameters.
         """
         if self._scope is not None:
@@ -361,23 +371,32 @@ class SurfaceHeightDWBA:
         if crystal._uses_optical_profile():
             from ._CTRoptical_snapshot import _source_groups
 
-            optical = self.profile.freeze()
             (source,) = _source_groups(self._model)
-            ((group, common, rendered),) = optical._rendered_groups()
-            if group.optical_reference == "shared":
-                common = _shared_grid(
-                    common, np.concatenate([s.propagation.boundaries for s in rendered])
-                )
             average = source.common_crystal.dwba
-            # The conditional atomistic crystals here are private to this batch.
-            # Their optical inputs come from the parent's film identifiers, so
-            # an etched-through state can have an empty surviving film.
-            average._profile_selection = optical, group, common, ()
-            self._scope = {"optical": (optical, group, common, rendered, source)}
             try:
                 with ExitStack() as stack:
+                    # Keep the native snapshots built by the optical inventory
+                    # alive for scattering. Both paths use the same detached
+                    # material, including the parent of attached water.
                     stack.enter_context(average.batch())
                     self._attach_optics(average)
+                    for original in source.states:
+                        child = original.crystal.dwba
+                        stack.enter_context(child.batch())
+                    # Preserve independent inventory and scattering builds for
+                    # the explicit cache_domains=False reference calculation.
+                    optical = self.profile._freeze(
+                        self._model, None, None,
+                        dwba_source=None if self._complete else source,
+                    )
+                    ((group, common, rendered),) = optical._rendered_groups()
+                    if group.optical_reference == "shared":
+                        common = _shared_grid(common, np.concatenate(
+                            [s.propagation.boundaries for s in rendered]))
+                    average._profile_selection = optical, group, common, ()
+                    self._scope = {
+                        "optical": (optical, group, common, rendered, source)
+                    }
                     for original, state, edited in zip(
                         source.states, group.states, rendered, strict=True
                     ):
@@ -391,7 +410,6 @@ class SurfaceHeightDWBA:
                             else edited.propagation
                         )
                         child._profile_selection = optical, local, grid, (edited,)
-                        stack.enter_context(child.batch())
                         child._reference_cache = average._reference_cache
                         child._field_cache = average._field_cache
                         child._batch_field_blocks = average._batch_field_blocks
@@ -483,6 +501,7 @@ class SurfaceHeightDWBA:
                 # DWBAState. Release large field tables at scope exit rather
                 # than waiting for cyclic GC during later fit proposals.
                 self._scope["stack"].callback(state.clear_cache)
+                self._pin_material(state)
                 _, atomic, profile = state._atomic_model_snapshot()
                 states.append((state, atomic, profile))
             self._scope["states"] = states
@@ -586,7 +605,11 @@ class SurfaceHeightDWBA:
             fresh = SurfaceHeightDWBA(model)
             fresh._complete = True
             kwargs["cache"] = False
-            return fresh._evaluate(method, args, kwargs)
+            token = _dwba_work.set(None)
+            try:
+                return fresh._evaluate(method, args, kwargs)
+            finally:
+                _dwba_work.reset(token)
         single = self._scope is None
         with self.batch():
             selection = kwargs.pop("domain_id", None)
@@ -634,6 +657,7 @@ class SurfaceHeightDWBA:
     def _evaluate_domains(self, method, args, kwargs, selection):
         """Reduce the conditional terrace endpoints over crystal orientations."""
         scope = self._scope
+        fit_endpoints = kwargs.pop("_fit_endpoints", None)
         first = None
         totals = {}
         # Only the current ray block and polarization may consume these values.
@@ -668,6 +692,10 @@ class SurfaceHeightDWBA:
                 _check_domain_geometry(first, result)
             # The selected orientation already combined heights on its own
             # common phase plane. Populations now weight conditional intensities.
+            if fit_endpoints is not None:
+                # Preserve this summation order when remixing a fitted fraction.
+                fit_endpoints.append((probability, result.coherent_intensity,
+                                      result.incoherent_intensity))
             endpoints = (
                 "field_intensity", "coherent_intensity", "incoherent_intensity")
             for name in endpoints:
@@ -878,6 +906,7 @@ class SurfaceHeightDWBA:
                 stack.callback(average.clear_cache)
                 stack.enter_context(average.batch())
                 self._attach_optics(average)
+                self._pin_material(average)
                 for index, probability in zip(indices, probabilities):
                     if not probability:
                         continue
@@ -896,6 +925,7 @@ class SurfaceHeightDWBA:
                     else:
                         state._batch_profiles = average._batch_profiles
                         self._attach_optics(state)
+                        self._pin_material(state)
                 yield self
         finally:
             self._scope = None

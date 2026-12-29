@@ -35,6 +35,7 @@ import os
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -45,11 +46,13 @@ from scipy import stats
 from .. import util
 
 from .CTRcalc import SXRDCrystal
-from .CTRincoherent import IncoherentModel
+from .CTRincoherent import IncoherentModel, PoissonHeightDomains, SurfaceHeightDomains
 from .CTRopticalfit import OpticalProfileModel, _angle_key
 from .CTRutil import _file_sha256, _portable_path
 from ._CTRdomains import _json_default
-from ._CTRfit_cache import _kinematic_rod_batch
+from ._CTRfit_cache import (
+    _dwba_crystal_key, _dwba_work, _fingerprint, _kinematic_rod_batch,
+)
 from . import CTRplotutil, CTRresolution
 
 @dataclass(frozen=True)
@@ -1304,7 +1307,77 @@ class CTROptimizer:
                 "measured geometry or scattering branch"
             )
 
-    def _dwba_intensity_and_prefactor(self, ctr, angles):
+    def _dwba_channel(self, observable, *angles, **options):
+        result = self.model.dwba.evaluate_from_vlieg(*angles, **options)
+        return getattr(result, observable), result.amplitude_prefactor
+
+    @contextmanager
+    def _dwba_channels(self):
+        """Share dimensionless terrace endpoints before flux and data reduction."""
+        state = self.model.dwba
+        cache = _dwba_work.get()
+        structure = None
+        if cache is not None and type(self.model) in (
+            SurfaceHeightDomains, PoissonHeightDomains
+        ):
+            structure = _dwba_crystal_key(self.xtal)
+        if structure is None:
+            with state.batch():
+                yield self._dwba_channel
+            return
+
+        model = self.model
+        fraction = model._validated_fraction()
+        base = ("height_endpoints", structure, model.surface, model.exact_layer_count,
+                model.optical_reference)
+        domains = self.xtal._has_inc_domains()
+        active = False
+
+        def _channel(observable, *angles, **options):
+            nonlocal active
+            # Use actual measured/generated Vlieg rays (radians), including
+            # displaced resolution nodes, polarization and bulk attenuation.
+            key = (*base, _fingerprint(*angles), tuple(options.items()))
+            cached = cache.get(key)
+            if cached is not None:
+                endpoints, flux, prefactor = cached
+                intensity = 0.
+                for probability, coherent, incoherent in endpoints:
+                    intensity += probability * (
+                        (1 - fraction) * coherent + fraction * incoherent
+                    )
+                if observable == "reflectivity":
+                    intensity *= flux
+                return intensity, prefactor
+
+            # A pure fraction step can serve every rod without constructing
+            # the conditional crystals or freezing an optical stack.
+            if not active:
+                stack.enter_context(state.batch())
+                active = True
+            endpoints = []
+            if domains:
+                options["_fit_endpoints"] = endpoints
+            result = state.evaluate_from_vlieg(*angles, **options)
+            if not domains:
+                endpoints.append((1., result.coherent_intensity,
+                                  result.incoherent_intensity))
+            # At zero fraction the shared-field shortcut may omit the
+            # incoherent endpoint entirely. Never infer it from the mixture.
+            if endpoints and all(inc is not None for _, _, inc in endpoints):
+                flux = np.asarray(result.flux_factor)
+                flux.setflags(write=False)
+                prefactor = np.asarray(result.amplitude_prefactor)
+                prefactor.setflags(write=False)
+                size = flux.nbytes + prefactor.nbytes
+                size += sum(c.nbytes + i.nbytes for _, c, i in endpoints)
+                cache.put(key, (tuple(endpoints), flux, prefactor), size)
+            return getattr(result, observable), result.amplitude_prefactor
+
+        with ExitStack() as stack:
+            yield _channel
+
+    def _dwba_intensity_and_prefactor(self, ctr, angles, evaluate):
         """Evaluate requested polarization pairs and return intensity and c.
 
         Reflectivity data get the flux reflectivity R (``reflectivity``,
@@ -1313,7 +1386,6 @@ class CTROptimizer:
         ``|F|`` through the amplitude prefactor c.
         """
         reduction = ctr.reduction.polarization
-        state = self.model.dwba
         observable = (
             "reflectivity"
             if ctr.reduction.quantity == "reflectivity"
@@ -1325,7 +1397,8 @@ class CTROptimizer:
             reduction.s_fraction, reduction.outgoing
         )
         for polarization_i, polarization_f, weight in pairs:
-            result = state.evaluate_from_vlieg(
+            values, channel_prefactor = evaluate(
+                observable,
                 *(angles[name] for name in _DWBA_ANGLE_NAMES),
                 angles_in_ambient=getattr(ctr, "angles", None) is None,
                 polarization_i=polarization_i,
@@ -1333,12 +1406,12 @@ class CTROptimizer:
                 bulk_mode="semi_infinite",
                 bulk_attenuation=self._dwba_bulk_attenuation,
             )
-            contribution = weight * np.asarray(getattr(result, observable))
+            contribution = weight * np.asarray(values)
             intensity = (
                 contribution if intensity is None else intensity + contribution
             )
             if prefactor is None:
-                prefactor = np.asarray(result.amplitude_prefactor)
+                prefactor = np.asarray(channel_prefactor)
         intensity = np.asarray(intensity, dtype=np.float64)
         if not np.all(np.isfinite(intensity)) or np.any(intensity < 0.0):
             raise ValueError(
@@ -1346,18 +1419,20 @@ class CTROptimizer:
             )
         return intensity, prefactor
 
-    def _dwba_prediction(self, ctr):
+    def _dwba_prediction(self, ctr, evaluate=None):
         """Return one live DWBA prediction in the CTR's stored quantity."""
+        if evaluate is None:
+            evaluate = self._dwba_channel
         central_angles = self._dwba_central_angles(ctr)
         self._validate_dwba_central_coordinates(ctr, central_angles)
         if self.resolution is None:
             intensity, prefactor = self._dwba_intensity_and_prefactor(
-                ctr, central_angles
+                ctr, central_angles, evaluate
             )
             broadened = intensity
         elif self.resolution_calculation == "convolve":
             intensity, prefactor = self._dwba_intensity_and_prefactor(
-                ctr, central_angles
+                ctr, central_angles, evaluate
             )
             broadened = self._convolve_measured(ctr, intensity, central_angles)
         else:
@@ -1366,7 +1441,9 @@ class CTROptimizer:
 
             def intensity_at(h, k, l):  # noqa: E741
                 angles = self._dwba_generated_angles(ctr, h, k, l)
-                values, prefactors = self._dwba_intensity_and_prefactor(ctr, angles)
+                values, prefactors = self._dwba_intensity_and_prefactor(
+                    ctr, angles, evaluate
+                )
                 points = ctr.l.size
                 order = values.size // points
                 sampled_prefactor["central"] = np.asarray(prefactors).reshape(
@@ -1516,10 +1593,9 @@ class CTROptimizer:
         if self._optical_fit:
             predictions = self._optical_predictions(optical_channel)
         elif self._dwba_enabled:
-            with self.model.dwba.batch():
+            with self._dwba_channels() as evaluate:
                 predictions = [
-                    self._calculated_value(ctr, index)
-                    for index, ctr in enumerate(self.CTRs)
+                    self._dwba_prediction(ctr, evaluate) for ctr in self.CTRs
                 ]
         else:
             with _kinematic_rod_batch(self.model):

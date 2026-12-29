@@ -46,14 +46,14 @@ Caching and batching during a fit
 
 **DWBA batching is automatic.** ``opt.prepareFit()`` computes an initial
 prediction. Each subsequent ``opt.weighted_residues(x)`` or
-``opt.flat_prediction(x)`` applies ``x``, opens a fresh batch on
-``opt.model``, evaluates all rods and requested polarization channels,
-then closes the batch. Even two calls with the same ``x`` have separate
-batches. Never wrap the minimizer in ``opt.model.dwba.batch()``. The
+``opt.flat_prediction(x)`` applies ``x`` and opens a fresh batch when it
+needs new scattering calculations. Rods and polarization channels share
+that batch. A height mixture can reuse all its intensities without
+opening a batch. Never wrap the minimizer in ``opt.model.dwba.batch()``. The
 snapshot would survive into the next trial.
 
 **What stays in memory?** Leaving ``ctr_fitting()`` releases its amplitude
-cache and DWBA tables. Prepared kinematic tables remain available while
+cache, DWBA tables and shared DWBA work. Prepared kinematic tables remain available while
 your code holds them. The optimizer keeps grids and convolution weights
 for later predictions. The separate process-wide form-factor cache stays
 warm across fits. Check ``CTRuc.form_factor_cache_stats()["resident_bytes"]``
@@ -70,7 +70,7 @@ Choosing cache sizes and checking misses
 
 .. rubric:: Default cache limits
 
-Start with ``with ctr_fitting():``. You can omit all three cache arguments.
+Start with ``with ctr_fitting():``. You can omit all cache arguments.
 Each cache grows on demand up to its limit.
 
 .. list-table::
@@ -85,11 +85,14 @@ Each cache grows on demand up to its limit.
    * - DWBA complex form factors
      - ``dwba_cache_bytes``
      - 32 MiB per fit with native support
+   * - DWBA domain material and intermediate results
+     - ``dwba_work_bytes``
+     - 64 MiB per fit
    * - DWBA electric fields
      - ``dwba_field_cache_capacity``
      - Inherits the crystal's limit, initially 16,384 entries
 
-The two DWBA arguments default to ``None``. For form factors this selects
+The form-factor and field arguments default to ``None``. For form factors this selects
 the 32 MiB budget when the native extension supports it and disables the
 table otherwise. For fields it preserves the current limit, including
 any override from an enclosing fit.
@@ -98,7 +101,8 @@ any override from an enclosing fit.
 
 Use the measurements below if you want to set smaller limits, for example
 when running several fits at once. These suggestions apply only to the
-two byte budgets. The electric-field cache has a separate entry limit.
+kinematic amplitude and DWBA form-factor budgets. The shared work cache
+and electric-field cache have separate limits.
 
 The table gives **resident size after preparation → suggested budget**
 for two rods. Reflections count both rods together. Atoms count all film
@@ -182,7 +186,7 @@ with ``ctr_fitting(**limits)`` using the counts for your model.
        warm = ctr_fitting_info()
        opt.flat_prediction(opt.get_parameters())
        report = ctr_fitting_info(since=warm)
-       for name in ("kinematic", "dwba", "dwba_fields"):
+       for name in ("kinematic", "dwba", "dwba_fields", "dwba_work"):
            cache = report[name]
            if cache and cache["hits"] + cache["misses"]:
                if name == "dwba_fields":
@@ -234,6 +238,26 @@ Within a trial, the optimizer shares the batch even when
 displaced angles while the scan geometry and grid match. Measured angles
 still undergo validation.
 
+For an ``SXRDCrystal`` with incoherent domains, the rod loop shares each
+populated domain. With a dry finite film and fitted optical
+layers, DWBA also reuses the averaged atomic records and packed atoms while
+the structural inputs match. A cap-only change renders new optical stacks.
+A change in the height distribution recomputes the weighted average and
+can reuse unchanged terrace profiles. Up to 32 MiB of flat terrace arrays
+are retained for the last structure, independently of the form-factor budget.
+
+Within ``ctr_fitting()``, matching trials can reuse detached finite-film
+domains, terrace arrays and water anchor placements. When only the
+incoherent height fraction changes, the optimizer can mix the stored
+coherent and incoherent intensities again for each domain and polarization.
+It still applies resolution, measurement reduction and scale fitting.
+If either intensity is missing, the optimizer computes the scattering.
+
+Check ``ctr_fitting_info()["dwba_work"]`` for hits, misses and evictions.
+The byte count estimates stored payloads and excludes active scratch
+and Python object overhead. Use ``dwba_work_bytes=0`` to disable this
+cross-trial reuse. Each nested fit has an independent budget.
+
 The crystal's DWBA state caches geometry, optical references and prepared
 scans (up to 32 entries each). The layered solver stores one electric field
 per distinct glancing angle, polarization and optical reference. Incident
@@ -248,7 +272,9 @@ Read ``ctr_fitting_info()["dwba_fields"]`` for field lookups across the fit.
 A prepared scan can bypass those lookups entirely. The entry count sums
 live caches, so multiple crystals can exceed the displayed per-cache limit
 in total. Inspect ``opt.xtal.dwba.cache_info()`` for the optimizer's crystal
-alone. Private terrace caches are released at batch exit.
+alone. The crystal retains matching fields for its incoherent domains.
+Private terrace caches of a ``SurfaceHeightDomains`` ensemble are released
+at batch exit.
 
 In the :doc:`single-rod benchmark </benchmarks/dwba_evaluation>`, 1,025
 entries held all the fields for 1,024 points. Increasing the limit beyond

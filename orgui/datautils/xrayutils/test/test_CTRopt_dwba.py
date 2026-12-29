@@ -334,6 +334,122 @@ def test_one_outer_batch_reuses_the_atomic_snapshot_across_rods():
     assert after["packing_builds"] - before["packing_builds"] == 1
 
 
+def _terrace_fit():
+    from ._finite_optical_models import _domain_stack
+
+    crystal = _domain_stack(.04)
+    rods = CTRplotutil.CTRCollection([
+        _ctr(crystal, records=False),
+        _ctr(crystal, quantity="structure_factor", records=False),
+        _ctr(crystal, hk=(1, 0), quantity="structure_factor", records=False),
+    ])
+    opt = CTRopt.CTROptimizer(crystal, rods, scale_policy={"R": "scaled"})
+    opt.set_dwba()
+    return opt
+
+
+def test_terrace_fit_shares_captures_packings_and_fields():
+    """Every domain captures one average and each populated terrace once."""
+    from .. import _CTRoptical_snapshot, ctr_fitting, ctr_fitting_info
+
+    opt = _terrace_fit()
+    state = opt.xtal.dwba
+    state.set_field_cache_capacity(1)
+    capture = _CTRoptical_snapshot._capture
+    with ctr_fitting(2, dwba_field_cache_capacity=1000):
+        with mock.patch.object(
+            _CTRoptical_snapshot, "_capture", wraps=capture
+        ) as calls:
+            opt.prepareFit()
+        groups = state.profile._cached.snapshot.groups
+        assert len(groups) == 2
+        assert calls.call_count == sum(1 + len(g.states) for g in groups)
+        assert len(state.profile._terraces.packings) == len(groups)
+        assert all(len(p) == 1 for p in state.profile._terraces.packings.values())
+        initial = ctr_fitting_info()["dwba_fields"]
+        assert initial["entries"] > 1
+        p = opt.get_parameters()
+        with mock.patch.object(state, "prepare_from_vlieg",
+                               side_effect=AssertionError("warm scan rebuilt")):
+            baseline = opt.weighted_residues(p)
+        assert ctr_fitting_info()["dwba_fields"]["misses"] == initial["misses"]
+        with mock.patch.object(_CTRoptical_snapshot, "_capture",
+                               side_effect=AssertionError("cap rebuilt material")):
+            edited = opt.weighted_residues(p + [0., 0., 0., .2])
+        assert not np.allclose(baseline, edited)
+        assert ctr_fitting_info()["dwba_fields"]["misses"] > initial["misses"]
+        assert state.cache_info()["field_size"] == initial["entries"]
+        assert state.cache_info()["prepared_size"] == 2
+        with pytest.raises(ValueError):
+            opt.weighted_residues(p + [.1, 0., 0., -11.])
+        np.testing.assert_array_equal(opt.weighted_residues(p), baseline)
+    assert state.cache_info()["field_size"] == 1
+    state.clear_cache()
+    assert not state.profile._terraces.flats
+    assert not state.profile._terraces.packings
+
+
+def test_terrace_rate_reuses_unchanged_material(monkeypatch):
+    """Rebuild the two averages and only newly populated flat heights."""
+    from .. import CTRdwba
+
+    opt = _terrace_fit()
+    opt.prepareFit()
+    state = opt.xtal.dwba
+    previous = set(state.profile._terraces.flats)
+    builds = []
+    snapshot = CTRdwba.DWBAState._atomic_model_snapshot
+
+    def _track(owner, **kwargs):
+        if owner._batch_snapshot is None:
+            builds.append(owner)
+        return snapshot(owner, **kwargs)
+
+    monkeypatch.setattr(CTRdwba.DWBAState, "_atomic_model_snapshot", _track)
+    opt.weighted_residues(opt.get_parameters() + [0., 0., .8, 0.])
+    current = set(state.profile._terraces.flats)
+    assert current & previous and current - previous
+    assert len(builds) == 2 + len(current - previous)
+
+
+def test_terrace_fit_trials_agree_with_rebuilt_domains():
+    """Check mixed F/R residuals through support, lattice and density changes."""
+    opt = _terrace_fit()
+    state = opt.xtal.dwba
+    opt.prepareFit()
+    p = opt.get_parameters()
+    direct = state.evaluate_from_vlieg
+    for step in (np.zeros(4), [0., 0., 0., .2], [0., 0., .8, 0.],
+                 [.02, 0., 0., 0.], [0., -.1, 0., 0.], np.zeros(4)):
+        actual = opt.weighted_residues(p + step)
+        with mock.patch.object(state, "evaluate_from_vlieg",
+                               side_effect=lambda *a, **kw: direct(
+                                   *a, cache_domains=False, **kw)):
+            expected = opt.weighted_residues(p + step)
+        np.testing.assert_allclose(actual, expected, rtol=2e-10, atol=1e-10)
+
+
+def test_terrace_batch_exception_and_in_place_edit():
+    """A failed scope drops all children. A later live edit must be visible."""
+    opt = _terrace_fit()
+    state = opt.xtal.dwba
+    rod = opt.CTRs[0]
+    angles = _generated_angles(opt.xtal, rod)
+    args = tuple(angles[name] for name in angles.dtype.names)
+    with pytest.raises(RuntimeError, match="abort"), state.batch(), state.batch():
+        original = state.evaluate_from_vlieg(*args).reflectivity
+        children = [child for child, _, _ in state._batch_domains.values()]
+        raise RuntimeError("abort")
+    assert len(children) == 2 and not state._batch_domains
+    assert all(not c._batch_depth and c._batch_snapshot is None for c in children)
+    opt.xtal.uc_bulk.basis[0, 6] *= .8
+    with state.batch():
+        edited = state.evaluate_from_vlieg(*args).reflectivity
+    expected = state.evaluate_from_vlieg(*args, cache_domains=False).reflectivity
+    assert np.any(original != edited)
+    np.testing.assert_allclose(edited, expected, rtol=2e-10, atol=1e-18)
+
+
 def test_measured_grid_resolution_convolves_field_intensity_before_reduction():
     """Measured-grid convolution operates directly on field intensity."""
     crystal = _crystal()

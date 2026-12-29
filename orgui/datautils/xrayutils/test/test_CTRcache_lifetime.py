@@ -8,11 +8,11 @@ import numpy as np
 import pytest
 
 from .. import CTRuc, ctr_fitting, ctr_fitting_info, estimate_ctr_cache_bytes
-from .._CTRfit_cache import _dwba_factors, _fit_cache
+from .._CTRfit_cache import _dwba_factors, _dwba_work, _fit_cache
 from ..CTRopt import CTROptimizer
 from ..CTRplotutil import CTRCollection
 from ..CTRresolution import GaussianResolution
-from .test_CTRopt_dwba import _crystal, _ctr
+from .test_CTRopt_dwba import _crystal, _ctr, _generated_angles, _terrace_fit
 from .test_CTRopt_dwba_angles import _optimizer as _dwba_optimizer
 from .test_CTRoptical_fit_performance import _orientation_domains
 
@@ -50,6 +50,85 @@ def test_automatic_dwba_budget_and_fallback(monkeypatch):
     with pytest.raises(RuntimeError, match="native CTR extension"):
         with ctr_fitting(dwba_cache_bytes=1):
             pass
+
+
+def test_domain_material_reuse_is_fit_local_and_content_checked():
+    """Keep the same two detached poses across trials and release them at exit."""
+    opt = _terrace_fit()
+    state = opt.xtal.dwba
+    angles = _generated_angles(opt.xtal, opt.CTRs[0])
+    args = tuple(angles[name] for name in angles.dtype.names)
+
+    def _trial():
+        with state.batch():
+            result = state.evaluate_from_vlieg(*args).reflectivity
+            poses = [ref(c._crystal) for c, _, _ in state._batch_domains.values()]
+        assert not state._batch_domains
+        return result, poses
+
+    assert ctr_fitting_info()["dwba_work"] is None
+    with ctr_fitting():
+        start, saved = _trial()
+        assert len(saved) == 2 and all(r() is not None for r in saved)
+        cold = ctr_fitting_info()
+        again, reused = _trial()
+        np.testing.assert_array_equal(again, start)
+        assert all(r() is s() for r, s in zip(reused, saved, strict=True))
+        warm = ctr_fitting_info(since=cold)
+        assert warm["dwba_work"]["hits"] >= cold["dwba_work"]["hits"] + 2
+        with ctr_fitting(dwba_work_bytes=0):
+            assert ctr_fitting_info()["dwba_work"] is None
+            np.testing.assert_array_equal(_trial()[0], start)
+        assert ctr_fitting_info(since=cold)["dwba_work"] == warm["dwba_work"]
+        opt.xtal.uc_bulk.basis[0, 6] *= .8
+        edited, new = _trial()
+        assert all(r() is not s() for r, s in zip(new, saved, strict=True))
+        expected = state.evaluate_from_vlieg(*args, cache_domains=False).reflectivity
+        assert np.any(start != edited)
+        np.testing.assert_allclose(edited, expected, rtol=2e-10, atol=1e-18)
+    gc.collect()
+    assert all(r() is None for r in saved + new)
+
+
+def test_work_cache_budget_and_exception_isolation():
+    """An evicted or borrowed item must no longer count against the budget."""
+    with pytest.raises(ValueError, match="dwba_work_bytes"):
+        with ctr_fitting(dwba_work_bytes=-1):
+            pass
+    with ctr_fitting(dwba_work_bytes=1024):
+        work = _dwba_work.get()
+        work.put("a", 1, 600)
+        work.put("b", 2, 600)
+        work.put("c", 3, 1100)
+        stats = ctr_fitting_info()["dwba_work"]
+        assert stats["capacity_limited"]
+        assert stats["evictions"] == stats["oversized"] == 1
+        assert stats["resident_bytes"] == 600 and work.get("a") is None
+        with pytest.raises(RuntimeError, match="abort"), ctr_fitting():
+            assert _dwba_work.get().get("b") is None
+            raise RuntimeError("abort")
+        assert work is _dwba_work.get()
+        assert work.get("b", take=True) == 2
+        assert work.get("b") is None
+        assert ctr_fitting_info()["dwba_work"]["resident_bytes"] == 0
+
+
+def test_abort_discards_borrowed_domain_material():
+    """A failed evaluation must not publish the private crystals it borrowed."""
+    opt = _terrace_fit()
+    state = opt.xtal.dwba
+    with ctr_fitting():
+        opt.prepareFit()
+        work = _dwba_work.get()
+        assert sum(k[0] == "domain" for k in work.entries) == 2
+        with pytest.raises(RuntimeError, match="abort"), state.batch():
+            state._domain_optics()
+            for selection, _ in opt.xtal._domain_plan().select(None):
+                state._batch_domain(selection)
+            assert not any(k[0] == "domain" for k in work.entries)
+            raise RuntimeError("abort")
+        assert not state._batch_domains
+        assert not any(k[0] == "domain" for k in work.entries)
 
 
 def test_cache_flags_separate_new_grids_and_insufficient_budgets():

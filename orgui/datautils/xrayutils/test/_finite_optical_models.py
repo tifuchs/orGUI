@@ -38,6 +38,31 @@ def _stack(profile, width, termination, wet=False):
     return crystal
 
 
+def _domain_stack(mean):
+    """Dry finite film, two lateral poses and a fitted Maxwell cap."""
+    crystal = _stack(PoissonProfile(mean), 38, "primitive")
+    crystal.apply_stacking()
+    placements = [np.column_stack((np.eye(3), [x, 0., 0.])) for x in (0., .17)]
+    crystal.set_component_inc_domains(
+        ["film", "surface"], placements, [.65, .35], names=["a", "b"]
+    )
+    crystal.addFitParameter({
+        "film": {"cell": "unitcell", "lattice": "c"},
+        "surface": {"cell": "terminations", "lattice": "c"},
+    }, (5., 7.), name="film_c")
+    crystal.uc_bulk.addFitParameter(([0], "occ"), (0.5, 1.), name="occupancy")
+    crystal["surface"].addFitParameter("W", (0., 50.), name="growth")
+    # Initialize the fitted termination views before taking a reference.
+    crystal.setParameters(crystal.getInitialParameters())
+    cap = crystal.dwba.profile.add_layer(
+        "cap", anchor=("film", "top"), material="film", interface="maxwell",
+        interface_width=1.1, offset=2., roughness=.5, thickness=10.,
+        electron_density=.1,
+    )
+    cap.addFitParameter("thickness", (0., 40.))
+    return crystal
+
+
 def height_model(policy):
     crystal = _stack(PoissonProfile(0, offset=0.35), 40, "primitive")
     crystal.dwba.set_ctr_geometry(alpha_i=0.003)

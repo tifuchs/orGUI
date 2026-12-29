@@ -6,6 +6,7 @@ import numpy as np
 
 from .CTRfilm import RoughSurface, SublatticeFilm
 from .CTRuc import WaterModel
+from ._CTRfit_cache import _dwba_crystal_key, _dwba_work
 from ._CTRoptical_stack import _links, _stack_groups
 
 
@@ -36,7 +37,8 @@ def _anchor_rows(crystal, attachment):
                     if state.state_id is not None and not rows:
                         # The selected film is exhausted on this terrace.
                         rows = [(state.surface_z, 1.0)]
-                    yield state.state_id, group.probability * state.probability, rows
+                    weight = group.probability * state.probability
+                    yield state.state_id, weight, tuple(rows)
 
 
 def _placements(crystal, attachment, water, state_index):
@@ -47,7 +49,17 @@ def _placements(crystal, attachment, water, state_index):
     if key is not None and cached is not None and key == cached[0]:
         states = cached[1]
     else:
-        states = tuple(_anchor_rows(crystal, attachment))
+        # Detached copies of the same conditional parent resolve identical
+        # absolute anchors. Cache them before selecting or normalizing a height.
+        work = _dwba_work.get()
+        token = _dwba_crystal_key(crystal) if work is not None else None
+        shared = ("water_anchors", token)
+        states = work.get(shared) if token is not None else None
+        if states is None:
+            states = tuple(_anchor_rows(crystal, attachment))
+            if token is not None:
+                size = sum(128 + 128 * len(row) for _, _, row in states)
+                work.put(shared, states, size)
         profile._water_placements = key, states
     rows = []
     for index, probability, anchors in states:

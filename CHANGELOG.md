@@ -11,10 +11,16 @@ Other user-visible changes:
   `dwba_cache_bytes` budget for complex form factors, a temporary
   `dwba_field_cache_capacity` in entries and an optional `slab_skip_rtol`
   for DWBA and XRR. Native DWBA tables grow on demand up to 32 MiB per fit.
-  Use `estimate_ctr_cache_bytes()` to size the two byte budgets
+  Use `estimate_ctr_cache_bytes()` to size the amplitude and form-factor budgets
   and `ctr_fitting_info(since=...)` to check misses and capacity limits.
   Fits also reuse compatible DWBA angle
   grids, XRR stacks and measured resolution weights across matching scans.
+  Multi-rod DWBA fits share domain preparation across rods and reuse
+  unchanged dry terrace profiles and packed atoms across parameter trials.
+  A separate `dwba_work_bytes` budget (64 MiB by default) enables fit-local
+  reuse of domain material, water placements and height intensities.
+  Changing only the incoherent fraction can reuse both intensity endpoints.
+  Check `ctr_fitting_info()["dwba_work"]` for cache activity.
 
 - XRR and DWBA now average complete terrace profiles for shared fields
   even without added material. This removes a density spike at Maxwell

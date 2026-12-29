@@ -10,10 +10,11 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from . import CTRoptics
+from ._CTRfit_cache import _dwba_crystal_key, _dwba_work
 from ._CTRoptical_contacts import _analytical_profile, _contacts
 from ._CTRoptical_liquid import LiquidDisplacement, attached_water_growth
 from ._CTRoptical_modifiers import FilmGain, Layer, OpticalModifierParameters
-from ._CTRoptical_snapshot import freeze_model
+from ._CTRoptical_snapshot import _TerraceCache, _terrace_token, freeze_model
 from ._CTRoptical_stack import _stack_groups
 from ._CTRslabs import _slab_rtol, _width, get_default_slab_size, slab_skipping
 
@@ -952,6 +953,7 @@ class CrystalOpticalProfile(OpticalModifierParameters):
         self._source = crystal if source is None else source
         self._cached = None
         self._source_key = None
+        self._terraces = _TerraceCache()
         self._native = None
         self._native_key = None
         if not hasattr(crystal, "_optical_modifiers"):
@@ -1026,11 +1028,16 @@ class CrystalOpticalProfile(OpticalModifierParameters):
             1e-3 allows a 0.1% change from the retained slab in each component.
         """
         source = self._source if source is None else source
+        return self._freeze(source, domain_id, slab_skip_rtol)
+
+    def _freeze(self, source, domain_id, slab_skip_rtol, terraces=None,
+                *, dwba_source=None):
         if getattr(source, "coherent_model", source) is not self._crystal:
             raise ValueError("The optical profile belongs to a different crystal")
         evaluator = OpticalProfileModel(
             freeze_model(source, domain_id=domain_id,
-                         water_slice_width=self.water_slice_width),
+                         water_slice_width=self.water_slice_width, terraces=terraces,
+                         dwba_source=dwba_source),
             slice_width=self.slice_width, slab_skip_rtol=slab_skip_rtol,
         )
         evaluator.modifiers = self.modifiers
@@ -1041,6 +1048,25 @@ class CrystalOpticalProfile(OpticalModifierParameters):
         evaluator.domain_id = copy.deepcopy(domain_id)
         evaluator._bind_attachment(source)
         return evaluator
+
+    def _clear_terraces(self):
+        if self._terraces.averages:
+            self._cached = self._source_key = None
+            self._terraces = _TerraceCache()
+
+    def _dry_domains(self):
+        """Only native finite domains use the dry averaged atomic reference."""
+        from .CTRcalc import SXRDCrystal
+        from .CTRfilm import EpitaxyInterface, Film, PoissonSurface, SkellamSurface
+        from .CTRuc import UnitCell
+
+        crystal = self._crystal
+        return (self._source is crystal and type(crystal) is SXRDCrystal
+                and crystal._has_height_boundary() and crystal._has_inc_domains()
+                and not crystal._has_terrace_water()
+                and crystal._domain_plan().owner_types.issubset({
+                    UnitCell, Film, EpitaxyInterface, PoissonSurface, SkellamSurface,
+                }))
 
     def _input_key(self):
         # Existing public crystal and component APIs allow in-place edits to
@@ -1062,8 +1088,12 @@ class CrystalOpticalProfile(OpticalModifierParameters):
                 if k not in ("_coherent_model", "_dwba_ensemble")
             }
         try:
-            token = hashlib.blake2b(pickle.dumps(structural, protocol=5),
-                                    digest_size=20).digest()
+            if self._dry_domains():
+                structural.pop("_weights_parvalues", None)
+                token = _terrace_token(structural)
+            else:
+                token = hashlib.blake2b(pickle.dumps(structural, protocol=5),
+                                        digest_size=20).digest()
             return (token, crystal.dwba.orientation.tobytes(), self.water_slice_width,
                     self.water_solver, crystal._uses_optical_profile())
         except (pickle.PicklingError, AttributeError, TypeError):
@@ -1098,9 +1128,23 @@ class CrystalOpticalProfile(OpticalModifierParameters):
         return self._native
 
     def _evaluator(self):
-        key = self._input_key()
+        # A first fit setter can populate water and cap parameter readbacks
+        # without changing their physical bases. Avoid re-freezing the stack
+        # on the following feasibility check while tracking all contact inputs.
+        if (self._source is self._crystal and _dwba_work.get() is not None
+                and getattr(self._crystal, "_optical_water_attachment", None)):
+            key = _dwba_crystal_key(self._crystal)
+        else:
+            key = self._input_key()
         if self._cached is None or key is None or self._source_key != key:
-            self._cached = self.freeze()
+            current = _TerraceCache()
+            if self._dry_domains() and key is not None:
+                self._cached = self._freeze(
+                    self._source, None, None, (current, self._terraces)
+                )
+            else:
+                self._cached = self.freeze()
+            self._terraces = current
             self._source_key = key
         self._cached.slice_width = self.slice_width
         self._cached.modifiers = self.modifiers
@@ -1164,9 +1208,18 @@ class CrystalOpticalProfile(OpticalModifierParameters):
             if not np.array_equal(structure, current):
                 trial = copy.deepcopy(self._crystal)
                 trial._set_structural_parameters(structure)
-                return trial._live_optical_profile()._validated_parameter_blocks(
+                proposed = trial._live_optical_profile()
+                proposed._terraces = self._terraces
+                blocks = proposed._validated_parameter_blocks(
                     values, structure_changed=True
                 )
+                if proposed._terraces.averages and proposed._source_key is not None:
+                    # The next live evaluation checks the actual post-setter
+                    # structural contents before accepting this detached trial.
+                    self._cached = proposed._cached
+                    self._source_key = proposed._source_key
+                    self._terraces = proposed._terraces
+                return blocks
         return self._validated_parameter_blocks(values)
 
     def layer_summary(self, name) -> LayerSummary:

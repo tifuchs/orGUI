@@ -1,17 +1,19 @@
 """Distorted-wave Born approximation state and observable amplitudes."""
 
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import copy
 import hashlib
+import pickle
 
 import numpy as np
 
 from ._CTRslabs import _slab_rtol, slab_skipping
 from ._CTRnative import HAS_CPP_ACCEL, _CTRcalc_cpp
 from ._CTRfit_cache import (
-    _array_key, _dwba_factors, _dwba_fields, _fingerprint, _validate_field_capacity,
+    _array_key, _dwba_crystal_key, _dwba_factors, _dwba_fields, _dwba_work,
+    _fingerprint, _validate_field_capacity,
 )
 from .CTRfilm import (
     EpitaxyInterface, Film, RoughSurface, SublatticeFilm, _FrozenMaterial,
@@ -929,6 +931,10 @@ class DWBAState:
         self._continuous_integral_cache = OrderedDict()
         self._water_contrast_cache = OrderedDict()
         self._batch_depth = 0
+        self._batch_domains = {}
+        self._batch_domain_key = None
+        self._batch_optics = None
+        self._batch_stack = None
         self._batch_snapshot = None
         self._batch_packings = {}
         self._batch_profiles = {}
@@ -967,6 +973,16 @@ class DWBAState:
         state = {**self.__dict__, "_batch_native": None}
         state.pop("_profile_view", None)
         state.pop("_profile_selection", None)
+        # A detached domain must start its own batch. In particular, never
+        # recursively copy its siblings, their exit callbacks or scan tables.
+        state.update(_batch_depth=0, _batch_domains={}, _batch_stack=None,
+                     _batch_domain_key=None,
+                     _batch_optics=None,
+                     _batch_snapshot=None, _batch_packings={}, _batch_profiles={},
+                     _batch_field_blocks=OrderedDict())
+        if self._batch_depth or self._crystal._has_inc_domains():
+            state.update(_prepared_cache=OrderedDict(), _field_cache=OrderedDict(),
+                         _reference_cache=OrderedDict())
         state["_sublattice_profiles"] = {}
         return state
 
@@ -1090,6 +1106,8 @@ class DWBAState:
         self._sublattice_profiles = {}
         self._continuous_integral_cache.clear()
         self._water_contrast_cache.clear()
+        if getattr(self, "_profile_view", None) is not None:
+            self._profile_view._clear_terraces()
         self._batch_field_blocks.clear()
         self._batch_native = None
 
@@ -1114,12 +1132,12 @@ class DWBAState:
     def batch(self):
         """Share rod-independent atomic work across a block of evaluations.
 
-        Nested scopes share the outer scope. The atomic-model snapshot,
-        validated live records, compatible packed atom tables, cell profiles,
-        assembled fields and bounded finite-scattering sums are retained only
-        until the outermost scope exits, including after an exception.
-        Geometry, optical-reference, preparation and field caches have
-        separate lifetimes.
+        Nested scopes share the outer scope. The outermost scope releases
+        assembled field blocks and native scratch even after an exception.
+        Within ``ctr_fitting``, a successful batch can return detached domain
+        material to the fit cache. Geometry, optical-reference, preparation
+        and field caches have separate lifetimes. Fitted dry finite domains
+        also retain their latest matching material and packed atoms.
 
         Use this scope only for direct calls on a fixed crystal. Do not
         change the crystal while the batch is active. The optimizer manages
@@ -1127,6 +1145,7 @@ class DWBAState:
         ``ctr_fitting()`` around the minimizer.
         """
         if self._batch_depth == 0:
+            self._batch_stack = ExitStack()
             self._batch_snapshot = None
             self._batch_packings = {}
             self._batch_profiles = {}
@@ -1134,17 +1153,115 @@ class DWBAState:
             self._batch_native = None
             self._batch_reuse = True
         self._batch_depth += 1
+        retained = ()
         try:
             yield self
+            if self._batch_depth == 1 and self._batch_domain_key is not None:
+                # Save bound records before closing child scopes, but publish
+                # only after the whole batch has completed successfully.
+                retained = [(selection, child, child._batch_snapshot)
+                            for selection, (child, _, _) in self._batch_domains.items()]
         finally:
             self._batch_depth -= 1
             if self._batch_depth == 0:
+                self._batch_domains.clear()
+                key, self._batch_domain_key = self._batch_domain_key, None
+                self._batch_optics = None
+                stack, self._batch_stack = self._batch_stack, None
+                stack.close()
                 self._batch_snapshot = None
                 self._batch_packings = {}
                 self._batch_profiles = {}
                 self._batch_field_blocks.clear()
                 self._batch_native = None
                 self._batch_reuse = True
+                for selection, child, snapshot in retained:
+                    child._retain_domain(key, selection, snapshot)
+
+    def _domain_optics(self):
+        """Resolve the fitted dry terrace stacks once for all selected poses."""
+        if self._batch_optics is None:
+            crystal = self._crystal
+            groups = {}
+            if crystal._uses_optical_profile() and self.profile._dry_domains():
+                profile = self.profile
+                optical = profile._evaluator()
+                if profile._terraces.averages:
+                    for group, grid, states in optical._rendered_groups():
+                        groups[group.domain_id] = (
+                            profile._terraces.averages[group.domain_id],
+                            (optical, group, grid, states),
+                        )
+            self._batch_optics = groups
+        return self._batch_optics
+
+    def _retain_domain(self, key, selection, snapshot):
+        """Return a detached crystal and its bound records without scan caches."""
+        work, token = key
+        crystal = self._crystal
+        if snapshot is None:
+            return
+        # Detach the runtime owner, including references to the parent's fields.
+        # A subsequent batch will install a fresh state with current geometry.
+        crystal._dwba_state = None
+        size = getattr(self, "_material_charge", None)
+        if size is None:
+            try:
+                size = len(pickle.dumps((crystal, snapshot), protocol=5))
+            except (pickle.PicklingError, AttributeError, TypeError, RecursionError):
+                return
+        bound = hasattr(self, "_profile_selection")
+        work.put(("domain", token, selection, bound), (crystal, snapshot, size), size)
+
+    def _batch_domain(self, selection):
+        """Pin a detached conditional crystal for this immutable rod loop."""
+        if selection not in self._batch_domains:
+            optics = (self._batch_optics or {}).get(selection)
+            if not self._batch_domains:
+                work = _dwba_work.get()
+                if work is not None and self._crystal._has_height_boundary():
+                    token = _dwba_crystal_key(self._crystal)
+                    if token is not None:
+                        self._batch_domain_key = work, token
+            saved = None
+            if self._batch_domain_key is not None:
+                work, token = self._batch_domain_key
+                key = "domain", token, selection, optics is not None
+                saved = work.get(key, take=True)
+            if saved is None:
+                child = self._crystal._materialize_inc(selection).dwba
+                child.clear_cache()
+            else:
+                from ._CTRsurface_states import _copy_geometry
+
+                crystal, snapshot, size = saved
+                _copy_geometry(self._crystal, crystal)
+                child = crystal.dwba
+                child._material_charge = size
+            self._batch_stack.enter_context(child.batch())
+            if saved is not None:
+                child._batch_snapshot = snapshot
+            child._batch_profiles = self._batch_profiles
+            child._batch_field_blocks = self._batch_field_blocks
+            child._reference_cache = self._reference_cache
+            child._field_cache = self._field_cache
+            # The fit scope tracks cache owners weakly. Register the parent
+            # so temporary capacity overrides are restored after child exit.
+            self._apply_field_limit()
+            if optics is not None:
+                snapshot, child._profile_selection = optics
+                child._batch_snapshot = child._bind_surface_snapshot(*snapshot)
+                # The profile replaces this mapping on every structural
+                # change. Only the optical edits may vary across its lifetime.
+                child._batch_packings = self.profile._terraces.packings.setdefault(
+                    selection, {}
+                )
+            records, model, _ = child._atomic_model_snapshot()
+            signature = _hash_record_geometry(records, include_identity=False)
+            self._batch_domains[selection] = (
+                child, signature, model.geometry_fingerprint
+            )
+        return self._batch_domains[selection]
 
     def _require_available(self, *, require_native=True):
         if require_native and (
@@ -1538,6 +1655,18 @@ class DWBAState:
             )
         return tuple(result)
 
+    def _bind_surface_snapshot(self, records, model, profile):
+        """Rebind detached average records to their finite material owners."""
+        records = self._surface_records(records)
+        geometry = _hash_record_geometry(records)
+        descriptors = tuple(_record_descriptor(r) for r in records)
+        model = replace(
+            model, descriptors=descriptors, geometry_fingerprint=geometry,
+            decomposition_fingerprint=_hash_arrays(
+                model.reference_shares, model.layer_reference_shares)
+            + geometry + repr(descriptors).encode("utf-8"))
+        return records, model, profile
+
     def _atomic_model_snapshot(self, *, raw_structure=False, already_stacked=False,
                                tolerances=None):
         cacheable = self._batch_depth and tolerances is None and not raw_structure
@@ -1564,15 +1693,7 @@ class DWBAState:
                 records, model, profile = plan._optical_snapshot()
             if raw_structure:
                 return profile.values.copy()
-            records = self._surface_records(records)
-            geometry = _hash_record_geometry(records)
-            descriptors = tuple(_record_descriptor(r) for r in records)
-            model = replace(
-                model, descriptors=descriptors, geometry_fingerprint=geometry,
-                decomposition_fingerprint=_hash_arrays(
-                    model.reference_shares, model.layer_reference_shares)
-                + geometry + repr(descriptors).encode("utf-8"))
-            snapshot = records, model, profile
+            snapshot = self._bind_surface_snapshot(records, model, profile)
             if cacheable:
                 self._batch_snapshot = snapshot
             return snapshot
@@ -2259,11 +2380,16 @@ class DWBAState:
 
             states = []
             fields, references = OrderedDict(), OrderedDict()
+            if self._batch_depth and cache_domains and domain_id is None:
+                self._domain_optics()
             for selection, _ in self._crystal._domain_plan().select(domain_id):
-                state = self._crystal._materialize_inc(selection).dwba
-                state.clear_cache()
-                if cache_domains:
-                    state._reference_cache, state._field_cache = references, fields
+                if self._batch_depth and cache_domains:
+                    state, signature, _ = self._batch_domain(selection)
+                else:
+                    state = self._crystal._materialize_inc(selection).dwba
+                    state.clear_cache()
+                    if cache_domains:
+                        state._reference_cache, state._field_cache = references, fields
                 misses = state._cache_counters["field_misses"]
                 frozen = state._prepare_geometry(
                     geometry,
@@ -2273,14 +2399,11 @@ class DWBAState:
                     geometry_atol=geometry_atol,
                     cache=False,
                 )
-                records = state._live_records()
-                states.append(
-                    (
-                        selection,
-                        frozen,
-                        _hash_record_geometry(records, include_identity=False),
+                if not (self._batch_depth and cache_domains):
+                    signature = _hash_record_geometry(
+                        state._live_records(), include_identity=False
                     )
-                )
+                states.append((selection, frozen, signature))
                 if trace is not None:
                     reused = state._cache_counters["field_misses"] == misses
                     action = (
@@ -2754,13 +2877,17 @@ class DWBAState:
                         raise ValueError(
                             "All bulk domains must use one physical repeat vector."
                         )
-                for matrix, occupancy in zip(
-                    domain_matrices, domain_occupancies
-                ):
-                    effective = cell.R_mat_inv @ matrix[:, :3] @ cell.R_mat
-                    self._validate_planar_transform(
-                        position_transform @ matrix[:, :3]
-                    )
+                # Terrace copies often differ only by a translation. The
+                # Cartesian linear map and its planarity are then identical
+                # within this cell and outer pose. Keep each fractional shift.
+                previous = None
+                for matrix, occupancy in zip(domain_matrices, domain_occupancies):
+                    linear = matrix[:, :3]
+                    key_linear = linear.tobytes()
+                    if key_linear != previous:
+                        effective = cell.R_mat_inv @ linear @ cell.R_mat
+                        self._validate_planar_transform(position_transform @ linear)
+                        previous = key_linear
                     fractional = basis[:, 1:4] @ effective.T + matrix[:, 3]
                     cell_cartesian = fractional @ cell.R_mat.T
                     positions = cell_cartesian @ position_transform.T + record.shift_A
@@ -2844,7 +2971,13 @@ class DWBAState:
                     f"The crystal {name} changed; prepare the CTR again."
                 )
         if self._batch_depth:
-            records, _, _ = self._atomic_model_snapshot()
+            records, model, _ = self._atomic_model_snapshot()
+            frozen = prepared._atomic_model
+            if (self._crystal._has_height_boundary()
+                    and getattr(self, "_profile_selection", None) is not None
+                    and model.descriptors == frozen.descriptors
+                    and model.geometry_fingerprint == frozen.geometry_fingerprint):
+                return records
         else:
             records = self._live_records()
         if tuple(_record_descriptor(record) for record in records) != (
@@ -3167,18 +3300,26 @@ class DWBAState:
         for selection, frozen, signature in prepared.states:
             if selection not in probabilities:
                 continue
-            current = crystal._materialize_inc(selection)
+            if self._batch_depth and cache_domains:
+                child, current_signature, geometry = self._batch_domain(selection)
+                current = child._crystal
+            else:
+                current = crystal._materialize_inc(selection)
+                if not cache_domains:
+                    current.dwba.clear_cache()
+                records = current.dwba._live_records()
+                current_signature = _hash_record_geometry(
+                    records, include_identity=False
+                )
+                geometry = _hash_record_geometry(records)
             current.dwba._domain_water_cache = water_cache if cache_domains else None
-            if not cache_domains:
-                current.dwba.clear_cache()
-            records = current.dwba._live_records()
-            if signature != _hash_record_geometry(records, include_identity=False):
+            if signature != current_signature:
                 raise ValueError(
                     "Selected DWBA record geometry changed; prepare the CTR again."
                 )
             model = replace(
                 frozen._atomic_model,
-                geometry_fingerprint=_hash_record_geometry(records),
+                geometry_fingerprint=geometry,
             )
             bound = replace(
                 frozen,
@@ -3257,6 +3398,46 @@ class DWBAState:
         )
         return self.evaluate_prepared(prepared, **evaluation)
 
+    def _domain_scan_key(self, angles, options):
+        """Key the optimizer's complete dry domain scan, including cap edits."""
+        allowed = {"polarization_i", "polarization_f", "angles_in_ambient"}
+        ambient = options.get("angles_in_ambient", False)
+        if (not self._batch_depth or not self._crystal._has_inc_domains()
+                or options.keys() - allowed or not isinstance(ambient, (bool, np.bool_))
+                or not self._domain_optics() or self.profile._source_key is None):
+            return None
+        from ._CTRdomains import _walk_sources
+
+        # A geometry hash alone cannot see a changed cap, occupancy or
+        # terrace probability. Use the same structural and render inputs as
+        # the live evaluator. Retain the six actual angles, including shape.
+        generation = (
+            id(self._crystal),
+            tuple((path, id(obj)) for path, obj in _walk_sources(self._crystal)),
+            self.profile._source_key, self.profile._cached._render_key,
+            self._geometry_revision, _slab_rtol(),
+        )
+        # A dense cap can cost hundreds of MiB per grid. Keep the latest
+        # fitted generation only, even when the per-angle limit is very high.
+        obsolete = set()
+        for key, scan in list(self._prepared_cache.items()):
+            if isinstance(scan, PreparedDomainCTR) and key[1] != generation:
+                del self._prepared_cache[key]
+                obsolete.update(p.reference.fingerprint for _, p, _ in scan.states)
+        if obsolete:
+            for _, (_, _, grid, _) in self._batch_optics.values():
+                obsolete.discard(self._reference(grid).fingerprint)
+                if grid.analytic_s is not None:
+                    obsolete.discard(self._reference(grid.analytic_s).fingerprint)
+            if obsolete:
+                for key in list(self._field_cache):
+                    if key[0] in obsolete:
+                        del self._field_cache[key]
+        return (
+            "domain_vlieg", generation, _fingerprint(*angles), ambient,
+            options.get("polarization_i", "s"), options.get("polarization_f", "s"),
+        )
+
     def evaluate_from_vlieg(
         self, alpha, delta, gamma, omega, chi, phi, **kwargs
     ):
@@ -3270,9 +3451,19 @@ class DWBAState:
         evaluation = {
             key: kwargs.pop(key) for key in tuple(kwargs) if key in evaluation_keys
         }
-        prepared = self.prepare_from_vlieg(
-            alpha, delta, gamma, omega, chi, phi, **kwargs
-        )
+        angles = alpha, delta, gamma, omega, chi, phi
+        key = self._domain_scan_key(angles, kwargs)
+        if key is not None and key in self._prepared_cache:
+            prepared = self._prepared_cache[key]
+            self._prepared_cache.move_to_end(key)
+            self._cache_counters["prepared_hits"] += 1
+        else:
+            prepared = self.prepare_from_vlieg(*angles, **kwargs)
+            if key is not None:
+                self._cache_counters["prepared_misses"] += 1
+                self._prepared_cache[key] = prepared
+                while len(self._prepared_cache) > _PREPARATION_CACHE_SIZE:
+                    self._prepared_cache.popitem(last=False)
         evaluation.update(
             {k: kwargs[k] for k in ("cache_domains", "trace") if k in kwargs}
         )

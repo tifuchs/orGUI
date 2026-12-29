@@ -102,7 +102,7 @@ def _frozen_water_edit(prepared, native, model, group, states):
             model, group.states[0], native, prepared, states[0].total.boundaries
         )
     else:
-        from ._CTRoptical_snapshot import _source_groups
+        from ._CTRoptical_snapshot import _fit_atomic_snapshot, _source_groups
 
         (source,) = _source_groups(native._crystal)
         correction = 0.0
@@ -110,7 +110,7 @@ def _frozen_water_edit(prepared, native, model, group, states):
             source.states, group.states, states, strict=True
         ):
             owner = original.crystal.dwba
-            _, atomic, base = owner._atomic_model_snapshot()
+            _, atomic, base = _fit_atomic_snapshot(original.crystal)
             atomic, grid = _owned_profile_reference(
                 atomic, base, prepared.reference.profile
             )
@@ -127,7 +127,9 @@ def _frozen_water_edit(prepared, native, model, group, states):
 
 def _planar_contrast(native, prepared, optical_difference):
     """Use the native planar-reference integral on a signed delta/beta profile."""
-    if not np.any(optical_difference):
+    # The kernel uses this same per-point mask. Mixed scans still need the
+    # integral on their specular points, including those within roundoff.
+    if not np.any(prepared.is_specular) or not np.any(optical_difference):
         return 0.0
     atomic = prepared._atomic_model
     shares = np.zeros_like(atomic.reference_shares)

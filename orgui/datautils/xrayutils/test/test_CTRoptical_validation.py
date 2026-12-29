@@ -1,5 +1,7 @@
 """Independent zero-edit and fully disordered controls for optical-window checks."""
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
@@ -105,6 +107,25 @@ def test_signed_planar_response_matches_perturbed_slab_amplitude(pol):
         crystal.dwba, prep, difference
     )
     assert_allclose(linear, direct, rtol=1e-5, atol=1e-14)
+
+
+def test_planar_contrast_skips_only_fully_off_specular_scans():
+    """Keep the native specular mask for mixed and nearly specular rays."""
+    native = _stack([Film(_material(0), width_layers=4, name="film")]).dwba
+    h = np.array([0.0, 1e-15, 1e-9, 1.0])  # r.l.u., straddling the Q_parallel cutoff
+    mixed = native.prepare_from_glancing(h, 0, 0.007, 0.007)
+    off = native.prepare_from_glancing(h[2:], 0, 0.007, 0.007)
+    np.testing.assert_array_equal(mixed.is_specular, [1, 1, 0, 0])
+    difference = np.zeros_like(mixed.reference.profile.values[:, 1:])
+    difference[-2, 0] = 1e-8
+    with patch.object(native, "_evaluate_raw", wraps=native._evaluate_raw) as raw:
+        assert _planar_contrast(native, off, difference) == 0.0
+        raw.assert_not_called()
+        result = _planar_contrast(native, mixed, difference)
+        raw.assert_called_once()
+    assert result[0] != 0
+    assert_allclose(result[1], result[0], rtol=1e-12)
+    np.testing.assert_array_equal(result[2:], 0.0)
 
 
 def test_window_stops_at_first_failed_l_even_for_out_of_order_measurements():

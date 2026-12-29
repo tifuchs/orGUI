@@ -226,3 +226,79 @@ def fitting():
         _revisit("18,441 entries", 18_441),
         _revisit("32,768 entries", 32_768),
     ])
+
+
+def _terrace_trials(threads):
+    """Run separately with python -m benchmarks.ctr.dwba [threads]."""
+    from collections import Counter
+    from time import perf_counter, process_time
+    from unittest.mock import patch
+
+    from orgui.datautils.xrayutils import CTRdwba, ctr_fitting_info
+    from orgui.datautils.xrayutils.test._finite_optical_models import _domain_stack
+
+    crystal = _domain_stack(15.)
+    masses = crystal._surface_state_plan()._snapshot()[2]
+    print(f"{np.count_nonzero(masses)} populated terraces, 2 poses, {threads} threads")
+    rods = []
+    for hk, count in [((1, 0), 300), ((1, 1), 300), ((0, 0), 200)]:
+        ell = np.linspace(.21, 1.87, count)
+        geometry = (CTRplotutil.CTRScanGeometry("in", angle=_INCIDENCE)
+                    if hk != (0, 0) else CTRplotutil.CTRScanGeometry("eq"))
+        reduction = CTRplotutil.MeasurementReduction(
+            "structure_factor", CTRplotutil.PolarizationReduction(1., "s")
+        )
+        rods.append(CTRplotutil.CTR(
+            hk, ell, np.ones(count), np.full(count, .01),
+            reduction=reduction, scan_geometry=geometry,
+        ))
+    opt = CTROptimizer(crystal, CTRplotutil.CTRCollection(rods))
+    opt.set_dwba()
+    counts = Counter()
+    state = CTRdwba.DWBAState
+
+    def _count(name, counter):
+        original = getattr(state, name)
+
+        def _call(owner, *args, **kwargs):
+            before = owner._cache_counters[counter]
+            counts[name] += 1
+            result = original(owner, *args, **kwargs)
+            counts[counter] += owner._cache_counters[counter] - before
+            return result
+
+        return patch.object(state, name, _call)
+
+    print("trial       seconds    cores  snapshot calls/builds  packings  "
+          "Vlieg calls  field misses")
+    with (_scope(threads, table=True, capacity=16384),
+          _count("_atomic_model_snapshot", "snapshot_builds"),
+          _count("_pack_atomic_records", "packing_builds"),
+          _count("prepare_from_vlieg", "prepared_misses")):
+        for label, change in [
+            ("prepare", None), ("identical", [0., 0., 0., 0.]),
+            ("cap", [0., 0., 0., .1]), ("growth", [0., 0., .1, .1]),
+            ("film c", [.01, 0., .1, .1]), ("occupancy", [.01, -.05, .1, .1]),
+        ]:
+            counts.clear()
+            misses = ctr_fitting_info()["dwba_fields"]["misses"]
+            cpu, wall = process_time(), perf_counter()
+            if change is None:
+                opt.prepareFit()
+                p = opt.get_parameters()
+            else:
+                output = opt.weighted_residues(p + change)
+                assert output.size == 800 and np.isfinite(output).all()
+            elapsed = perf_counter() - wall
+            cores = (process_time() - cpu) / elapsed
+            misses = ctr_fitting_info()["dwba_fields"]["misses"] - misses
+            print(f"{label:10} {elapsed:8.3f} {cores:8.2f} "
+                  f"{counts['_atomic_model_snapshot']:13}/{counts['snapshot_builds']:<6}"
+                  f"{counts['packing_builds']:10} {counts['prepare_from_vlieg']:12}"
+                  f"{misses:14}", flush=True)
+
+
+if __name__ == "__main__":
+    import sys
+
+    _terrace_trials(int(sys.argv[1]) if len(sys.argv) > 1 else 12)
