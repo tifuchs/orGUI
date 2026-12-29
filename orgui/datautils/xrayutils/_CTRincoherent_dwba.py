@@ -689,7 +689,7 @@ class SurfaceHeightDWBA:
 
     def _evaluate_profile(self, method, args, kwargs):
         """Mix the conditional amplitudes on a common phase plane."""
-        from ._CTRoptical_dwba import _at, _planar_contrast
+        from ._CTRoptical_dwba import _planar_contrast
 
         _, group, common_grid, rendered, source = self._scope["optical"]
         kwargs = dict(kwargs)
@@ -705,6 +705,16 @@ class SurfaceHeightDWBA:
             if shared
             else None
         )
+        if shared:
+            # Only the local deviation from the mean optical edit scatters.
+            # The difference between the parent's atomic slab boundaries
+            # and the terrace average is not an edit, even at zero strength.
+            z = common_grid.z
+            mass = sum(s.probability for s in group.states)
+            mean_edit = sum(
+                (s.probability / mass) * r.extra_optics[r.total._rows_at(z)]
+                for s, r in zip(group.states, rendered, strict=True)
+            )
         amplitudes = np.zeros(common.shape, dtype=complex)
         intensities = np.zeros(common.shape)
         for original, state, edited in zip(
@@ -725,13 +735,7 @@ class SurfaceHeightDWBA:
             result = native.evaluate_prepared(prep, bulk_attenuation=attenuation)
             phase = _phase_to(prep, common)
             if shared:
-                z = common_grid.z
-                extra = (
-                    _at(edited.total, z)
-                    - _at(edited.baseline, z)
-                    - _at(common_grid, z)
-                    + _at(group.common, z)
-                )
+                extra = edited.extra_optics[edited.total._rows_at(z)] - mean_edit
                 smooth = _planar_contrast(native, prep, extra)
                 field = mean.unperturbed_amplitude + mean.amplitude_prefactor * (
                     (result.F_atomic + smooth) * phase - mean.F_reference
@@ -909,8 +913,14 @@ class SurfaceHeightDWBA:
                     or any(p.continuous is not None for _, p in models.values())):
                 raise NotImplementedError(
                     "Shared dissolution fields require a layered optical reference")
-            boundaries = np.concatenate([p.boundaries for _, p in models.values()])
-            grid = _shared_grid(prepared.reference.profile, boundaries)
+            from .CTRopticalfit import _average_terraces
+
+            grid = _average_terraces(prepared.reference.profile, [
+                (probability, models[int(index)][1])
+                for index, probability in zip(
+                    self._scope["indices"], self._scope["probabilities"]
+                ) if probability
+            ])
             atomic = _regrid_model(atomic, profile, grid.values[:, 0])
             rebinned = {index: _regrid_model(model, p, grid.values[:, 0])
                         for index, (model, p) in models.items()}

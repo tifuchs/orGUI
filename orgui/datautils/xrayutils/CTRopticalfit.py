@@ -99,13 +99,11 @@ def _grid(edges, original=()):
         )
         if np.any(close):
             starts = np.r_[0, np.flatnonzero(~close) + 1]
-            ends = np.r_[starts[1:], len(all_edges)]
-            picked = []
-            for start, end in zip(starts, ends):
-                block = all_edges[start:end]
-                old = base[(base >= block[0]) & (base <= block[-1])]
-                picked.extend(old if len(old) else block[:1])
-            all_edges = np.asarray(picked)
+            # Keep all original edges in a cluster, or its first edge if
+            # none were original. Most clusters contain only one edge.
+            keep = np.isin(all_edges, base)
+            keep[starts] |= ~np.logical_or.reduceat(keep, starts)
+            all_edges = all_edges[keep]
     z = np.r_[
         all_edges[0] - max(1.0, abs(all_edges[0]) * 1e-12),
         all_edges[:-1] + 0.5 * np.diff(all_edges),
@@ -255,14 +253,27 @@ def _render_state(state, modifiers, step, stacks, attachment, contacts):
     )
 
 
-def _native_with_edits(native, baseline, total):
+def _native_with_edits(native, baseline, total, *, shared_states=()):
     """Propagate the original water reference plus the signed slab-profile edit."""
     spec = native.continuous
     if total is baseline:
         return native
     if spec is None:
         return total
-    delta = total.values[:, 1:] - baseline.values[baseline._rows_at(total.z), 1:]
+    if shared_states:
+        # Native water already averages the physical placements. Remove
+        # precisely the frozen water in the terrace totals before restoring
+        # that continuous reference. Keep the parent solid subtraction so
+        # the signed edit also corrects any displaced termination planes.
+        solid = np.delete(spec.shares, spec.water_index, axis=0).sum(axis=0)
+        reference = solid[native._rows_at(total.z)]
+        mass = sum(s.probability for s in shared_states)
+        for state in shared_states:
+            rows = state.profile._rows_at(total.z)
+            reference += (state.probability / mass) * state.water.delta_beta[rows]
+    else:
+        reference = baseline.values[baseline._rows_at(total.z), 1:]
+    delta = total.values[:, 1:] - reference
     jumps = np.any(np.diff(delta, axis=0) != 0, axis=1)
     if not np.any(jumps):
         return native
@@ -295,15 +306,14 @@ def _native_with_edits(native, baseline, total):
     return replace(grid, continuous=replace(spec, values=grid.values, **changes))
 
 
-def _shared_profile(group, states):
-    """Average edited delta and beta at common physical heights in Å."""
+def _average_terraces(parent, profiles):
+    """Average (weight, profile) pairs at common physical heights in Å."""
     # The parent can place a termination at a different height from its
     # terraces. Retain its interfaces for DWBA's atomic reference shares,
     # but merge roundoff duplicates outside the repeating bulk cell.
-    parent = group.common
     layers = parent.periodic_layers
     cell = parent.boundaries[:layers + 1] if layers else ()
-    edges, z = _grid([parent.boundaries, *(s.total.boundaries for s in states)], cell)
+    edges, z = _grid([parent.boundaries, *(p.boundaries for _, p in profiles)], cell)
     if layers:
         edges, layers = parent._extend_bulk_grid(edges)
         edges, z = _grid([edges], edges[:layers + 1])
@@ -311,16 +321,25 @@ def _shared_profile(group, states):
     # Include terraces without a local edit. The outer domain probability
     # is applied separately to intensities.
     optical = np.zeros((len(z), 2))
-    mass = sum(s.probability for s in group.states)
-    for state, physical in zip(states, group.states, strict=True):
-        total = state.total
-        optical += (physical.probability / mass) * total.values[total._rows_at(z), 1:]
+    mass = sum(weight for weight, _ in profiles)
+    for weight, total in profiles:
+        optical += (weight / mass) * total.values[total._rows_at(z), 1:]
     return _propagation_profile(_profile(z, optical, edges, layers), parent)
+
+
+def _shared_profile(group, states):
+    """Use the same conditional average at zero and nonzero edit strength."""
+    return _average_terraces(group.common, [
+        (physical.probability, state.total)
+        for physical, state in zip(group.states, states, strict=True)
+    ])
 
 
 def _common_profile(group, states):
     if group.optical_reference == "single":
         return states[0].propagation
+    if group.optical_reference == "shared":
+        return _shared_profile(group, states)
     edited = [
         (s, st.probability)
         for s, st in zip(states, group.states)
@@ -328,8 +347,6 @@ def _common_profile(group, states):
     ]
     if not edited:
         return group.common
-    if group.optical_reference == "shared":
-        return _shared_profile(group, states)
 
     edges, z = _grid([s.total.boundaries for s, _ in edited], group.common.boundaries)
     if group.common.periodic_layers:
@@ -372,6 +389,7 @@ class OpticalProfileModel(OpticalModifierParameters):
         self._amplitudes = {}
         self._stack_keys = {}
         self._state_ids = self._state_indices(snapshot)
+        self._baseline_averages = {}
 
     @staticmethod
     def _state_indices(snapshot):
@@ -460,6 +478,7 @@ class OpticalProfileModel(OpticalModifierParameters):
         )
         self.snapshot = snapshot
         self._state_ids = self._state_indices(snapshot)
+        self._baseline_averages = {}
         self._water_key = key
         self._render_key = None
 
@@ -480,6 +499,7 @@ class OpticalProfileModel(OpticalModifierParameters):
         other._water_source = copy.deepcopy(self._water_source, memo)
         other._groups, other._render_key = (), None
         other._amplitudes, other._stack_keys = {}, {}
+        other._baseline_averages = {}
         return other
 
     @property
@@ -725,6 +745,7 @@ class OpticalProfileModel(OpticalModifierParameters):
         for modifier in self.modifiers.values():
             modifier._validate(modifier.basis)
         rendered = {}
+        averages = {}
         groups = []
         shared_water = (
             self._water_attachment and self._water_attachment["share_interface"]
@@ -767,10 +788,33 @@ class OpticalProfileModel(OpticalModifierParameters):
                     )
                 )
             states = tuple(states)
-            common = _common_profile(group, states)
+            if group.optical_reference == "shared":
+                # Identically oriented normal profiles can occur in several
+                # outer domains. Only the conditional populations enter here.
+                signature = (
+                    tuple(ids), tuple(s.probability for s in group.states),
+                    group.common.periodic_layers, group.common.boundaries.tobytes(),
+                )
+                if signature not in averages:
+                    # A zero-strength proposal often revisits the frozen
+                    # grid. A wet contact can still change it at zero density.
+                    bare = all(s.total is s.baseline for s in states)
+                    common = self._baseline_averages.get(signature) if bare else None
+                    if common is None:
+                        common = _shared_profile(group, states)
+                        if bare:
+                            self._baseline_averages[signature] = common
+                    averages[signature] = common
+                common = averages[signature]
+            else:
+                common = _common_profile(group, states)
             if (self._use_native_baseline and not shared_water
                     and group.optical_reference != "single"):
-                common = _native_with_edits(group.native_profile, group.common, common)
+                shared = group.optical_reference == "shared"
+                common = _native_with_edits(
+                    group.native_profile, group.common, common,
+                    shared_states=group.states if shared else (),
+                )
             groups.append((group, common, states))
         self._groups = tuple(groups)
         self._amplitudes = {}

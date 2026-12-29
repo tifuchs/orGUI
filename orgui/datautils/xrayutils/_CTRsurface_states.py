@@ -1032,7 +1032,8 @@ class _SurfaceStatePlan:
 
     def _optical_snapshot(self):
         """Retain analytic references; otherwise use the all-state union grid."""
-        from ._CTRincoherent_dwba import _shared_grid, _regrid_model
+        from ._CTRincoherent_dwba import _regrid_model
+        from .CTRopticalfit import _average_terraces
         _, indices, probabilities, _ = self._snapshot()
         average = self.averaged_crystal(indices, probabilities)
         records, model, profile = average.dwba._atomic_model_snapshot()
@@ -1042,11 +1043,14 @@ class _SurfaceStatePlan:
             # State-specific ensembles use each native reference separately;
             # shared continuous references retain their explicit rejection.
             return records, model, profile
-        boundaries = [self.state(int(index)).crystal.dwba
-                      ._atomic_model_snapshot()[2].boundaries
-                      for index, probability in zip(indices, probabilities)
-                      if probability]
-        grid = _shared_grid(profile, np.concatenate(boundaries))
+        # A termination's slab edges can move when atoms are averaged first.
+        # Use the same dry propagation medium as the zero-strength fit.
+        profiles = []
+        for index, probability in zip(indices, probabilities):
+            if probability:
+                state = self.state(int(index)).crystal.dwba
+                profiles.append((probability, state._atomic_model_snapshot()[2]))
+        grid = _average_terraces(profile, profiles)
         return records, _regrid_model(model, profile, grid.values[:, 0]), grid
     def statistics(self):
         """Return realized front moments and species inventories, with tail audit.

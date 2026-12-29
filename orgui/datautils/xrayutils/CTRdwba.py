@@ -420,11 +420,15 @@ def _combine_tagged(values, shares, z_tolerance=0.6, density_count=None):
         if values[index, 0] - values[group_starts[-1], 0] > z_tolerance:
             group_starts.append(index)
     group_stops = [*group_starts[1:], len(values)]
-    combined = np.empty((len(group_starts), values.shape[1]), dtype=np.float64)
-    combined_shares = np.zeros(
-        (shares.shape[0], len(group_starts), 2), dtype=np.float64
-    )
+    # Most planes already have a single contributor. Gather these once
+    # and reserve signed moment calculations for overlapping planes.
+    combined = values[group_starts]
+    combined_shares = shares[:, group_starts]
+    if values.shape[1] == 3:
+        combined[:, 1:] = combined_shares[:density_count].sum(axis=0)
     for group_index, (start, stop) in enumerate(zip(group_starts, group_stops)):
+        if stop == start + 1:
+            continue
         combined_shares[:, group_index] = shares[:, start:stop].sum(axis=1)
         # Empty subtraction records must not displace an occupied optical
         # center. Test individual signed shares before cancellation, including
@@ -495,6 +499,20 @@ def _stratify_tagged(profile, shares, delta_tolerance, beta_tolerance, period=0.
         beta_tolerance = delta_tolerance
     if delta_tolerance < 0.0 or beta_tolerance < 0.0:
         raise ValueError("delta and beta tolerances must be non-negative.")
+
+    # If no adjacent finite pair can merge, reproduce the one-slab
+    # weighted averages in bulk, including their floating-point rounding.
+    changes = np.abs(np.diff(profile[1 + periodic_layers:-1, 1:], axis=0))
+    if not np.any((changes[:, 0] <= delta_tolerance)
+                  & (changes[:, 1] <= beta_tolerance)):
+        widths = np.diff(boundaries)[:, None]
+        tagged = shares.copy()
+        tagged[:, 1:-1] = shares[:, 1:-1] * widths / widths
+        values = profile.copy()
+        values[1:-1, 0] = 0.5 * (boundaries[:-1] + boundaries[1:])
+        values[1:-1, 1:] = tagged[:, 1:-1].sum(axis=0)
+        grid = StratifiedProfile(values, boundaries, periodic_layers=periodic_layers)
+        return grid, tagged
 
     values = [profile[0].copy()]
     tagged = [shares[:, 0].copy()]
@@ -906,6 +924,7 @@ class DWBAState:
         self._field_cache = OrderedDict()
         self._field_cache_capacity = _FIELD_CACHE_SIZE
         self._prepared_cache = OrderedDict()
+        self._sublattice_profiles = {}
         self._continuous_integral_cache = OrderedDict()
         self._water_contrast_cache = OrderedDict()
         self._batch_depth = 0
@@ -947,6 +966,7 @@ class DWBAState:
         state = {**self.__dict__, "_batch_native": None}
         state.pop("_profile_view", None)
         state.pop("_profile_selection", None)
+        state["_sublattice_profiles"] = {}
         return state
 
     def set_orientation(self, U):
@@ -1041,6 +1061,7 @@ class DWBAState:
         self._reference_cache.clear()
         self._field_cache.clear()
         self._prepared_cache.clear()
+        self._sublattice_profiles = {}
         self._continuous_integral_cache.clear()
         self._water_contrast_cache.clear()
         self._batch_field_blocks.clear()
@@ -1507,7 +1528,11 @@ class DWBAState:
         self._cache_counters["snapshot_builds"] += 1
         if self._crystal._has_height_boundary():
             plan = self._crystal._surface_state_plan()
-            records, model, profile = plan._optical_snapshot()
+            if getattr(plan, '_parallel_material', False):
+                records, model, profile = plan._optical_snapshot(
+                    getattr(self, '_sublattice_profiles', {}))
+            else:
+                records, model, profile = plan._optical_snapshot()
             if raw_structure:
                 return profile.values.copy()
             records = self._surface_records(records)
@@ -2251,7 +2276,8 @@ class DWBAState:
         records, atomic_model, profile = self._atomic_model_snapshot()
         optical = None
         selection = getattr(self, "_profile_selection", None)
-        if selection is not None or self._crystal._uses_optical_profile():
+        if (selection is not None or self._crystal._uses_optical_profile()
+                or self._crystal._has_terrace_water()):
             from ._CTRoptical_dwba import _owned_profile_reference
 
             if selection is not None:

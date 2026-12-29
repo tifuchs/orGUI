@@ -12,6 +12,34 @@ from .test_CTRwater import _water
 
 
 @pytest.mark.parametrize("pol", ["s", "p"])
+def test_finite_layer_transfer_across_thin_phase_limits(pol):
+    """Compare small and large complex phases with the one-film Fresnel sum."""
+    energy = 10000.
+    angles = np.array([.001, .007, .08])
+    k0 = 2 * np.pi / (HC_KEV_ANGSTROM / (energy * 1e-3))
+    n = np.array([1., 1 - 4e-6 - 1e-8j, 1 - 9e-6 - 3e-7j])
+    q = k0 * np.sqrt(n[:, None]**2 - np.cos(angles)**2)
+    q[0] = k0 * np.sin(angles)
+    admittance = q if pol == "s" else n[:, None]**2 / q
+    r01, r12 = -np.diff(admittance, axis=0) / (admittance[:-1] + admittance[1:])
+    for phase in (1e-4, .05, 1.):
+        for side in (.99999, 1.00001):
+            width = side * phase / abs(q[1, -1])
+            reflected = r12 * np.exp(-2j * q[1] * width)
+            expected = (r01 + reflected) / (1 + r01 * reflected)
+            if pol == "p":
+                expected = -expected
+            values = np.column_stack(([-1., width / 2, width + 1.],
+                                      1 - n[::-1].real, -n[::-1].imag))
+            edges = np.array([0., width])
+            grid = StratifiedProfile(values, edges)
+            actual = grid.reflection_amplitude(energy, angles, pol)
+            field = solve_electric_field(values, energy, angles, pol, edges)
+            np.testing.assert_allclose(actual, expected, rtol=2e-10, atol=1e-13)
+            np.testing.assert_array_equal(field.r_S, actual)
+
+
+@pytest.mark.parametrize("pol", ["s", "p"])
 def test_periodic_reflection_against_finite_parratt_stack(pol):
     """A long absorbing bilayer approaches the infinite-stack amplitude."""
     # Bottom to top: ghost B, A (6 A), B (11 A), vacuum.

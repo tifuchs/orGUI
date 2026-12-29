@@ -301,7 +301,11 @@ site or plane membership because oxygen belongs to both sublattices.
 The material assembler first establishes the complete layer geometry, then
 selects atomic records by site provenance. Kinematic scattering, physical
 density, optical profiles and DWBA consume that same material. DWBA uses one
-optical stack and wavefield for the summed sublattices. Finite exhaustion
+optical stack and wavefield for the summed sublattices. XRR and DWBA
+average each branch's optical constants over its terrace heights before
+summing the site contributions. The substrate and protected material
+enter once. Branches with identical geometry and height distributions
+therefore reproduce the unsplit film. Finite exhaustion
 removes only the selected upper-material inventory, preserving siblings and
 the lower substrate or film. Branch surfaces use finite boundaries; legacy
 unbounded boundaries and independently attached water are not supported.

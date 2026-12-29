@@ -166,6 +166,9 @@ numerical Maxwell propagation for finite-width erf, analytic s-polarized
 interfaces for finite-width tanh, and Fresnel interfaces for sharp water.
 For independent water in native mode, optical edits add their signed
 slab-averaged change (including displaced water) to that reference.
+For a shared field the solver subtracts the probability-weighted
+sampled water from the terrace totals before restoring the native
+liquid reference.
 A shared liquid contact uses the :ref:`joint profile <xrr-stacked-interfaces>`.
 
 The legacy ``slice_width`` and ``water_slice_width`` properties override just
@@ -485,14 +488,12 @@ electron densities need not match both optical constants. A real terminal
 slab can also differ from bulk. Inspect the actual propagation profile
 before interpreting a fitted width.
 
-With shared fields, an active optical edit makes XRR and DWBA average
-the complete terrace profiles. At each height they weight both
+With shared fields, XRR and DWBA average the complete terrace profiles
+even at zero cap density or film gain. At each height they weight both
 :math:`\delta` and :math:`\beta` by the terrace probabilities within
 each domain, including terraces that receive no added material. This
-keeps the Maxwell fill aligned with each local film edge. With no
-optical change, the original parent profile is used. Its slab edges can
-differ from those of the terrace average, so switching off the last
-edit can also change the reference near a reconstructed termination.
+keeps the Maxwell fill aligned with each local film edge. Removing the
+last optical edit on a finite film retains the same averaging convention.
 
 The outer envelope is one below the film top. Above it,
 
@@ -624,6 +625,8 @@ plane follows the oxide edge and inherits its 0.7 Å width. Its
 ``optical_reference`` selects tanh or erf. A sharp reference requires
 zero parent roughness. The shared liquid uses the fraction passed through
 the stack directly, without a second solid exclusion mask. Use
+``electron_density=0`` on a geometrically defined erf cap to retain
+the shared water contact while removing the cap's solid density. Use
 ``share_interface=False`` on ``attach_water`` to retain the water's own
 fractional position and width relative to the moving edge and fit them
 independently. ``profile.attach_water(None)`` detaches the link and removes

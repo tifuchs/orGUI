@@ -209,8 +209,15 @@ def test_dwba_reuse_matches_complete_states(monkeypatch, policy, channels,
         assert_allclose(getattr(actual, key), getattr(expected, key),
                         rtol=1e-10, atol=1e-28)
         assert_array_equal(getattr(actual, key), getattr(repeated, key))
+    # The historical oracle averages atoms before constructing slabs. On
+    # these aligned planes, averaging the slab values agrees to roundoff.
+    np.testing.assert_array_max_ulp(
+        actual.prepared.reference.profile.values,
+        expected.prepared.reference.profile.values,
+        maxulp=2 if policy == "shared" else 0,
+    )
     assert_array_equal(actual.prepared.reference.profile.values,
-                       expected.prepared.reference.profile.values)
+                       repeated.prepared.reference.profile.values)
     assert_array_equal(actual.prepared.reference.profile.boundaries,
                        expected.prepared.reference.profile.boundaries)
 

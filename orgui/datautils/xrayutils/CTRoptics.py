@@ -263,7 +263,16 @@ def _optical_profile(unit_cell, include_coherent_domains=True, *, thickness=Fals
             "Set the UnitCell energy before calculating optical constants."
         )
 
-    layers = unit_cell.split_in_layers(ordered=True)
+    from .CTRuc import UnitCell
+
+    # A native single-layer cell is already the complete atom group.
+    # Splitting it again for every terrace only copies the same factors.
+    if (type(unit_cell) is UnitCell and "split_in_layers" not in vars(unit_cell)
+            and unit_cell._explicit_layer_cycle is None and len(unit_cell.basis)
+            and np.all(unit_cell.basis[:, 7] == unit_cell.basis[0, 7])):
+        layers = {unit_cell.basis[0, 7]: unit_cell}
+    else:
+        layers = unit_cell.split_in_layers(ordered=True)
     layer_ids = tuple(layers)
     if not layer_ids:
         return np.empty((0, 3 + int(thickness) + int(stacking)), dtype=np.float64)

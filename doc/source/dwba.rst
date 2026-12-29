@@ -583,9 +583,11 @@ evaluates complete native atomic states, including
 the protected bulk, all surviving mixed-interface populations and the selected
 exposed termination. It supports the usual geometry and polarization entry
 points. ``optical_reference="state_specific"`` recomputes each state's native
-optical medium; ``"shared"`` uses the native averaged material profile and a
-common slab grid. These are different physical optical approximations, not
-interchangeable numerical settings.
+optical medium. With ``"shared"``, the solver averages the optical constants
+of the complete terrace states on a common slab grid, using their conditional
+probabilities. The same averaging applies with and without optical edits.
+Only the deviation of each terrace's optical edit from the mean edit
+contributes additional planar scattering.
 
 Amplitudes are transformed to a common ambient phase origin before mixing.
 For incoherent fraction kappa, the result is

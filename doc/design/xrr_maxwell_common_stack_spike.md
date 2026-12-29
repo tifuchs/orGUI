@@ -8,14 +8,25 @@ with a `SkellamSurface` on a `FiniteFilmBoundary` (bare `SXRDCrystal`, so the op
 
 ## Resolution and verification
 
-`CTRopticalfit._shared_profile` implements option (a) below. For an active
-edit it averages the complete slab values of δ and β with conditional
+`CTRopticalfit._shared_profile` implements option (a) below. It averages
+the complete slab values of δ and β with conditional
 terrace weights in each outer domain. This includes terraces with no local
 edit. The grid retains distinct parent interfaces for DWBA's crystalline
 subtraction and merges roundoff duplicates outside the repeating bulk cell.
-The parent supplies no additional film density. When all optical edits are
-zero, propagation still uses the original parent. Fits can therefore see a
-change of reference at zero edit strength.
+The parent supplies no additional film density. The initial fix in
+`ab27c22` kept the parent at zero edit strength. On the two-state crystal
+with an erf cap this caused a 5.73% maximum change in R between zero and
+10⁻¹⁰ e/Å³ over 721 points at L = 0.12–0.5 r.l.u. The same test with
+attached water gave 4.77–5.03%. Using the terrace average throughout
+and retaining the shared liquid mesh at zero cap density reduced the
+maximum across these tests to less than 4 × 10⁻⁸%.
+
+For independently attached native water the edit must remove exactly
+the frozen liquid already in the weighted totals. Subtracting the
+parent's separately sampled water instead introduced errors of 0.027
+and 0.019 e/Å³ for erf and tanh respectively. The native reference now
+receives the signed change relative to the parent solid plus the weighted
+frozen terrace water. The remaining discrepancy was below 2 × 10⁻¹⁰ e/Å³.
 
 Run `python -m pytest orgui/datautils/xrayutils/test/test_CTRoptical_shared_validation.py`
 for a self-contained regression. The original observations and output below
@@ -23,7 +34,7 @@ describe the pre-fix calculation.
 
 | Case | Peak shared density (e/Å³) | Peak state density (e/Å³) |
 |---|---:|---:|
-| Two terraces, cap disabled | 2.267 | 2.365 |
+| Two terraces, cap disabled | 2.337 | 2.365 |
 | Two terraces, fitted Maxwell cap | 2.337 | 2.365 |
 | Two terraces, sharp Maxwell contact | 2.337 | 2.365 |
 | Fitted 0112, four domains with 71 terraces each | 2.244 | 2.365 |
@@ -129,5 +140,6 @@ Script: `scratch/LaNiO3/maxwell_spike/spike_effect.py` in the beamtime project (
 - Tests:
   - the reproducer above, where the maximum of the shared stack must be ≤ the maximum of any state, and the shared
     stack minus the state average must be 0 to rounding in every region an edit touches;
-  - a regression check that the stack without edits is unchanged;
+  - a regression check that the stack without edits matches the zero-strength
+    limit (supersedes the original request to keep the unedited parent);
   - XRR = DWBA at low L for the Maxwell cap, against [the XRR guide](../source/surface_xray_scattering/xrr.rst).

@@ -9,7 +9,7 @@ Unreleased (2026-07-19)
 
 Other user-visible changes:
 
-- XRR and DWBA now average complete terrace profiles when optical edits use a shared field. This removes a density spike that could occur where a Maxwell cap meets a reconstructed film. Recheck fits that used shared fields with optical edits. Unedited profiles are unchanged.
+- XRR and DWBA now average complete terrace profiles for shared fields even without added material. This removes a density spike at Maxwell contacts and a jump in reflectivity at zero edit strength. Attached water retains its contact at zero erf cap density, and the native solver accounts for each terrace's water only once. Recheck shared-field fits near reconstructed film edges, including fits without a cap.
 
 - Optical layers and water can follow a cap's outer edge on each terrace in XRR and DWBA. Attached layers share a tanh transition by default. Choose ``interface="erf"`` for a Gaussian contact or ``share_interface=False`` to fit separate transitions.
 

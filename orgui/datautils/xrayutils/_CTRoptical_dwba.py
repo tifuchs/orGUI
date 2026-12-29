@@ -23,10 +23,6 @@ from ._CTRwater_analytic import (
 from ._CTRwater_continuous import _WaterReference
 
 
-def _at(profile, centers):
-    return profile.values[np.searchsorted(profile.boundaries, centers), 1:]
-
-
 class _SlabErfReference(_WaterReference):
     """Retain erf material metadata while propagating on the shared XRR slabs."""
 

@@ -6,7 +6,9 @@ structural layer. Lengths are Angstrom and profile indices are parent layers.
 """
 
 import copy
+import hashlib
 import json
+import pickle
 import re
 from collections.abc import Mapping
 from dataclasses import replace
@@ -791,9 +793,8 @@ class _SublatticeStatePlan:
                        interval=((self.component.name, *record.interval)
                                  if surface_term else record.interval))
 
-    def _records(self, *, optical=False):
-        first = next(iter(self.plans.values()))
-        yield from first._protected
+    def _branch_groups(self):
+        """Group sites with identical geometry and height distributions."""
         combined = {}
         for name, plan in self.plans.items():
             combined.setdefault(id(plan), (plan, []))[1].append(name)
@@ -806,6 +807,12 @@ class _SublatticeStatePlan:
                 rows = sorted(i for name in names
                               for i in self.component.branches[name].unitcell.indices)
                 selection = Sublattice(self.component.unitcell, repr(names), rows)
+            yield plan, selection, len(names) / len(self.plans)
+
+    def _records(self, *, optical=False):
+        first = next(iter(self.plans.values()))
+        yield from first._protected
+        for plan, selection, _ in self._branch_groups():
             _, indices, probabilities, _ = plan._snapshot()
             for record in plan._weighted_kinematic_records(indices, probabilities):
                 if record.owner not in plan.films:
@@ -846,10 +853,89 @@ class _SublatticeStatePlan:
             prepared[self.source._inc_selection] = self, average
         return self._source_components(average.evaluate_kinematic(h, k, ell))
 
-    def _optical_snapshot(self):
-        # Native records retain structural widths and plane provenance. One
-        # common optical stack and one wavefield describe the summed material.
-        return self._average(optical=True).dwba._atomic_model_snapshot()
+    def _profile_key(self, plan, selection, indices, fraction):
+        """Identify the unweighted native material for a branch's height bank."""
+        if not self._prepared_material:
+            return None
+        # The protected prefix, retained ranks, growth and terminal
+        # replacements determine the physical states. Their probabilities
+        # are intentionally absent so rate fits can reweight the same bank.
+        source = plan.source
+        material = (
+            source.uc_bulk, source.reference_uc, source.reference_rotation,
+            source.dwba.orientation, source._selected_placements, plan.domains,
+            plan._protected, plan._scattering_records, plan._scattering_ranks,
+            plan.minimum, indices, fraction,
+            None if selection is None else (
+                selection.indices, selection.parent._sublattice_site_ids),
+            tuple(plan._growth_record(i) for i in range(int(max(indices)))),
+            tuple(tuple(plan._termination_records(int(i))) for i in indices),
+        )
+        try:
+            return hashlib.blake2b(pickle.dumps(material, protocol=5),
+                                   digest_size=32).digest()
+        except (pickle.PicklingError, AttributeError, TypeError):
+            return None
+
+    def _branch_profiles(self, plan, selection, fraction, indices):
+        from .CTRopticalfit import _profile
+
+        # Reuse common cells during the first construction of this bank.
+        cells = {}
+        for index in indices:
+            if selection is None:
+                crystal = plan.state(int(index)).crystal
+            else:
+                _, retained, extra, _ = plan._selected_material(index)
+                selected = [self._select(r, selection, optical=True)
+                            for r in (*retained, *extra)]
+                crystal = plan._crystal([*plan._protected, *selected])
+            # Merging dilute slabs of a partial selection can erase
+            # boundaries needed by the other sites on the same plane.
+            tolerances = None if selection is None else (None, None)
+            with crystal.dwba.batch() as state:
+                state._batch_profiles = cells
+                atoms, atomic, grid = state._atomic_model_snapshot(
+                    tolerances=tolerances)
+            if selection is not None:
+                # Sum selected sites and average the common lower material
+                # on this grid. Omitting the film would shift the last
+                # protected interface.
+                mask = [getattr(r.cell, '_sublattice_optical_geometry', False)
+                        for r in atoms]
+                sites = atomic.reference_shares[mask, ::-1].sum(axis=0)
+                values = grid.values[:, 1:] + (1 / fraction - 1) * sites
+                grid = _profile(grid.z, values, grid.boundaries, grid.periodic_layers)
+            yield grid
+
+    def _optical_snapshot(self, cache=None):
+        from ._CTRincoherent_dwba import _regrid_model
+        from .CTRopticalfit import _average_terraces
+
+        # Sum the marginal mean profiles, without assuming joint heights.
+        # Each branch includes the same substrate and protected material.
+        average = self._average(optical=True)
+        records, model, parent = average.dwba._atomic_model_snapshot()
+        profiles = []
+        updated = {}
+        for plan, selection, fraction in self._branch_groups():
+            _, indices, masses, _ = plan._snapshot()
+            active = masses > 0
+            indices = indices[active]
+            key = self._profile_key(plan, selection, indices, fraction)
+            bank = cache.get(key) if cache is not None else None
+            if bank is None:
+                bank = tuple(self._branch_profiles(plan, selection, fraction, indices))
+            if key is not None:
+                updated[key] = bank
+            probabilities = masses[active] / np.sum(masses)
+            profiles.extend(zip(fraction * probabilities, bank, strict=True))
+        if cache is not None:
+            # Bound memory to the last set of populated branches.
+            cache.clear()
+            cache.update(updated)
+        grid = _average_terraces(parent, profiles)
+        return records, _regrid_model(model, parent, grid.z), grid
 
     def _snapshot(self):
         raise ValueError('Parallel sublattices require an explicit joint height '

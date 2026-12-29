@@ -105,9 +105,8 @@ def _source_groups(model, *, domain_id=None):
             if wrapper:
                 raise ValueError('Parallel sublattices require an explicit joint '
                                  'height model for incoherent optical states')
-            average = parent._surface_state_plan()._average(optical=True)
-            yield SourceGroup(ids, probability, 'single', 0., average,
-                              (SourceState(None, 1., average),), parent)
+            yield SourceGroup(ids, probability, 'single', 0., parent,
+                              (SourceState(None, 1., parent),), parent)
             continue
         if not wrapper and not parent._has_height_boundary():
             yield SourceGroup(
@@ -129,7 +128,9 @@ def _source_groups(model, *, domain_id=None):
                 if p > 0:
                     front = plan.state(int(i))
                     states.append(SourceState(int(i), float(p), front.crystal, front))
-            common = plan.averaged_crystal(indices, masses) if wrapper else parent
+            # Keep the tagged atomic reference separate. The renderer already
+            # has all terrace profiles and builds their propagation grid once.
+            common = plan.averaged_crystal(indices, masses)
         else:
             conditional = copy.copy(model)
             conditional._coherent_model = parent

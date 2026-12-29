@@ -129,6 +129,50 @@ def test_equal_profiles_recover_unsplit_material(profile, geometry):
     _assert_same_optical_material(actual, expected)
 
 
+def test_nearly_equal_branches_preserve_shared_optical_profile():
+    """Splitting a common distribution during a fit preserves its XRR limit."""
+    geometry = dict(positions=(.1, .37, .8), interface_width=.3, strain=.3,
+                    offset=-.11, film_c=7.1, bulk_c=6.2)
+    profile = PoissonProfile(-.7, .3)
+    actual = _group([profile, profile, PoissonProfile(-.7 + 1e-10, .3)], **geometry)
+    angles = np.linspace(.005, .04, 21)
+    expected = _unsplit(profile, **geometry).specular_reflectivity(angles)
+    assert_allclose(actual.specular_reflectivity(angles), expected, rtol=1e-8)
+    assert_allclose(actual.dwba.profile.freeze().reflectivity(angles), expected,
+                    rtol=1e-8)
+
+
+def test_sublattice_height_cache_reweights_and_tracks_site_changes(monkeypatch):
+    """Reusing height profiles must preserve rate and atomic parameter updates."""
+    from .._CTRsublattice import _SublatticeStatePlan
+
+    original = _SublatticeStatePlan._branch_profiles
+    builds = []
+
+    def counted(*args):
+        builds.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(_SublatticeStatePlan, '_branch_profiles', counted)
+    sample = _group([PoissonProfile(.25, 0.)] * 2)
+    initial = sample.dwba._atomic_model_snapshot()[2].values.copy()
+    for branch in ('site0', 'site1'):
+        sample['film'][branch]['surface'].basis[0] = .4
+    changed = sample.dwba._atomic_model_snapshot()[2]
+    assert len(builds) == 1
+    assert not np.array_equal(initial, changed.values)
+    _assert_same_optical_material(sample, _unsplit(PoissonProfile(.4, 0.)))
+    sample['film'].unitcell.basis[1, 6] = .5
+    edited = sample.dwba._atomic_model_snapshot()[2]
+    assert len(builds) == 2
+    assert not np.array_equal(edited.values, changed.values)
+    sample.dwba.clear_cache()
+    fresh = sample.dwba._atomic_model_snapshot()[2]
+    assert len(builds) == 3
+    assert_array_equal(edited.values, fresh.values)
+    assert_array_equal(edited.boundaries, fresh.boundaries)
+
+
 def test_different_profiles_against_explicit_flat_films():
     """Independent growth and etching match ordinary atom sums at each height."""
     actual = _group([PoissonProfile(.25, 0.), PoissonProfile(-.35, 0.)])

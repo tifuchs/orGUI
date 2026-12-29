@@ -295,7 +295,9 @@ def test_shared_grid_merges_roundoff_splits_and_retains_unedited_terraces():
     group = replace(group, common=parent, optical_reference="shared",
                     states=(lower, upper))
     model = OpticalProfileModel(replace(snapshot, groups=(group,)))
-    assert model.stratified_optical_profile() is parent
+    unedited = model.stratified_optical_profile()
+    assert_array_equal(unedited.boundaries, [0.0, 7.0, 9.0])
+    assert_allclose(unedited.values[2, 1:], 0.75 * upper.profile.values[1, 1:])
     model.augment_film("film", density_gain=0.2)
     _, common, (edited, unchanged) = model._rendered_groups()[0]
     assert unchanged.total is unchanged.baseline
@@ -303,6 +305,28 @@ def test_shared_grid_merges_roundoff_splits_and_retains_unedited_terraces():
     assert_allclose(common.values[1, 1:], 0.25 * edited.total.values[1, 1:]
                     + 0.75 * unchanged.total.values[1, 1:])
     assert_allclose(common.values[2, 1:], 0.75 * unchanged.total.values[1, 1:])
+
+
+def test_shared_average_reuse_respects_conditional_probabilities():
+    """Only equal terrace populations share the same propagation grid."""
+    snapshot = _snapshot()
+    group = snapshot.groups[0]
+    low = replace(group.states[0], state_id=0, probability=0.25)
+    high = replace(_snapshot(shift=2.).groups[0].states[0],
+                   state_id=1, probability=0.75)
+    group = replace(group, optical_reference="shared", states=(low, high))
+    other = replace(group, states=(replace(low, probability=0.75),
+                                   replace(high, probability=0.25)))
+    groups = tuple(replace(g, domain_id=(i,), probability=1/3)
+                   for i, g in enumerate((group, group, other)))
+    model = OpticalProfileModel(replace(snapshot, groups=groups))
+    first, same, different = (g[1] for g in model._rendered_groups())
+    assert first is same
+    assert_allclose(first.delta[-2], 3 * different.delta[-2])
+    gain = model.augment_film("film", density_gain=0.1)
+    assert model._rendered_groups()[0][1] is not first
+    gain.basis[0] = 0.
+    assert model._rendered_groups()[0][1] is first
 
 
 @pytest.mark.parametrize("mode", ["shared", "state_specific"])

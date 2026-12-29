@@ -215,6 +215,13 @@ class LiquidDisplacement:
                 self.masks.append(mask)
 
     def edges(self, step):
+        # A zero-density layer can still locate a shared liquid contact.
+        # Its solid contributes no grid in _render_state in that limit.
+        if self.contact is not None:
+            index = self.contact.layer.parameterLookup["electron_density"]
+            if not self.contact.basis[index]:
+                for shape, _, _ in self.contact.occupied():
+                    yield shape.edges(step)
         for column in self.columns.values():
             yield from column.edges(step)
             for mask in column.masks:

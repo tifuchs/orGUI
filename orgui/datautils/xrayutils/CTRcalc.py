@@ -2188,6 +2188,17 @@ class SXRDCrystal(_IncCrystal):
         """Whether a calculation needs film inventories or multiple optical states."""
         return (
             bool(getattr(self, "_optical_modifiers", None)) or self._has_inc_domains()
+            or self._has_terrace_water()
+        )
+
+    def _has_terrace_water(self):
+        """Resolve finite terraces before sampling their individual liquid columns."""
+        return any(
+            isinstance(getattr(c, "boundary", None), FiniteFilmBoundary)
+            for c in self.uc_surface_list
+        ) and any(
+            isinstance(c, WaterModel) or getattr(c, "water", None) is not None
+            for c in self.uc_surface_list
         )
 
     def _live_optical_profile(self):
@@ -2217,7 +2228,8 @@ class SXRDCrystal(_IncCrystal):
         :raises NotImplementedError:
             If a component does not expose an atomistic optical profile.
         """
-        if self._uses_optical_profile() or self._has_smooth_water():
+        if (self._uses_optical_profile() or self._has_smooth_water()
+                or self._has_terrace_water()):
             return self.stratified_optical_profile().values.copy()
         if self._has_height_boundary():
             return self.dwba._atomic_model_snapshot()[2].values.copy()

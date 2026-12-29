@@ -1404,23 +1404,22 @@ complex128 outgoing_layer_kz(
     return -k0 * root;
 }
 
-void propagate_optical_state(
+inline void transfer_optical_state(
     complex128 &field,
     complex128 &derivative,
     const complex128 refractive_index,
-    const complex128 kz,
+    const complex128 kz_squared,
     const double thickness,
     const bool p_polarized,
-    const bool upward
+    const bool upward,
+    const complex128 cosine,
+    const complex128 sinc
 ) {
-    const complex128 phase = kz * thickness;
-    const complex128 cosine = std::cos(phase);
-    const complex128 sinc = complex_sinc(phase);
     complex128 sin_over_admittance;
     complex128 admittance_sin;
     if (p_polarized) {
         sin_over_admittance = (
-            kz * kz * thickness * sinc
+            kz_squared * thickness * sinc
             / (refractive_index * refractive_index)
         );
         admittance_sin = (
@@ -1428,7 +1427,7 @@ void propagate_optical_state(
         );
     } else {
         sin_over_admittance = thickness * sinc;
-        admittance_sin = kz * kz * thickness * sinc;
+        admittance_sin = kz_squared * thickness * sinc;
     }
     const complex128 direction = upward
         ? complex128(0.0, 1.0)
@@ -1441,6 +1440,50 @@ void propagate_optical_state(
     );
     field = next_field;
     derivative = next_derivative;
+}
+
+void propagate_optical_state(
+    complex128 &field, complex128 &derivative, complex128 index, complex128 kz,
+    double thickness, bool p, bool upward
+) {
+    const auto phase = kz * thickness;
+    transfer_optical_state(field, derivative, index, kz * kz, thickness, p, upward,
+                           std::cos(phase), complex_sinc(phase));
+}
+
+constexpr double factorial(int n) {
+    return n <= 1 ? 1. : n * factorial(n - 1);
+}
+
+// Horner evaluation of cos (even powers) or sinc (odd factorials).
+template<int Order, int Last>
+inline complex128 phase_series(complex128 x) {
+    constexpr double coefficient = 1. / factorial(Order);
+    if constexpr (Order == Last) return coefficient;
+    else return coefficient - x * phase_series<Order + 2, Last>(x);
+}
+
+// Both transfer functions are even in kz. Evaluate directly in x = (kz d)^2
+// for thin layers, including kz = 0. The first omitted cosine term is at
+// most 1/20! for |kz d| <= 1. Narrower slabs need fewer terms for the
+// same double precision (0.05^10 / 10! and 0.0001^4 / 4! respectively).
+inline void thin_layer_transfer(
+    complex128 &field, complex128 &derivative, complex128 index,
+    complex128 kz_squared, double thickness, bool p, complex128 x
+) {
+    complex128 c, s;
+    const double phase_fourth = std::norm(x);
+    if (phase_fourth <= 1.e-16) {
+        c = phase_series<0, 2>(x);
+        s = phase_series<1, 3>(x);
+    } else if (phase_fourth <= 6.25e-6) {
+        c = phase_series<0, 8>(x);
+        s = phase_series<1, 9>(x);
+    } else {
+        c = phase_series<0, 18>(x);
+        s = phase_series<1, 19>(x);
+    }
+    transfer_optical_state(field, derivative, index, kz_squared, thickness, p, true, c, s);
 }
 
 void validate_layered_optics(
@@ -1525,10 +1568,11 @@ complex128 surface_reflection(
     const complex128 *n_data, const double *interface_data, py::ssize_t media,
     double k0, double angle, bool p_polarized, complex128 *layer_kz,
     complex128 &field_top, complex128 &derivative_top,
-    py::ssize_t periodic_layers, BlochMode &mode
+    py::ssize_t periodic_layers, BlochMode &mode, bool need_waves
 ) {
     const complex128 parallel_over_k0 = n_data[0] * std::cos(angle);
-    for (py::ssize_t medium = 1; medium < media; ++medium) {
+    const auto bottom = media - 1 - periodic_layers;
+    for (py::ssize_t medium = need_waves ? 1 : bottom; medium < media; ++medium) {
         layer_kz[medium] = outgoing_layer_kz(
             n_data[medium], parallel_over_k0, k0);
     }
@@ -1567,6 +1611,17 @@ complex128 surface_reflection(
         const double thickness = (
             interface_data[medium - 1] - interface_data[medium]
         );
+        if (medium < bottom) {
+            const auto n = n_data[medium];
+            const auto kz2 = (k0 * k0) * (n * n - parallel_over_k0 * parallel_over_k0);
+            const auto x = kz2 * (thickness * thickness);
+            if (std::norm(x) <= 1.) {
+                thin_layer_transfer(field_top, derivative_top, n, kz2, thickness, p_polarized, x);
+                continue;
+            }
+            if (!need_waves)
+                layer_kz[medium] = outgoing_layer_kz(n, parallel_over_k0, k0);
+        }
         propagate_optical_state(
             field_top,
             derivative_top,
@@ -1706,7 +1761,7 @@ py::array_t<complex128> solve_layered_reflection(
             complex128 field, derivative;
             BlochMode mode{};
             r[point] = surface_reflection(stack.n, stack.edges, media, k0, angles[point],
-                                          p_polarized, layer_kz.data(), field, derivative, periodic_layers, mode);
+                                          p_polarized, layer_kz.data(), field, derivative, periodic_layers, mode, false);
         }
     });
     return reflection;
@@ -1768,7 +1823,7 @@ py::tuple solve_layered_electric_field(
             BlochMode mode{};
             reflection_data[point] = surface_reflection(
                 stack.n, stack.edges, stack.media, k0, alpha_data[point], p_polarized,
-                layer_kz.data(), field_top, derivative_top, periodic_layers, mode
+                layer_kz.data(), field_top, derivative_top, periodic_layers, mode, true
             );
             // DWBA needs waves referenced to each original interface. Expand
             // the run wavevectors in place before the forward field pass.
